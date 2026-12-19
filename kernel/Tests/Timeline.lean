@@ -45,3 +45,10 @@ example : ¬ Justified ["s"] ["t"] [] [.add [("s", "t")]] [.approve ["t"]] := by
 -- Restated so that weakening the headline claim breaks the build.
 example (plan : Plan) : Justified plan.sources plan.sinks [] plan.changes plan.run.2 :=
   plan.run_justified
+
+example (plan : Plan) :
+    (∀ edge, edge ∈ plan.run.1.edges ↔
+        (Timeline.replay [] plan.changes plan.run.2).current edge) ∧
+      ∀ node, exposed plan.run.1.paths node = true ↔
+        MayHold plan.sources (Timeline.replay [] plan.changes plan.run.2) node :=
+  plan.run_state

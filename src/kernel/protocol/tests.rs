@@ -1,4 +1,4 @@
-use super::{Decision, Plan, Request};
+use super::{Decision, Outcome, Plan, Request};
 use serde_json::{Value, json};
 
 const REQUEST: &str = include_str!("../../../tests/fixtures/request.json");
@@ -41,12 +41,19 @@ fn the_example_response_decodes_without_renaming() {
     let path = ["customer-data", "writer", "docs", "publisher", "public"];
     assert_eq!(
         Request::new(&plan).decode(RESPONSE.as_bytes()).unwrap(),
-        [
-            Decision::Approve(names(&["writer"])),
-            Decision::Approve(names(&[])),
-            Decision::Approve(names(&["docs", "publisher"])),
-            Decision::Reject(names(&path)),
-        ]
+        Outcome {
+            decisions: vec![
+                Decision::Approve(names(&["writer"])),
+                Decision::Approve(names(&[])),
+                Decision::Approve(names(&["docs", "publisher"])),
+                Decision::Reject(names(&path)),
+            ],
+            grants: vec![
+                ["writer".into(), "docs".into()],
+                ["docs".into(), "publisher".into()]
+            ],
+            exposed: names(&["customer-data", "writer", "docs", "publisher"]),
+        }
     );
 }
 
@@ -54,7 +61,11 @@ fn the_example_response_decodes_without_renaming() {
 fn malformed_responses_never_return_a_partial_result() {
     let plan = plan();
     let request = Request::new(&plan);
-    let response = |decisions: Value| json!({"protocol": "piecemeal/1", "decisions": decisions});
+    let response = |decisions: Value| {
+        let mut reply = json!({"protocol": "piecemeal/1", "grants": [], "exposed": []});
+        reply["decisions"] = decisions;
+        reply
+    };
     let valid = || vec![json!({"approve": []}); 4];
     assert!(
         request
@@ -76,13 +87,25 @@ fn malformed_responses_never_return_a_partial_result() {
         let output = response(json!(decisions)).to_string();
         assert!(request.decode(output.as_bytes()).is_err(), "{output}");
     }
-    for invalid in [
-        json!({"protocol": "piecemeal/0", "decisions": valid()}),
-        json!({"protocol": "piecemeal/1", "decisions": valid()[1..]}),
-        json!({"protocol": "piecemeal/1", "decisions": valid(), "extra": 0}),
-        json!("invalid"),
+    let mut reply = response(json!(valid()));
+    for (field, invalid) in [
+        ("protocol", json!("piecemeal/0")),
+        ("decisions", json!(valid()[1..])),
+        ("grants", json!([["writer", "stranger"]])),
+        ("grants", json!([["writer"]])),
+        ("exposed", json!(["stranger"])),
+        ("extra", json!(0)),
     ] {
-        let output = invalid.to_string();
+        let kept = reply[field].take();
+        reply[field] = invalid;
+        let output = reply.to_string();
         assert!(request.decode(output.as_bytes()).is_err(), "{output}");
+        reply[field] = kept;
     }
+    for missing in ["grants", "exposed"] {
+        let mut reply = response(json!(valid()));
+        reply.as_object_mut().unwrap().remove(missing);
+        assert!(request.decode(reply.to_string().as_bytes()).is_err());
+    }
+    assert!(request.decode(b"invalid").is_err());
 }

@@ -34,6 +34,11 @@ def Timeline.record (timeline : Timeline) (change : Change) : Decision → Timel
   | .approve _ => change.apply timeline.current :: timeline
   | .reject _ => timeline.current :: timeline
 
+def Timeline.replay (timeline : Timeline) : List Change → List Decision → Timeline
+  | change :: changes, decision :: decisions =>
+      (timeline.record change decision).replay changes decisions
+  | _, _ => timeline
+
 inductive Moves (grants : Grants) (before : Exposure) : Exposure → Prop where
   | stay : Moves grants before before
   | move {holds : Exposure} (edge : Edge) :

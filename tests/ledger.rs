@@ -1,0 +1,466 @@
+mod common;
+
+use common::run;
+use rusqlite::Connection;
+use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+const RELEASE: &str = include_str!("../examples/release/plan.yaml");
+const NEXT: &str = "version: 1
+sources: [customer-data]
+sinks: [public]
+steps:
+  - add: [[approved-export, fresh-publisher], [fresh-publisher, public]]
+  - add: [[docs, fresh-publisher]]
+";
+
+struct Scratch(PathBuf);
+
+impl Scratch {
+    fn new(name: &str) -> Self {
+        let path = std::env::temp_dir().join(format!("piecemeal-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self(path)
+    }
+
+    fn file(&self, name: &str) -> PathBuf {
+        self.0.join(name)
+    }
+
+    fn ledger(&self) -> PathBuf {
+        self.file("fleet.sqlite")
+    }
+}
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn piecemeal(binary: &Path, args: &[&str], ledger: &Path, input: &str) -> Output {
+    let mut command = Command::new(binary);
+    command.args(args);
+    if args.first() != Some(&"audit") || args.get(1) == Some(&"export") {
+        command.arg("--ledger").arg(ledger);
+    }
+    run(&mut command, input)
+}
+
+fn installed() -> PathBuf {
+    fs::canonicalize("dist/bin/piecemeal").unwrap()
+}
+
+fn cli(args: &[&str], ledger: &Path, input: &str) -> Output {
+    piecemeal(&installed(), args, ledger, input)
+}
+
+fn report(output: &Output) -> Value {
+    serde_json::from_slice(&output.stdout)
+        .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&output.stderr)))
+}
+
+fn status(ledger: &Path) -> Value {
+    let output = cli(&["status", "--json"], ledger, "");
+    assert_eq!(output.status.code(), Some(0));
+    report(&output)
+}
+
+fn refused(output: &Output, reason: &str) {
+    let message = String::from_utf8_lossy(&output.stderr);
+    assert_eq!(output.status.code(), Some(2), "{message}");
+    assert!(output.stdout.is_empty());
+    assert!(message.contains(reason), "{message}");
+}
+
+fn link(previous: &str, parts: [&str; 2]) -> String {
+    let mut digest = Sha256::new();
+    for part in [previous, parts[0], parts[1]] {
+        digest.update(part.as_bytes());
+        digest.update(b"\n");
+    }
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+fn chain(bundle: &Value) -> String {
+    let compact = |value: &Value| value.to_string();
+    let mut head = link(
+        bundle["protocol"].as_str().unwrap(),
+        [&compact(&bundle["sources"]), &compact(&bundle["sinks"])],
+    );
+    for entry in bundle["entries"].as_array().unwrap() {
+        head = link(
+            &head,
+            [&compact(&entry["change"]), &compact(&entry["decision"])],
+        );
+    }
+    head
+}
+
+/// Runs a statement the triggers would refuse, then puts the triggers back.
+fn alter(ledger: &Path, statement: &str, parameters: &[&str]) {
+    let connection = Connection::open(ledger).unwrap();
+    let triggers: Vec<String> = connection
+        .prepare("SELECT sql FROM sqlite_schema WHERE name LIKE 'entry_%'")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(triggers.len(), 2);
+    connection
+        .execute_batch("DROP TRIGGER entry_update; DROP TRIGGER entry_delete;")
+        .unwrap();
+    connection
+        .execute(statement, rusqlite::params_from_iter(parameters))
+        .unwrap();
+    connection.execute_batch(&triggers.join(";")).unwrap();
+}
+
+#[test]
+fn recording_continues_where_the_ledger_stopped() {
+    let scratch = Scratch::new("continue");
+    let ledger = scratch.ledger();
+
+    let first = cli(&["record", "-", "--json"], &ledger, RELEASE);
+    assert_eq!(first.status.code(), Some(1));
+    let first = report(&first);
+    assert_eq!(first["baseline"], 0);
+    assert_eq!(first["steps"].as_array().unwrap().len(), 4);
+
+    let preview = cli(&["check", "-", "--json"], &ledger, NEXT);
+    assert_eq!(preview.status.code(), Some(1));
+    let preview = report(&preview);
+    assert_eq!(preview["baseline"], 4);
+    assert_eq!(preview["steps"][0]["decision"], "approve");
+    let route = [
+        "customer-data",
+        "writer",
+        "docs",
+        "fresh-publisher",
+        "public",
+    ];
+    assert_eq!(preview["steps"][1]["witness"], json!(route));
+    assert_eq!(status(&ledger)["revision"], 4);
+
+    let second = report(&cli(&["record", "-", "--json"], &ledger, NEXT));
+    assert_eq!(second["steps"], preview["steps"]);
+    assert_ne!(second["head"], first["head"]);
+
+    let state = status(&ledger);
+    assert_eq!(state["revision"], 6);
+    assert_eq!(state["head"], second["head"]);
+    let sorted = |list: &Value| {
+        let mut items = list.as_array().unwrap().clone();
+        items.sort_by_key(Value::to_string);
+        items
+    };
+    assert_eq!(
+        sorted(&state["exposed"]),
+        sorted(&json!(["customer-data", "docs", "publisher", "writer"]))
+    );
+    assert_eq!(
+        sorted(&state["grants"]),
+        sorted(&json!([
+            ["approved-export", "fresh-publisher"],
+            ["docs", "publisher"],
+            ["fresh-publisher", "public"],
+            ["writer", "docs"]
+        ]))
+    );
+
+    let rejected = report(&cli(&["explain", "6", "--json"], &ledger, ""));
+    assert_eq!(rejected["decision"], "reject");
+    assert_eq!(
+        rejected["change"],
+        json!({"add": [["docs", "fresh-publisher"]]})
+    );
+    refused(&cli(&["explain", "7"], &ledger, ""), "no revision 7");
+}
+
+#[test]
+fn the_head_of_a_known_history_is_stable() {
+    let scratch = Scratch::new("stable");
+    let recorded = report(&cli(&["record", "-", "--json"], &scratch.ledger(), RELEASE));
+    assert_eq!(
+        recorded["head"],
+        "f111048196a8126e955b9d750a54104ecc6317fc43379d9a353cb23dc1f6f7c7"
+    );
+}
+
+#[test]
+fn nothing_is_recorded_unless_every_step_is_decided() {
+    let scratch = Scratch::new("atomic");
+    let ledger = scratch.ledger();
+    cli(&["record", "-"], &ledger, RELEASE);
+    let before = status(&ledger);
+
+    let other = NEXT.replace("sinks: [public]", "sinks: [elsewhere]");
+    refused(
+        &cli(&["record", "-"], &ledger, &other),
+        "different sources or sinks",
+    );
+    refused(
+        &cli(&["record", "-"], &ledger, "version: 1"),
+        "missing field",
+    );
+
+    let broken = scratch.file("broken");
+    fs::create_dir_all(broken.join("bin")).unwrap();
+    fs::create_dir_all(broken.join("libexec/piecemeal")).unwrap();
+    fs::copy(installed(), broken.join("bin/piecemeal")).unwrap();
+    let kernel = broken.join("libexec/piecemeal/kernel");
+    fs::write(&kernel, "#!/bin/sh\nexit 1\n").unwrap();
+    let mut permissions = fs::metadata(&kernel).unwrap().permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
+    fs::set_permissions(&kernel, permissions).unwrap();
+    let binary = broken.join("bin/piecemeal");
+    refused(
+        &piecemeal(&binary, &["record", "-"], &ledger, NEXT),
+        "kernel failed",
+    );
+    let fresh = scratch.file("fresh.sqlite");
+    refused(
+        &piecemeal(&binary, &["record", "-"], &fresh, RELEASE),
+        "kernel failed",
+    );
+
+    assert_eq!(status(&ledger), before);
+    refused(&cli(&["status"], &fresh, ""), "the ledger is empty");
+    assert_eq!(
+        cli(&["record", "-"], &fresh, RELEASE).status.code(),
+        Some(1)
+    );
+    assert_eq!(status(&fresh)["revision"], 4);
+}
+
+#[test]
+fn plain_updates_and_deletes_are_refused() {
+    let scratch = Scratch::new("fixed");
+    let ledger = scratch.ledger();
+    cli(&["record", "-"], &ledger, RELEASE);
+    let connection = Connection::open(&ledger).unwrap();
+    for statement in [
+        "UPDATE entry SET decision = '{\"approve\":[]}' WHERE revision = 4",
+        "DELETE FROM entry WHERE revision = 4",
+        "UPDATE fleet SET sinks = '[]'",
+        "DELETE FROM fleet",
+    ] {
+        assert!(connection.execute(statement, []).is_err(), "{statement}");
+    }
+}
+
+#[test]
+fn a_ledger_that_was_altered_is_refused() {
+    let scratch = Scratch::new("altered");
+    let ledger = scratch.ledger();
+    cli(&["record", "-"], &ledger, RELEASE);
+
+    let approve = "UPDATE entry SET decision = '{\"approve\":[]}' WHERE revision = 4";
+    alter(&ledger, approve, &[]);
+    for args in [
+        &["status"][..],
+        &["explain", "1"],
+        &["check", "-"],
+        &["record", "-"],
+    ] {
+        refused(
+            &cli(args, &ledger, NEXT),
+            "revision 4 does not match its recorded head",
+        );
+    }
+    let out = scratch.file("out.pma");
+    let export = cli(
+        &["audit", "export", "--out", out.to_str().unwrap()],
+        &ledger,
+        "",
+    );
+    refused(&export, "does not match its recorded head");
+    assert!(!out.exists());
+
+    let decision = "{\"approve\":[]}";
+    let change = "{\"add\":[[\"publisher\",\"public\"]]}";
+    let connection = Connection::open(&ledger).unwrap();
+    let previous: String = connection
+        .query_row("SELECT head FROM entry WHERE revision = 3", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    let forged = link(&previous, [change, decision]);
+    drop(connection);
+    alter(
+        &ledger,
+        "UPDATE entry SET head = ?1 WHERE revision = 4",
+        &[&forged],
+    );
+    refused(
+        &cli(&["status"], &ledger, ""),
+        "revision 4 was recorded as {\"approve\":[]} and replays as {\"reject\":",
+    );
+
+    let other = scratch.file("other.sqlite");
+    Connection::open(&other)
+        .unwrap()
+        .execute_batch("CREATE TABLE unrelated (x)")
+        .unwrap();
+    refused(&cli(&["record", "-"], &other, RELEASE), "not a ledger");
+    refused(&cli(&["status"], &scratch.file("missing.sqlite"), ""), "");
+    assert!(!scratch.file("missing.sqlite").exists());
+}
+
+#[test]
+fn a_replaced_row_or_a_changed_schema_is_refused() {
+    let scratch = Scratch::new("schema");
+    let replaced = scratch.file("replaced.sqlite");
+    cli(&["record", "-"], &replaced, RELEASE);
+    let replace = "INSERT OR REPLACE INTO entry (revision, change, decision, head)
+        SELECT revision, change, '{\"approve\":[]}', head FROM entry WHERE revision = 4";
+    Connection::open(&replaced)
+        .unwrap()
+        .execute(replace, [])
+        .unwrap();
+    refused(
+        &cli(&["status"], &replaced, ""),
+        "revision 4 does not match its recorded head",
+    );
+
+    let swallowing = scratch.file("swallowing.sqlite");
+    cli(&["record", "-"], &swallowing, RELEASE);
+    Connection::open(&swallowing)
+        .unwrap()
+        .execute_batch(
+            "ALTER TABLE entry RENAME TO kept;
+             CREATE VIEW entry AS SELECT * FROM kept;
+             CREATE TRIGGER swallow INSTEAD OF INSERT ON entry BEGIN SELECT 1; END;",
+        )
+        .unwrap();
+    refused(&cli(&["record", "-"], &swallowing, NEXT), "were changed");
+    refused(&cli(&["status"], &swallowing, ""), "were changed");
+
+    let unguarded = scratch.file("unguarded.sqlite");
+    cli(&["record", "-"], &unguarded, RELEASE);
+    Connection::open(&unguarded)
+        .unwrap()
+        .execute_batch("DROP TRIGGER entry_update")
+        .unwrap();
+    refused(&cli(&["status"], &unguarded, ""), "were changed");
+
+    let analyzed = scratch.file("analyzed.sqlite");
+    cli(&["record", "-"], &analyzed, RELEASE);
+    let connection = Connection::open(&analyzed).unwrap();
+    connection.execute_batch("ANALYZE; VACUUM;").unwrap();
+    drop(connection);
+    assert_eq!(status(&analyzed)["revision"], 4);
+}
+
+#[test]
+fn a_ledger_is_always_a_file_with_the_name_given() {
+    let scratch = Scratch::new("names");
+    let record = |name: &str| {
+        let mut command = Command::new(installed());
+        command.current_dir(&scratch.0);
+        run(command.args(["record", "-", "--ledger", name]), RELEASE)
+    };
+    refused(&record(""), "the ledger needs a file name");
+    for name in [":memory:", "file:fleet.sqlite?mode=memory"] {
+        assert_eq!(record(name).status.code(), Some(1), "{name}");
+        assert_eq!(status(&scratch.file(name))["revision"], 4, "{name}");
+    }
+}
+
+#[test]
+fn an_exported_history_verifies_only_against_its_own_head() {
+    let scratch = Scratch::new("audit");
+    let ledger = scratch.ledger();
+    cli(&["record", "-"], &ledger, RELEASE);
+    let head = status(&ledger)["head"].as_str().unwrap().to_string();
+    let out = scratch.file("fleet.pma");
+    let path = out.to_str().unwrap();
+
+    let export = cli(&["audit", "export", "--out", path], &ledger, "");
+    assert_eq!(export.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&export.stdout).contains(&head));
+    let again = cli(&["audit", "export", "--out", path], &ledger, "");
+    refused(&again, "exists");
+
+    let replay = |file: &Path, expected: &str| {
+        let args = [
+            "audit",
+            "replay",
+            file.to_str().unwrap(),
+            "--expected-head",
+            expected,
+        ];
+        cli(&args, &ledger, "")
+    };
+    let verified = replay(&out, &head);
+    assert_eq!(verified.status.code(), Some(0));
+    assert!(String::from_utf8_lossy(&verified.stdout).contains("Verified 4 decisions"));
+    assert_eq!(replay(&out, &"0".repeat(64)).status.code(), Some(1));
+
+    let bundle: Value = serde_json::from_slice(&fs::read(&out).unwrap()).unwrap();
+    assert_eq!(chain(&bundle), head);
+    let altered = scratch.file("altered.pma");
+    let mismatch = |bundle: &Value, expected: &str, reason: &str| {
+        fs::write(&altered, bundle.to_string()).unwrap();
+        let output = replay(&altered, expected);
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{message}");
+        assert!(output.stdout.is_empty());
+        assert!(message.contains(reason), "{message}");
+    };
+
+    let mut approved = bundle.clone();
+    approved["entries"][3]["decision"] = json!({"approve": []});
+    mismatch(&approved, &head, "the entries chain to head");
+    let forged = chain(&approved);
+    approved["head"] = json!(forged);
+    mismatch(&approved, &forged, "revision 4 was recorded as");
+    mismatch(&approved, &head, "the bundle has head");
+
+    let mut shorter = bundle.clone();
+    shorter["entries"].as_array_mut().unwrap().pop();
+    mismatch(&shorter, &head, "the entries chain to head");
+
+    let mut later = bundle.clone();
+    later["version"] = json!(2);
+    mismatch(&later, &head, "unsupported format 2");
+
+    fs::write(&altered, "not a bundle").unwrap();
+    refused(&replay(&altered, &head), "expected");
+}
+
+#[test]
+fn concurrent_writers_are_serialized() {
+    let scratch = Scratch::new("concurrent");
+    let ledger = scratch.ledger();
+    cli(&["record", "-"], &ledger, RELEASE);
+    let writers: Vec<_> = (0..6)
+        .map(|writer| {
+            let ledger = ledger.clone();
+            std::thread::spawn(move || {
+                let plan = NEXT.replace("fresh-publisher", &format!("publisher-{writer}"));
+                cli(&["record", "-", "--json"], &ledger, &plan)
+            })
+        })
+        .collect();
+    let mut baselines: Vec<_> = writers
+        .into_iter()
+        .map(|writer| {
+            report(&writer.join().unwrap())["baseline"]
+                .as_u64()
+                .unwrap()
+        })
+        .collect();
+    baselines.sort();
+    assert_eq!(baselines, [4, 6, 8, 10, 12, 14]);
+    assert_eq!(status(&ledger)["revision"], 16);
+}

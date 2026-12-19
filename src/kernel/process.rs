@@ -4,11 +4,11 @@ use std::process::{Child, Command, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
-const TIMEOUT: Duration = Duration::from_secs(5);
+pub(super) const TIMEOUT: Duration = Duration::from_secs(5);
 const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
 
-fn wait(child: &mut Child) -> Result<(), String> {
-    let deadline = Instant::now() + TIMEOUT;
+fn wait(child: &mut Child, timeout: Duration) -> Result<(), String> {
+    let deadline = Instant::now() + timeout;
     loop {
         if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
             return if status.success() {
@@ -18,13 +18,19 @@ fn wait(child: &mut Child) -> Result<(), String> {
             };
         }
         if Instant::now() >= deadline {
-            return Err("kernel did not respond within five seconds".into());
+            let seconds = timeout.as_secs_f64().ceil();
+            return Err(format!("kernel did not respond within {seconds} seconds"));
         }
         thread::sleep(Duration::from_millis(10));
     }
 }
 
-pub(super) fn run(path: &Path, command: &str, input: &[u8]) -> Result<Vec<u8>, String> {
+pub(super) fn run(
+    path: &Path,
+    command: &str,
+    input: &[u8],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
     let mut child = Command::new(path)
         .arg(command)
         .stdin(Stdio::piped())
@@ -42,7 +48,7 @@ pub(super) fn run(path: &Path, command: &str, input: &[u8]) -> Result<Vec<u8>, S
             stdout.take(MAX_RESPONSE + 1).read_to_end(&mut output)?;
             Ok::<_, std::io::Error>(output)
         });
-        let exited = wait(&mut child);
+        let exited = wait(&mut child, timeout);
         if exited.is_err() {
             let _ = child.kill();
             let _ = child.wait();

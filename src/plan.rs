@@ -5,7 +5,7 @@ use std::io::Read;
 const MAX_INPUT: u64 = 1024 * 1024;
 const MAX_NAME: usize = 128;
 
-pub(crate) type Edge = [String; 2];
+pub type Edge = [String; 2];
 
 pub struct Plan {
     pub(crate) sources: Vec<String>,
@@ -13,9 +13,9 @@ pub struct Plan {
     pub(crate) steps: Vec<Change>,
 }
 
-#[derive(Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
-pub(crate) enum Change {
+pub enum Change {
     Add(Vec<Edge>),
     Remove(Vec<Edge>),
 }

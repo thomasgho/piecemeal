@@ -5,5 +5,7 @@
     {"approve": []},
     {"approve": ["docs", "publisher"]},
     {"reject": ["customer-data", "writer", "docs", "publisher", "public"]}
-  ]
+  ],
+  "grants": [["writer", "docs"], ["docs", "publisher"]],
+  "exposed": ["customer-data", "writer", "docs", "publisher"]
 }

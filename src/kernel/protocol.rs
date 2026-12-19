@@ -1,5 +1,5 @@
-use super::{Decision, PROTOCOL};
-use crate::plan::{Change, Plan};
+use super::{Decision, Outcome, PROTOCOL};
+use crate::plan::{Change, Edge, Plan};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 
@@ -16,6 +16,8 @@ pub(super) struct Request<'a> {
 struct Response {
     protocol: String,
     decisions: Vec<Decision>,
+    grants: Vec<Edge>,
+    exposed: Vec<String>,
 }
 
 impl<'a> Request<'a> {
@@ -34,23 +36,34 @@ impl<'a> Request<'a> {
         Ok(line)
     }
 
-    pub(super) fn decode(&self, output: &[u8]) -> Result<Vec<Decision>, String> {
+    pub(super) fn decode(&self, output: &[u8]) -> Result<Outcome, String> {
         let response: Response = serde_json::from_slice(output)
             .map_err(|error| format!("invalid kernel response: {error}"))?;
         if response.protocol != PROTOCOL || response.decisions.len() != self.steps.len() {
             return Err("kernel protocol or decision count mismatch".into());
         }
         let nodes = self.nodes();
-        for decision in &response.decisions {
+        let decided = response.decisions.iter().flat_map(|decision| {
             let (Decision::Approve(named) | Decision::Reject(named)) = decision;
-            if let Some(unknown) = named.iter().find(|name| !nodes.contains(name.as_str())) {
-                return Err(format!("unknown kernel node {unknown:?}"));
-            }
+            named
+        });
+        let state = response.grants.iter().flatten().chain(&response.exposed);
+        if let Some(unknown) = decided
+            .chain(state)
+            .find(|name| !nodes.contains(name.as_str()))
+        {
+            return Err(format!("unknown kernel node {unknown:?}"));
+        }
+        for decision in &response.decisions {
             if let Decision::Reject(witness) = decision {
                 self.check_endpoints(witness)?;
             }
         }
-        Ok(response.decisions)
+        Ok(Outcome {
+            decisions: response.decisions,
+            grants: response.grants,
+            exposed: response.exposed,
+        })
     }
 
     fn check_endpoints(&self, witness: &[String]) -> Result<(), String> {

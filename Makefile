@@ -17,6 +17,7 @@ fmt:
 lint:
 	cargo fmt --check
 	cargo clippy --locked --all-targets -- -D warnings
+	cargo clippy --locked --test bundle --test ledger -- -D warnings
 	cd kernel && lake --wfail lint
 
 build:
@@ -27,7 +28,7 @@ build:
 
 test: build
 	cargo test --locked
-	cargo test --locked --test bundle
+	cargo test --locked --test bundle --test ledger
 	python3 tests/histories.py
 	python3 tests/mutants.py
 	bash tests/install.sh

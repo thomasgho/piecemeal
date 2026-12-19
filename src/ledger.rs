@@ -1,0 +1,367 @@
+use crate::kernel::{Decision, Kernel, Outcome, PROTOCOL};
+use crate::plan::{Change, Plan};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::io::Read;
+use std::path::Path;
+use std::time::Duration;
+
+const FORMAT: u32 = 1;
+const APPLICATION_ID: i64 = 0x504d_4c31; // "PML1"
+const MAX_BUNDLE: u64 = 64 * 1024 * 1024;
+// A writer replays the whole history while it holds the lock, which can take minutes.
+const WRITER_WAIT: Duration = Duration::from_secs(600);
+const SCHEMA: [&str; 6] = [
+    "CREATE TABLE fleet (
+  id INTEGER PRIMARY KEY CHECK (id = 1),
+  protocol TEXT NOT NULL,
+  sources TEXT NOT NULL,
+  sinks TEXT NOT NULL
+) STRICT",
+    "CREATE TABLE entry (
+  revision INTEGER PRIMARY KEY,
+  change TEXT NOT NULL,
+  decision TEXT NOT NULL,
+  head TEXT NOT NULL
+) STRICT",
+    "CREATE TRIGGER fleet_update BEFORE UPDATE ON fleet
+  BEGIN SELECT RAISE(ABORT, 'the fleet is fixed'); END",
+    "CREATE TRIGGER fleet_delete BEFORE DELETE ON fleet
+  BEGIN SELECT RAISE(ABORT, 'the fleet is fixed'); END",
+    "CREATE TRIGGER entry_update BEFORE UPDATE ON entry
+  BEGIN SELECT RAISE(ABORT, 'entries are append-only'); END",
+    "CREATE TRIGGER entry_delete BEFORE DELETE ON entry
+  BEGIN SELECT RAISE(ABORT, 'entries are append-only'); END",
+];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Entry {
+    pub change: Change,
+    pub decision: Decision,
+}
+
+/// A fleet and every decision made about it. Also the audit bundle format.
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct History {
+    version: u32,
+    protocol: String,
+    pub sources: Vec<String>,
+    pub sinks: Vec<String>,
+    pub entries: Vec<Entry>,
+    /// Chains the fleet and every entry in order.
+    pub head: String,
+}
+
+/// What a plan's steps were decided to be on top of a ledger.
+#[derive(Debug)]
+pub struct Admission {
+    /// The number of entries the steps were decided after.
+    pub baseline: usize,
+    pub decisions: Vec<Decision>,
+    pub head: String,
+}
+
+pub enum Replay {
+    Consistent(Outcome),
+    Diverged(String),
+}
+
+fn text(error: impl ToString) -> String {
+    error.to_string()
+}
+
+fn json(value: &impl Serialize) -> Result<String, String> {
+    serde_json::to_string(value).map_err(text)
+}
+
+// Each part ends in a newline. Compact JSON holds none, so the parts cannot run together.
+fn link(previous: &str, parts: [&str; 2]) -> String {
+    let mut digest = Sha256::new();
+    for part in [previous, parts[0], parts[1]] {
+        digest.update(part.as_bytes());
+        digest.update(b"\n");
+    }
+    digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
+impl History {
+    fn start(plan: &Plan) -> Result<Self, String> {
+        let mut history = Self {
+            version: FORMAT,
+            protocol: PROTOCOL.into(),
+            sources: plan.sources.clone(),
+            sinks: plan.sinks.clone(),
+            entries: Vec::new(),
+            head: String::new(),
+        };
+        history.head = history.genesis()?;
+        Ok(history)
+    }
+
+    pub fn read(input: impl Read) -> Result<Self, String> {
+        let mut data = Vec::new();
+        input
+            .take(MAX_BUNDLE + 1)
+            .read_to_end(&mut data)
+            .map_err(text)?;
+        if data.len() > MAX_BUNDLE as usize {
+            return Err("bundle exceeds 64 MiB".into());
+        }
+        serde_json::from_slice(&data).map_err(text)
+    }
+
+    fn genesis(&self) -> Result<String, String> {
+        Ok(link(
+            &self.protocol,
+            [&json(&self.sources)?, &json(&self.sinks)?],
+        ))
+    }
+
+    fn next(head: &str, entry: &Entry) -> Result<String, String> {
+        Ok(link(head, [&json(&entry.change)?, &json(&entry.decision)?]))
+    }
+
+    fn push(&mut self, entry: Entry) -> Result<(), String> {
+        self.head = Self::next(&self.head, &entry)?;
+        self.entries.push(entry);
+        Ok(())
+    }
+
+    /// Decides `steps` after the recorded entries. The whole history goes through the kernel
+    /// again, so a recorded decision the kernel would not make now is reported.
+    fn decide(&self, kernel: &Kernel, steps: &[Change]) -> Result<Replay, String> {
+        if self.version != FORMAT || self.protocol != PROTOCOL {
+            let found = format!("format {} for {}", self.version, self.protocol);
+            return Ok(Replay::Diverged(format!("unsupported {found}")));
+        }
+        let mut head = self.genesis()?;
+        for entry in &self.entries {
+            head = Self::next(&head, entry)?;
+        }
+        if head != self.head {
+            return Ok(Replay::Diverged(format!(
+                "the entries chain to head {head}, not {}",
+                self.head
+            )));
+        }
+        let recorded = self.entries.iter().map(|entry| entry.change.clone());
+        let plan = Plan {
+            sources: self.sources.clone(),
+            sinks: self.sinks.clone(),
+            steps: recorded.chain(steps.iter().cloned()).collect(),
+        };
+        if plan.steps.is_empty() {
+            return Err("the history holds no entries".into());
+        }
+        let outcome = kernel.check(&plan)?;
+        // Compared exactly, so a forged route or list is caught. This ties a ledger to the
+        // choices the kernel makes where its specification leaves them open.
+        for (index, entry) in self.entries.iter().enumerate() {
+            if outcome.decisions[index] != entry.decision {
+                return Ok(Replay::Diverged(format!(
+                    "revision {} was recorded as {} and replays as {}",
+                    index + 1,
+                    json(&entry.decision)?,
+                    json(&outcome.decisions[index])?
+                )));
+            }
+        }
+        Ok(Replay::Consistent(outcome))
+    }
+
+    pub fn replay(&self, kernel: &Kernel) -> Result<Replay, String> {
+        self.decide(kernel, &[])
+    }
+
+    fn admit(&self, kernel: &Kernel, plan: &Plan) -> Result<Vec<Decision>, String> {
+        let endpoints = |nodes: &[String]| {
+            let mut sorted = nodes.to_vec();
+            sorted.sort();
+            sorted
+        };
+        if endpoints(&plan.sources) != endpoints(&self.sources)
+            || endpoints(&plan.sinks) != endpoints(&self.sinks)
+        {
+            return Err("the plan and the ledger name different sources or sinks".into());
+        }
+        match self.decide(kernel, &plan.steps)? {
+            Replay::Consistent(outcome) => Ok(outcome.decisions[self.entries.len()..].to_vec()),
+            Replay::Diverged(reason) => Err(format!("the ledger does not replay: {reason}")),
+        }
+    }
+}
+
+fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, String> {
+    // SQLite gives an empty name, ":memory:" and "file:" names meanings of their own.
+    if path.as_os_str().is_empty() {
+        return Err("the ledger needs a file name".into());
+    }
+    let path = std::path::absolute(path).map_err(text)?;
+    let connection = Connection::open_with_flags(path, flags).map_err(text)?;
+    connection.busy_timeout(WRITER_WAIT).map_err(text)?;
+    Ok(connection)
+}
+
+/// Reads the history, or nothing from a database that has not been set up.
+fn load(connection: &Connection) -> Result<Option<History>, String> {
+    let pragma = |name: &str| {
+        connection
+            .query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0))
+            .map_err(text)
+    };
+    let tables: i64 = connection
+        .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
+        .map_err(text)?;
+    let identity = (pragma("application_id")?, pragma("user_version")?);
+    if identity == (0, 0) && tables == 0 {
+        return Ok(None);
+    }
+    if identity != (APPLICATION_ID, i64::from(FORMAT)) {
+        return Err("not a ledger this version can read".into());
+    }
+    let mut schema: Vec<String> = connection
+        .prepare("SELECT sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")
+        .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
+        .map_err(text)?;
+    schema.sort();
+    let mut expected = SCHEMA.map(String::from);
+    expected.sort();
+    if schema != expected {
+        return Err("the ledger's tables or triggers were changed".into());
+    }
+    let (protocol, sources, sinks): (String, String, String) = connection
+        .query_row("SELECT protocol, sources, sinks FROM fleet", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        })
+        .map_err(text)?;
+    let mut history = History {
+        version: FORMAT,
+        protocol,
+        sources: serde_json::from_str(&sources).map_err(text)?,
+        sinks: serde_json::from_str(&sinks).map_err(text)?,
+        entries: Vec::new(),
+        head: String::new(),
+    };
+    history.head = history.genesis()?;
+    let mut statement = connection
+        .prepare("SELECT revision, change, decision, head FROM entry ORDER BY revision")
+        .map_err(text)?;
+    let rows = statement
+        .query_map([], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, String>(3)?,
+            ))
+        })
+        .map_err(text)?;
+    for row in rows {
+        let (revision, change, decision, head) = row.map_err(text)?;
+        history.push(Entry {
+            change: serde_json::from_str(&change).map_err(text)?,
+            decision: serde_json::from_str(&decision).map_err(text)?,
+        })?;
+        if revision != history.entries.len() as i64 || head != history.head {
+            return Err(format!(
+                "revision {revision} does not match its recorded head"
+            ));
+        }
+    }
+    Ok(Some(history))
+}
+
+fn recorded(path: &Path) -> Result<History, String> {
+    // Writable when possible, so that an interrupted write can be rolled back.
+    let mut connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .or_else(|_| connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY))?;
+    let snapshot = connection.transaction().map_err(text)?;
+    load(&snapshot)?.ok_or_else(|| "the ledger is empty".into())
+}
+
+/// The recorded history and the state it leaves, once the kernel has reproduced it.
+pub fn verified(kernel: &Kernel, path: &Path) -> Result<(History, Outcome), String> {
+    let history = recorded(path)?;
+    match history.replay(kernel)? {
+        Replay::Consistent(outcome) => Ok((history, outcome)),
+        Replay::Diverged(reason) => Err(format!("the ledger does not replay: {reason}")),
+    }
+}
+
+pub fn preview(kernel: &Kernel, path: &Path, plan: &Plan) -> Result<Admission, String> {
+    let history = recorded(path)?;
+    Ok(Admission {
+        baseline: history.entries.len(),
+        decisions: history.admit(kernel, plan)?,
+        head: history.head,
+    })
+}
+
+/// Decides the plan's steps after the recorded entries and records them, all or none.
+pub fn record(kernel: &Kernel, path: &Path, plan: &Plan) -> Result<Admission, String> {
+    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
+    let mut connection = connect(path, flags)?;
+    // The write lock is held while the kernel runs, so writers queue behind one another.
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(text)?;
+    let mut history = match load(&transaction)? {
+        Some(history) => history,
+        None => {
+            let history = History::start(plan)?;
+            transaction
+                .execute_batch(&SCHEMA.join(";\n"))
+                .map_err(text)?;
+            transaction
+                .pragma_update(None, "application_id", APPLICATION_ID)
+                .map_err(text)?;
+            transaction
+                .pragma_update(None, "user_version", FORMAT)
+                .map_err(text)?;
+            transaction
+                .execute(
+                    "INSERT INTO fleet (id, protocol, sources, sinks) VALUES (1, ?1, ?2, ?3)",
+                    (PROTOCOL, json(&history.sources)?, json(&history.sinks)?),
+                )
+                .map_err(text)?;
+            history
+        }
+    };
+    let baseline = history.entries.len();
+    let decisions = history.admit(kernel, plan)?;
+    for (change, decision) in plan.steps.iter().zip(&decisions) {
+        let entry = Entry {
+            change: change.clone(),
+            decision: decision.clone(),
+        };
+        let stored = (json(&entry.change)?, json(&entry.decision)?);
+        history.push(entry)?;
+        let inserted = transaction
+            .execute(
+                "INSERT INTO entry (revision, change, decision, head) VALUES (?1, ?2, ?3, ?4)",
+                (
+                    history.entries.len() as i64,
+                    stored.0,
+                    stored.1,
+                    &history.head,
+                ),
+            )
+            .map_err(text)?;
+        if inserted != 1 {
+            return Err("the entry was not stored".into());
+        }
+    }
+    transaction.commit().map_err(text)?;
+    Ok(Admission {
+        baseline,
+        decisions,
+        head: history.head,
+    })
+}

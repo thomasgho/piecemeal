@@ -2,7 +2,9 @@ import itertools
 import json
 import random
 import subprocess
+import tempfile
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 
 SOURCES = frozenset({0, 1})
 SINKS = frozenset({4, 5})
@@ -81,6 +83,50 @@ def check_cli(steps, decisions, labels):
             assert actual == {"decision": "approve", "newly_exposed": new}
 
 
+def cli(*args, plan=None):
+    result = subprocess.run(
+        ["dist/bin/piecemeal", *args],
+        input=json.dumps(plan) if plan else None,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert result.returncode in (0, 1), result.stderr
+    return result
+
+
+def check_ledger(rng, steps, decisions, labels, exposed, grants):
+    """Recording a history in pieces must match deciding it whole."""
+    plan = {
+        "version": 1,
+        "sources": [labels[n] for n in sorted(SOURCES)],
+        "sinks": [labels[n] for n in sorted(SINKS)],
+    }
+    with tempfile.TemporaryDirectory() as tmp:
+        ledger = ["--ledger", str(Path(tmp) / "fleet.sqlite")]
+        recorded = []
+        while len(recorded) < len(steps):
+            piece = steps[len(recorded) : len(recorded) + rng.randint(1, 8)]
+            plan["steps"] = named(piece, labels)
+            report = json.loads(cli("record", "-", "--json", *ledger, plan=plan).stdout)
+            assert report["baseline"] == len(recorded)
+            recorded += report["steps"]
+        for decision, actual in zip(decisions, recorded, strict=True):
+            verdict, nodes = next(iter(decision.items()))
+            assert actual["decision"] == verdict
+            assert actual.get("witness", actual.get("newly_exposed")) == nodes
+        status = json.loads(cli("status", "--json", *ledger).stdout)
+        assert status["revision"] == len(steps) and status["head"] == report["head"]
+        assert sorted(status["exposed"]) == sorted(labels[n] for n in exposed)
+        assert sorted(map(tuple, status["grants"])) == sorted(
+            (labels[a], labels[b]) for a, b in grants
+        )
+        bundle = str(Path(tmp) / "fleet.pma")
+        cli("audit", "export", *ledger, "--out", bundle)
+        replay = cli("audit", "replay", bundle, "--expected-head", status["head"])
+        assert replay.returncode == 0, replay.stderr
+
+
 def check_history(seed):
     rng = random.Random(seed)
     steps = [
@@ -107,10 +153,12 @@ def check_history(seed):
             assert sorted(decision["approve"]) == sorted(new), f"history {seed}: {op} {changed}"
             states = candidates
             revisions.append(edges)
+    if seed % 4 == 0:
+        check_ledger(rng, steps, decisions, labels, set().union(*states), revisions[-1])
     return len(steps)
 
 
 if __name__ == "__main__":
     with ThreadPoolExecutor(max_workers=4) as pool:
         count = sum(pool.map(check_history, range(128)))
-    print(f"Checked {count} decisions against possible transfers and named CLI plans")
+    print(f"Checked {count} decisions against possible transfers, named plans and ledgers")

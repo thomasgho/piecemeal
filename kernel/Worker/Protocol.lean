@@ -50,7 +50,11 @@ private def encodeDecision : Decision → Json
 
 def check (line : String) : Except String Json := do
   let plan ← parsePlan line
-  let decisions := plan.run.2.map encodeDecision
-  return Json.mkObj [("protocol", toJson protocol), ("decisions", toJson decisions)]
+  let (fleet, decisions) := plan.run
+  return Json.mkObj [
+    ("protocol", toJson protocol),
+    ("decisions", toJson (decisions.map encodeDecision)),
+    ("grants", toJson fleet.edges),
+    ("exposed", toJson (fleet.paths.reverse.map Trail.node))]
 
 end Worker
