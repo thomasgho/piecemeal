@@ -1,4 +1,4 @@
-use crate::kernel::{Decision, Kernel, Outcome, PROTOCOL};
+use crate::kernel::{Answer, Decision, Kernel, Outcome, PROTOCOL};
 use crate::plan::{Change, Plan};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
@@ -108,11 +108,7 @@ fn link(previous: &str, parts: [&str; 2]) -> String {
         digest.update(part.as_bytes());
         digest.update(b"\n");
     }
-    digest
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
+    crate::hex(&digest.finalize())
 }
 
 impl History {
@@ -175,29 +171,30 @@ impl History {
                 self.head
             )));
         }
-        let recorded = self.entries.iter().map(|entry| entry.change.clone());
+        let changes = self.entries.iter().map(|entry| entry.change.clone());
         let plan = Plan {
             sources: self.sources.clone(),
             sinks: self.sinks.clone(),
-            steps: recorded.chain(steps.iter().cloned()).collect(),
+            steps: changes.chain(steps.iter().cloned()).collect(),
         };
         if plan.steps.is_empty() {
             return Err("the history holds no entries".into());
         }
-        let outcome = kernel.check(&plan)?;
-        // Compared exactly, so a forged route or list is caught. This ties a ledger to the
-        // choices the kernel makes where its specification leaves them open.
-        for (index, entry) in self.entries.iter().enumerate() {
-            if outcome.decisions[index] != entry.decision {
-                return Ok(Replay::Diverged(format!(
-                    "revision {} was recorded as {} and replays as {}",
-                    index + 1,
-                    json(&entry.decision)?,
-                    json(&outcome.decisions[index])?
-                )));
-            }
+        let recorded: Vec<_> = self
+            .entries
+            .iter()
+            .map(|entry| entry.decision.clone())
+            .collect();
+        // The kernel compares exactly, so a forged route or list is caught. This ties a
+        // ledger to the choices the kernel makes where its specification leaves them open.
+        match kernel.replay(&plan, &recorded)? {
+            Answer::Decided(outcome) => Ok(Replay::Consistent(outcome)),
+            Answer::Diverged { revision, decision } => Ok(Replay::Diverged(format!(
+                "revision {revision} was recorded as {} and replays as {}",
+                json(&recorded[revision - 1])?,
+                json(&decision)?
+            ))),
         }
-        Ok(Replay::Consistent(outcome))
     }
 
     pub fn replay(&self, kernel: &Kernel) -> Result<Replay, String> {
@@ -236,7 +233,7 @@ impl History {
             }
         }
         match self.decide(kernel, &plan.steps)? {
-            Replay::Consistent(outcome) => Ok(outcome.decisions[self.entries.len()..].to_vec()),
+            Replay::Consistent(outcome) => Ok(outcome.decisions),
             Replay::Diverged(reason) => Err(format!("the ledger does not replay: {reason}")),
         }
     }

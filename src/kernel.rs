@@ -5,11 +5,14 @@ use crate::Plan;
 use crate::plan::Edge;
 use protocol::Request;
 use serde::{Deserialize, Serialize};
-use std::env;
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
+use std::{env, fs};
 
 pub const PROTOCOL: &str = "piecemeal/1";
+
+const PINNED: Option<&str> = option_env!("PIECEMEAL_KERNEL_SHA256");
 
 const KNOWN_LEAK: &str = "version: 1
 sources: [secret]
@@ -36,7 +39,7 @@ pub enum Decision {
     Reject(Vec<String>),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
     pub decisions: Vec<Decision>,
     /// The grants in force after the last change.
@@ -45,7 +48,20 @@ pub struct Outcome {
     pub exposed: Vec<String>,
 }
 
+/// What the kernel answers when some steps already carry a recorded decision.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Answer {
+    /// Every recorded decision is the one the kernel makes. Holds its decisions for the
+    /// remaining steps and the state after the last.
+    Decided(Outcome),
+    /// The first recorded decision the kernel does not make, and the one it makes instead.
+    Diverged { revision: usize, decision: Decision },
+}
+
 impl Kernel {
+    /// The kernel installed beside this command. A build that recorded its kernel's digest
+    /// refuses any other file there. That catches a stale or swapped kernel. It does not
+    /// help against someone who can replace this command too.
     pub fn bundled() -> Result<Self, String> {
         let executable = env::current_exe()
             .and_then(|path| path.canonicalize())
@@ -54,13 +70,26 @@ impl Kernel {
             .parent()
             .and_then(Path::parent)
             .ok_or("cannot locate installation directory")?;
-        Ok(Self {
-            path: root.join("libexec/piecemeal/kernel"),
-        })
+        let path = root.join("libexec/piecemeal/kernel");
+        if let Some(pinned) = PINNED {
+            let found = fs::read(&path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            if crate::hex(&Sha256::digest(found)) != pinned {
+                let path = path.display();
+                return Err(format!(
+                    "{path} is not the kernel this command was built with"
+                ));
+            }
+        }
+        Ok(Self { path })
+    }
+
+    pub fn pinned() -> bool {
+        PINNED.is_some()
     }
 
     /// Checks that the program at the kernel's path speaks the protocol and refuses a known
-    /// leak. It cannot show that the program is the kernel this command was built with.
+    /// leak.
     pub fn probe(&self) -> Result<&Path, String> {
         let output = process::run(&self.path, "--protocol", &[], process::TIMEOUT)?;
         if output != format!("{PROTOCOL}\n").as_bytes() {
@@ -79,10 +108,19 @@ impl Kernel {
     }
 
     pub fn check(&self, plan: &Plan) -> Result<Outcome, String> {
-        let request = Request::new(plan);
+        match self.replay(plan, &[])? {
+            Answer::Decided(outcome) => Ok(outcome),
+            Answer::Diverged { .. } => Err("invalid kernel response".into()),
+        }
+    }
+
+    /// Decides the plan, comparing its first steps with the decisions recorded for them.
+    /// The comparison is exact and is made by the kernel.
+    pub fn replay(&self, plan: &Plan, recorded: &[Decision]) -> Result<Answer, String> {
+        let request = Request::new(plan, recorded);
         let steps = u32::try_from(plan.steps.len()).unwrap_or(u32::MAX);
         let timeout = process::TIMEOUT + STEP_ALLOWANCE.saturating_mul(steps);
-        let output = process::run(&self.path, "check", &request.encode()?, timeout)?;
+        let output = process::run(&self.path, "check", request.encode(), timeout)?;
         request.decode(&output)
     }
 }

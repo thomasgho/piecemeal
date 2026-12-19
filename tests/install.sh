@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+root=$PWD
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 cp -R dist "$tmp/install path"
@@ -27,7 +28,18 @@ expect_failure() {
   grep -q "$1" error.log
 }
 
-mv "$worker" kernel
+# The installed command records its kernel's digest and runs nothing else.
+cp "$worker" kernel
+printf '#!/bin/sh\necho piecemeal/1\n' > "$worker"
+expect_failure 'is not the kernel this command was built with'
+rm "$worker"
+expect_failure 'cannot read'
+
+# A test build records no digest, so it reaches the handling of a kernel that misbehaves.
+cp "$root/target/debug/piecemeal" "install path/bin/piecemeal"
+cp kernel "$worker"
+./piecemeal doctor | grep -q 'did not record which kernel'
+rm "$worker"
 expect_failure 'cannot start'
 printf '#!/bin/sh\necho piecemeal/0\n' > "$worker"
 chmod +x "$worker"
@@ -37,10 +49,17 @@ expect_failure 'kernel failed'
 cat > "$worker" <<'EOF2'
 #!/bin/sh
 if [ "$1" = --protocol ]; then echo piecemeal/1; exit; fi
-cat > /dev/null
-echo '{"protocol":"piecemeal/1","decisions":[{"approve":[]},{"approve":[]}],"grants":[],"exposed":[]}'
+cat
+printf '\napprove\napprove\ngrants\nexposed secret\n'
 EOF2
 expect_failure 'did not reject a known leak'
+cat > "$worker" <<'EOF2'
+#!/bin/sh
+if [ "$1" = --protocol ]; then echo piecemeal/1; exit; fi
+sed 's/secret worker/worker secret/'
+printf '\napprove worker\nreject secret worker public\ngrants secret worker\nexposed secret worker\n'
+EOF2
+expect_failure 'understood the request differently'
 chmod -x "$worker"
 expect_failure 'cannot start'
 printf '#!/bin/sh\nhead -c 70000000 /dev/zero\n' > "$worker"

@@ -232,12 +232,12 @@ fn nothing_is_recorded_unless_every_step_is_decided() {
     let binary = broken.join("bin/piecemeal");
     refused(
         &piecemeal(&binary, &["record", "-"], &ledger, NEXT),
-        "kernel failed",
+        "is not the kernel this command was built with",
     );
     let fresh = scratch.file("fresh.sqlite");
     refused(
         &piecemeal(&binary, &["record", "-", "--create"], &fresh, RELEASE),
-        "kernel failed",
+        "is not the kernel this command was built with",
     );
 
     assert_eq!(status(&ledger), before);

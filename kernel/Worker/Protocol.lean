@@ -1,60 +1,110 @@
-import Lean.Data.Json.FromToJson.Basic
-import Lean.Data.Json.Parser
-import Lean.Data.Json.Printer
 import Piecemeal.Fast
 
-open Lean Piecemeal
+open Piecemeal
 
 namespace Worker
 
 def protocol := "piecemeal/1"
+
+/-- A plan, and for some of its changes the decision recorded when they were first made. -/
+structure Request where
+  plan : Plan
+  recorded : List (Option Decision)
 
 /-- Names are compared byte for byte, so only characters with one encoding are accepted. -/
 private def validName (name : String) : Bool :=
   !name.isEmpty && name.length ≤ 128 &&
     name.toList.all (fun char ↦ char.isAlphanum || "_-.:/".toList.contains char)
 
-private def names : Change → List Node
-  | .add edges | .remove edges => edges.flatMap (fun edge ↦ [edge.1, edge.2])
+private def pairs : List Node → Except String (List Edge)
+  | [] => pure []
+  | [_] => throw "an edge needs two nodes"
+  | first :: second :: rest => do return (first, second) :: (← pairs rest)
 
-private def parseChange (json : Json) : Except String Change := do
-  unless (← json.getObj?).size == 1 do throw "expected exactly one of add and remove"
-  let (change, edges) ← match json.getObjVal? "add" with
-    | .ok edges => pure (Change.add, edges)
-    | .error _ => pure (Change.remove, ← json.getObjVal? "remove")
-  let edges : List Edge ← fromJson? edges
-  if edges.isEmpty then throw "expected at least one edge"
-  return change edges
+private def flat (edges : List Edge) : List Node :=
+  edges.flatMap (fun edge ↦ [edge.1, edge.2])
 
-def parsePlan (line : String) : Except String Plan := do
-  let request ← Json.parse line
-  let version ← request.getObjValAs? String "protocol"
-  unless version == protocol do throw "unsupported protocol"
-  let sources ← request.getObjValAs? (List Node) "sources"
-  let sinks ← request.getObjValAs? (List Node) "sinks"
-  let steps ← request.getObjValAs? (List Json) "steps"
-  unless (← request.getObj?).size == 4 do throw "unexpected request field"
-  if sources.isEmpty || sinks.isEmpty || steps.isEmpty then
-    throw "sources, sinks and steps must all be nonempty"
-  unless distinct sources && distinct sinks do throw "duplicate endpoint"
-  let changes ← steps.mapM parseChange
-  unless (sources ++ sinks ++ changes.flatMap names).all validName do throw "invalid node name"
-  if separate : ∀ node ∈ sinks, node ∉ sources then
-    return ⟨sources, sinks, changes, separate⟩
-  else
-    throw "sources and sinks overlap"
+private def line (kind : String) (names : List Node) : String :=
+  " ".intercalate (kind :: names)
 
-private def encodeDecision : Decision → Json
-  | .approve nodes => Json.mkObj [("approve", toJson nodes)]
-  | .reject path => Json.mkObj [("reject", toJson path)]
+private def renderChange : Change → String
+  | .add edges => line "add" (flat edges)
+  | .remove edges => line "remove" (flat edges)
 
-def check (line : String) : Except String Json := do
-  let plan ← parsePlan line
-  let (fleet, decisions) := plan.runFast
-  return Json.mkObj [
-    ("protocol", toJson protocol),
-    ("decisions", toJson (decisions.map encodeDecision)),
-    ("grants", toJson fleet.edges),
-    ("exposed", toJson (fleet.paths.reverse.map Trail.node))]
+private def renderDecision : Decision → String
+  | .approve nodes => line "approve" nodes
+  | .reject nodes => line "reject" nodes
+
+private def named (kind : String) (text : String) : Except String (List Node) :=
+  match text.splitOn " " with
+  | first :: names =>
+    if first == kind && !names.isEmpty then pure names else throw s!"expected {kind}"
+  | [] => throw s!"expected {kind}"
+
+/-- Reads one line after the sinks: a change, or the decision recorded for the change
+before it. Steps are kept newest first. -/
+private def readStep (steps : List (Change × Option Decision)) (text : String) :
+    Except String (List (Change × Option Decision)) :=
+  match text.splitOn " ", steps with
+  | "add" :: names@(_ :: _), _ => do return (.add (← pairs names), none) :: steps
+  | "remove" :: names@(_ :: _), _ => do return (.remove (← pairs names), none) :: steps
+  | "approve" :: nodes, (change, none) :: earlier =>
+    pure ((change, some (.approve nodes)) :: earlier)
+  | "reject" :: nodes, (change, none) :: earlier =>
+    pure ((change, some (.reject nodes)) :: earlier)
+  | _, _ => throw s!"unexpected line: {text}"
+
+private def names (step : Change × Option Decision) : List Node :=
+  let changed := match step.1 with
+    | .add edges | .remove edges => flat edges
+  let decided := match step.2 with
+    | some (.approve nodes) | some (.reject nodes) => nodes
+    | none => []
+  changed ++ decided
+
+def parse (input : String) : Except String Request := do
+  match input.splitOn "\n" with
+  | version :: sources :: sinks :: rest =>
+    unless version == protocol do throw "unsupported protocol"
+    let sources ← named "sources" sources
+    let sinks ← named "sinks" sinks
+    unless rest.getLast? == some "" do throw "the request must end with a newline"
+    let steps := (← rest.dropLast.foldlM readStep []).reverse
+    if steps.isEmpty then throw "expected at least one step"
+    unless (sources ++ sinks ++ steps.flatMap names).all validName do
+      throw "invalid node name"
+    unless distinct sources && distinct sinks do throw "duplicate source or sink"
+    if separate : ∀ node ∈ sinks, node ∉ sources then
+      return ⟨⟨sources, sinks, steps.map (·.1), separate⟩, steps.map (·.2)⟩
+    else
+      throw "sources and sinks overlap"
+  | _ => throw "incomplete request"
+
+/-- The request as the kernel understood it. The command compares this with what it sent. -/
+def render (request : Request) : String :=
+  let steps := (request.plan.changes.zip request.recorded).flatMap fun (change, decision) ↦
+    renderChange change :: (decision.map renderDecision).toList
+  let head := [protocol, line "sources" request.plan.sources, line "sinks" request.plan.sinks]
+  "\n".intercalate (head ++ steps) ++ "\n"
+
+/-- The first recorded decision that differs from the one made now. -/
+private def divergence :
+    Nat → List (Option Decision) → List Decision → Option (Nat × Decision)
+  | revision, recorded :: expected, decision :: decisions =>
+    if recorded.all (· = decision) then divergence (revision + 1) expected decisions
+    else some (revision, decision)
+  | _, _, _ => none
+
+def check (input : String) : Except String String := do
+  let request ← parse input
+  let (fleet, decisions) := request.plan.runFast
+  let answer := match divergence 1 request.recorded decisions with
+    | some (revision, decision) => [s!"diverged {revision} {renderDecision decision}"]
+    | none =>
+      let fresh := (request.recorded.zip decisions).filterMap fun (recorded, decision) ↦
+        if recorded.isNone then some (renderDecision decision) else none
+      fresh ++ [line "grants" (flat fleet.edges),
+        line "exposed" (fleet.paths.reverse.map Trail.node)]
+  return render request ++ "\n" ++ "\n".intercalate answer ++ "\n"
 
 end Worker

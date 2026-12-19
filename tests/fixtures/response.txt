@@ -1,0 +1,14 @@
+piecemeal/1
+sources customer-data
+sinks public
+add customer-data writer
+remove customer-data writer
+add writer docs docs publisher
+add publisher public
+
+approve writer
+approve
+approve docs publisher
+reject customer-data writer docs publisher public
+grants writer docs docs publisher
+exposed customer-data writer docs publisher

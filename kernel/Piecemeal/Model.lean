@@ -35,5 +35,6 @@ structure Plan where
 inductive Decision where
   | approve (newlyExposed : List Node)
   | reject (witness : List Node)
+  deriving DecidableEq
 
 end Piecemeal

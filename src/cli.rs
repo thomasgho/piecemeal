@@ -48,9 +48,16 @@ fn print(text: impl AsRef<str>) -> Result<ExitCode, String> {
 }
 
 fn doctor() -> Result<ExitCode, String> {
-    let kernel = Kernel::bundled()?;
-    match kernel.probe() {
-        Ok(path) => print(format!("Kernel OK  {PROTOCOL}  {}", path.display())),
+    let probed = Kernel::bundled().and_then(|kernel| Ok(kernel.probe()?.to_path_buf()));
+    match probed {
+        Ok(path) => {
+            let pinned = if Kernel::pinned() {
+                ""
+            } else {
+                "\nThis build did not record which kernel it belongs to."
+            };
+            print(format!("Kernel OK  {PROTOCOL}  {}{pinned}", path.display()))
+        }
         Err(error) => {
             eprintln!("Kernel check failed: {error}");
             Ok(ExitCode::FAILURE)

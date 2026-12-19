@@ -40,21 +40,25 @@ def named(steps, labels):
 
 
 def check_worker(steps, labels):
-    request = {
-        "protocol": "piecemeal/1",
-        "sources": [labels[n] for n in sorted(SOURCES)],
-        "sinks": [labels[n] for n in sorted(SINKS)],
-        "steps": named(steps, labels),
-    }
+    lines = [
+        "piecemeal/1",
+        " ".join(["sources", *(labels[n] for n in sorted(SOURCES))]),
+        " ".join(["sinks", *(labels[n] for n in sorted(SINKS))]),
+        *(" ".join([op, *(labels[n] for edge in edges for n in edge)]) for op, edges in steps),
+    ]
+    request = "\n".join(lines) + "\n"
     result = subprocess.run(
         ["dist/libexec/piecemeal/kernel", "check"],
-        input=json.dumps(request) + "\n",
+        input=request,
         capture_output=True,
         text=True,
         timeout=5,
         check=True,
     )
-    return json.loads(result.stdout)["decisions"]
+    understood, answer = result.stdout.split("\n\n")
+    assert understood + "\n" == request
+    decided = [line.split(" ") for line in answer.splitlines()[: len(steps)]]
+    return [{verdict: nodes} for verdict, *nodes in decided]
 
 
 def check_cli(steps, decisions, labels):

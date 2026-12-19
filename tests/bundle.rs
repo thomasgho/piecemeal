@@ -102,78 +102,62 @@ fn the_longest_name_with_every_allowed_character_is_accepted() {
     assert_eq!(report["steps"][0]["newly_exposed"], json!([name]));
 }
 
-#[test]
-fn worker_reads_exactly_one_line() {
-    let request = include_str!("fixtures/request.json");
-    let compact = serde_json::from_str::<Value>(request).unwrap().to_string();
-    for input in [request.to_string(), format!("{compact}\n{compact}\n")] {
-        let result = run(
-            Command::new("dist/libexec/piecemeal/kernel").arg("check"),
-            &input,
-        );
-        assert_eq!(result.status.code(), Some(2), "{input}");
-        assert!(result.stdout.is_empty(), "{input}");
-    }
+fn kernel(request: &str) -> Output {
+    run(
+        Command::new("dist/libexec/piecemeal/kernel").arg("check"),
+        request,
+    )
 }
 
 #[test]
-fn worker_answers_the_example_request_with_the_example_response() {
-    let request: Value = serde_json::from_str(include_str!("fixtures/request.json")).unwrap();
-    let response: Value = serde_json::from_str(include_str!("fixtures/response.json")).unwrap();
-    let result = run(
-        Command::new("dist/libexec/piecemeal/kernel").arg("check"),
-        &request.to_string(),
-    );
+fn the_kernel_answers_the_fixture_request_with_the_fixture_response() {
+    let result = kernel(include_str!("fixtures/request.txt"));
     assert!(result.status.success());
     assert_eq!(
-        serde_json::from_slice::<Value>(&result.stdout).unwrap(),
-        response
+        String::from_utf8(result.stdout).unwrap(),
+        include_str!("fixtures/response.txt")
     );
 }
 
 #[test]
-fn worker_rejects_invalid_requests_before_returning_decisions() {
-    let valid = json!({
-        "protocol": "piecemeal/1",
-        "sources": ["s"],
-        "sinks": ["t"],
-        "steps": [{"add": [["s", "a"]]}]
-    });
-    for (field, value) in [
-        ("protocol", json!("piecemeal/0")),
-        ("sources", json!([])),
-        ("sources", json!(["s", "s"])),
-        ("sources", json!([0])),
-        ("sinks", json!(["s"])),
-        ("sinks", json!(["t", "t"])),
-        ("sinks", json!([""])),
-        ("sinks", json!(["caf\u{e9}"])),
-        ("sinks", json!(["\u{fffd}"])),
-        ("sinks", json!(["t".repeat(129)])),
-        ("steps", json!([])),
-        ("steps", json!([{}])),
-        ("steps", json!([{"add": []}])),
-        ("steps", json!([{"remove": []}])),
-        ("steps", json!([{"grant": [["s", "a"]]}])),
-        ("steps", json!([{"add": [["s"]]}])),
-        ("steps", json!([{"add": [[0, 1]]}])),
-        ("steps", json!([{"add": [["s", "a b"]]}])),
-        ("steps", json!([{"remove": [["", "t"]]}])),
-        (
-            "steps",
-            json!([{"add": [["s", "a"]], "remove": [["a", "t"]]}]),
-        ),
-        ("steps", json!([{"add": [["s", "a"]], "extra": 1}])),
-        ("extra", json!(true)),
+fn the_kernel_refuses_a_request_it_cannot_read_in_full() {
+    let valid = "piecemeal/1\nsources s\nsinks t\nadd s a\n";
+    assert!(kernel(valid).status.success());
+    let long = format!("sinks {}", "t".repeat(129));
+    for (old, new) in [
+        ("piecemeal/1", "piecemeal/0"),
+        ("piecemeal/1\n", ""),
+        ("sources s", "sources"),
+        ("sources s", "sources s s"),
+        ("sources s", "source s"),
+        ("sources s\n", ""),
+        ("sinks t", "sinks s"),
+        ("sinks t", "sinks t t"),
+        ("sinks t", "sinks"),
+        ("sinks t", "sinks caf\u{e9}"),
+        ("sinks t", "sinks \u{fffd}"),
+        ("sinks t", long.as_str()),
+        ("add s a\n", ""),
+        ("add s a", "add"),
+        ("add s a", "add s"),
+        ("add s a", "add s a b"),
+        ("add s a", "add s  a"),
+        ("add s a", "add s a "),
+        ("add s a", " add s a"),
+        ("add s a", "grant s a"),
+        ("add s a", "add s a\nadd"),
+        ("add s a", "approve\nadd s a"),
+        ("add s a", "add s a\napprove\napprove"),
+        ("add s a", "add s\ta"),
+        ("add s a\n", "add s a"),
+        ("add s a\n", "add s a\n\n"),
+        ("add s a\n", "add s a\r\n"),
     ] {
-        let mut request = valid.clone();
-        request[field] = value;
-        let result = run(
-            Command::new("dist/libexec/piecemeal/kernel").arg("check"),
-            &request.to_string(),
-        );
-        assert_eq!(result.status.code(), Some(2), "{request}");
-        assert!(result.stdout.is_empty(), "{request}");
-        assert!(!result.stderr.is_empty(), "{request}");
+        assert!(valid.contains(old), "{old:?}");
+        let request = valid.replacen(old, new, 1);
+        let result = kernel(&request);
+        assert_eq!(result.status.code(), Some(2), "{request:?}");
+        assert!(result.stdout.is_empty(), "{request:?}");
+        assert!(!result.stderr.is_empty(), "{request:?}");
     }
 }

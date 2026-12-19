@@ -22,9 +22,10 @@ lint:
 
 build:
 	cd kernel && lake build
-	cargo build --locked --release
+	install -Dm755 -s kernel/.lake/build/bin/kernel dist/libexec/piecemeal/kernel
+	PIECEMEAL_KERNEL_SHA256=$$(sha256sum dist/libexec/piecemeal/kernel | cut -d ' ' -f 1) \
+		cargo build --locked --release
 	install -Dm755 target/release/piecemeal dist/bin/piecemeal
-	install -Dm755 kernel/.lake/build/bin/kernel dist/libexec/piecemeal/kernel
 
 test: build
 	cargo test --locked
