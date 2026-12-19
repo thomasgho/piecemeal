@@ -3,3 +3,7 @@ import Piecemeal.Semantics
 import Piecemeal.Closure
 import Piecemeal.Step
 import Piecemeal.History
+import Piecemeal.Proofs.Exposure
+import Piecemeal.Proofs.Closure
+import Piecemeal.Proofs.Step
+import Piecemeal.Proofs.History
