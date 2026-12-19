@@ -2,9 +2,9 @@ import Piecemeal.Semantics
 
 open Piecemeal
 
-private def writer : Node := 0
-private def store : Node := 1
-private def reader : Node := 2
+private def writer : Node := "writer"
+private def store : Node := "store"
+private def reader : Node := "reader"
 
 private def initial : Exposure := fun node ↦ node == writer
 private def afterWrite := transfer initial writer store

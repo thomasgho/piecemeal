@@ -6,7 +6,11 @@ def main (args : List String) : IO UInt32 := do
     IO.println Worker.protocol
     return 0
   | ["check"] =>
-    let input ← (← IO.getStdin).getLine
+    let stdin ← IO.getStdin
+    let input ← stdin.getLine
+    unless (← stdin.getLine).isEmpty do
+      IO.eprintln "expected a single line"
+      return 2
     match Worker.check input with
     | .ok result =>
       IO.println result.compress

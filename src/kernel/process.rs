@@ -5,7 +5,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 const TIMEOUT: Duration = Duration::from_secs(5);
-const MAX_RESPONSE: u64 = 4 * 1024 * 1024;
+const MAX_RESPONSE: u64 = 64 * 1024 * 1024;
 
 fn wait(child: &mut Child) -> Result<(), String> {
     let deadline = Instant::now() + TIMEOUT;
@@ -42,15 +42,11 @@ pub(super) fn run(path: &Path, command: &str, input: &[u8]) -> Result<Vec<u8>, S
             stdout.take(MAX_RESPONSE + 1).read_to_end(&mut output)?;
             Ok::<_, std::io::Error>(output)
         });
-        if let Err(error) = wait(&mut child) {
+        let exited = wait(&mut child);
+        if exited.is_err() {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(error);
         }
-        writer
-            .join()
-            .map_err(|_| "kernel writer failed")?
-            .map_err(|error| error.to_string())?;
         let output = reader
             .join()
             .map_err(|_| "kernel reader failed")?
@@ -58,6 +54,11 @@ pub(super) fn run(path: &Path, command: &str, input: &[u8]) -> Result<Vec<u8>, S
         if output.len() > MAX_RESPONSE as usize {
             return Err("kernel response too large".into());
         }
+        exited?;
+        writer
+            .join()
+            .map_err(|_| "kernel writer failed")?
+            .map_err(|error| error.to_string())?;
         Ok(output)
     })
 }

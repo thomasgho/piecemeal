@@ -79,8 +79,10 @@ theorem moves_covered {grants : Grants} {before holds : Exposure} (property : No
 theorem candidate_grants (tracked : Tracks sources sinks fleet timeline) (change : Change)
     (edge : Edge) :
     change.apply timeline.current edge ↔ edge ∈ candidateEdges fleet change := by
-  rw [mem_candidateEdges, ← tracked.grants edge]
-  rfl
+  rw [mem_candidateEdges]
+  cases change with
+  | add edges => exact or_congr_left (tracked.grants edge)
+  | remove edges => exact and_congr_left' (tracked.grants edge)
 
 theorem candidate_grounded (tracked : Tracks sources sinks fleet timeline) (change : Change) :
     Grounded sources (change.apply timeline.current :: timeline)

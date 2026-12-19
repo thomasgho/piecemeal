@@ -32,12 +32,16 @@ def check_witness(path, revisions):
         assert revision < len(revisions), f"no chronological path for {path}"
 
 
-def check_worker(steps):
+def named(steps, labels):
+    return [{op: [[labels[a], labels[b]] for a, b in edges]} for op, edges in steps]
+
+
+def check_worker(steps, labels):
     request = {
         "protocol": "piecemeal/1",
-        "sources": sorted(SOURCES),
-        "sinks": sorted(SINKS),
-        "steps": steps,
+        "sources": [labels[n] for n in sorted(SOURCES)],
+        "sinks": [labels[n] for n in sorted(SINKS)],
+        "steps": named(steps, labels),
     }
     result = subprocess.run(
         ["dist/libexec/piecemeal/kernel", "check"],
@@ -55,10 +59,7 @@ def check_cli(steps, decisions, labels):
         "version": 1,
         "sources": [labels[n] for n in sorted(SOURCES)],
         "sinks": [labels[n] for n in sorted(SINKS)],
-        "steps": [
-            {op: [[labels[a], labels[b]] for a, b in edges] for op, edges in change.items() if edges}
-            for change in steps
-        ],
+        "steps": named(steps, labels),
     }
     result = subprocess.run(
         ["dist/bin/piecemeal", "check", "-", "--json"],
@@ -73,35 +74,37 @@ def check_cli(steps, decisions, labels):
     assert report["protocol"] == "piecemeal/1"
     for decision, actual in zip(decisions, report["steps"], strict=True):
         if "reject" in decision:
-            path = [labels[n] for n in decision["reject"]]
+            path = decision["reject"]
             assert actual == {"decision": "reject", "code": "PM001", "witness": path}
         else:
-            new = [labels[n] for n in decision["approve"]]
+            new = decision["approve"]
             assert actual == {"decision": "approve", "newly_exposed": new}
 
 
 def check_history(seed):
     rng = random.Random(seed)
-    steps = []
-    for _ in range(30):
-        change = {"add": [], "remove": []}
-        change[rng.choice(("add", "remove"))] = rng.sample(EDGES, rng.randint(1, 5))
-        steps.append(change)
-
-    decisions = check_worker(steps)
+    steps = [
+        (rng.choice(("add", "remove")), rng.sample(EDGES, rng.randint(1, 5)))
+        for _ in range(30)
+    ]
     labels = ["a", "A", "docs:v1", "git:/repo", "node-10", "node-2"]
     rng.shuffle(labels)
+    decisions = check_worker(steps, labels)
     check_cli(steps, decisions, labels)
     states = {SOURCES}
     revisions = [set()]
-    for change, decision in zip(steps, decisions, strict=True):
-        edges = (revisions[-1] - set(change["remove"])) | set(change["add"])
+    for (op, changed), decision in zip(steps, decisions, strict=True):
+        decision = {
+            verdict: [labels.index(name) for name in nodes]
+            for verdict, nodes in decision.items()
+        }
+        edges = revisions[-1] | set(changed) if op == "add" else revisions[-1] - set(changed)
         candidates = possible_states(states, edges)
         if any(state & SINKS for state in candidates):
             check_witness(decision["reject"], revisions + [edges])
         else:
             new = set().union(*candidates) - set().union(*states)
-            assert sorted(decision["approve"]) == sorted(new), f"history {seed}: {change}"
+            assert sorted(decision["approve"]) == sorted(new), f"history {seed}: {op} {changed}"
             states = candidates
             revisions.append(edges)
     return len(steps)

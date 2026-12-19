@@ -22,8 +22,9 @@ def Timeline.current : Timeline → Grants
   | [] => fun _ ↦ False
   | grants :: _ => grants
 
-def Change.apply (change : Change) (before : Grants) : Grants :=
-  fun edge ↦ (before edge ∧ edge ∉ change.remove) ∨ edge ∈ change.add
+def Change.apply : Change → Grants → Grants
+  | .add edges, before => fun edge ↦ before edge ∨ edge ∈ edges
+  | .remove edges, before => fun edge ↦ before edge ∧ edge ∉ edges
 
 def Decision.rejects : Decision → Bool
   | .approve _ => false

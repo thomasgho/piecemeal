@@ -1,6 +1,6 @@
 namespace Piecemeal
 
-abbrev Node := Nat
+abbrev Node := String
 abbrev Edge := Node × Node
 abbrev Exposure := Node → Bool
 
@@ -21,9 +21,10 @@ structure Fleet where
   paths : Trails
   edges : List Edge
 
-structure Change where
-  add : List Edge
-  remove : List Edge
+inductive Change where
+  | add (edges : List Edge)
+  /-- Counts only once enforcement confirms the edges are out of force. -/
+  | remove (edges : List Edge)
 
 structure Plan where
   sources : List Node

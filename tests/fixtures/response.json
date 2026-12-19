@@ -1,0 +1,9 @@
+{
+  "protocol": "piecemeal/1",
+  "decisions": [
+    {"approve": ["writer"]},
+    {"approve": []},
+    {"approve": ["docs", "publisher"]},
+    {"reject": ["customer-data", "writer", "docs", "publisher", "public"]}
+  ]
+}

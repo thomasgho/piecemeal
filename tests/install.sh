@@ -36,6 +36,8 @@ printf '#!/bin/sh\nexit 1\n' > "$worker"
 expect_failure 'kernel failed'
 chmod -x "$worker"
 expect_failure 'cannot start'
-printf '#!/bin/sh\nexec sleep 30\n' > "$worker"
+printf '#!/bin/sh\nhead -c 70000000 /dev/zero\n' > "$worker"
 chmod +x "$worker"
+expect_failure 'response too large'
+printf '#!/bin/sh\nexec sleep 30\n' > "$worker"
 expect_failure 'did not respond'

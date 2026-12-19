@@ -9,13 +9,22 @@ namespace Worker
 
 def protocol := "piecemeal/1"
 
+/-- Names are compared exactly, so only names with a single spelling are accepted. -/
+private def validName (name : String) : Bool :=
+  !name.isEmpty && name.length ≤ 128 &&
+    name.toList.all (fun char ↦ char.isAlphanum || "_-.:/".toList.contains char)
+
+private def names : Change → List Node
+  | .add edges | .remove edges => edges.flatMap (fun edge ↦ [edge.1, edge.2])
+
 private def parseChange (json : Json) : Except String Change := do
-  let add ← json.getObjValAs? (List Edge) "add"
-  let remove ← json.getObjValAs? (List Edge) "remove"
-  unless (← json.getObj?).size == 2 do throw "unexpected change field"
-  if add.isEmpty == remove.isEmpty then
-    throw "expected exactly one nonempty edge list"
-  return ⟨add, remove⟩
+  unless (← json.getObj?).size == 1 do throw "expected exactly one of add and remove"
+  let (change, edges) ← match json.getObjVal? "add" with
+    | .ok edges => pure (Change.add, edges)
+    | .error _ => pure (Change.remove, ← json.getObjVal? "remove")
+  let edges : List Edge ← fromJson? edges
+  if edges.isEmpty then throw "expected at least one edge"
+  return change edges
 
 def parsePlan (line : String) : Except String Plan := do
   let request ← Json.parse line
@@ -29,6 +38,7 @@ def parsePlan (line : String) : Except String Plan := do
     throw "sources, sinks and steps must all be nonempty"
   unless sources.Nodup ∧ sinks.Nodup do throw "duplicate endpoint"
   let changes ← steps.mapM parseChange
+  unless (sources ++ sinks ++ changes.flatMap names).all validName do throw "invalid node name"
   if separate : ∀ node ∈ sinks, node ∉ sources then
     return ⟨sources, sinks, changes, separate⟩
   else

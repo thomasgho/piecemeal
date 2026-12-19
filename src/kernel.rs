@@ -3,6 +3,7 @@ mod protocol;
 
 use crate::Plan;
 use protocol::Request;
+use serde::Deserialize;
 use std::env;
 use std::path::{Path, PathBuf};
 
@@ -12,10 +13,13 @@ pub struct Kernel {
     path: PathBuf,
 }
 
-#[derive(Debug, PartialEq, Eq)]
-pub enum Decision<'a> {
-    Approve { newly_exposed: Vec<&'a str> },
-    Reject { witness: Vec<&'a str> },
+#[derive(Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Decision {
+    /// The nodes the change newly exposes.
+    Approve(Vec<String>),
+    /// A route from a source to a sink that the change would complete.
+    Reject(Vec<String>),
 }
 
 impl Kernel {
@@ -40,7 +44,7 @@ impl Kernel {
         Ok(&self.path)
     }
 
-    pub fn check<'a>(&self, plan: &'a Plan) -> Result<Vec<Decision<'a>>, String> {
+    pub fn check(&self, plan: &Plan) -> Result<Vec<Decision>, String> {
         let request = Request::new(plan);
         let output = process::run(&self.path, "check", &request.encode()?)?;
         request.decode(&output)

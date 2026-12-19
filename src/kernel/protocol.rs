@@ -1,66 +1,30 @@
 use super::{Decision, PROTOCOL};
-use crate::plan::{Change, Edge, Plan};
+use crate::plan::{Change, Plan};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
-
-type NodeId = usize;
 
 #[derive(Serialize)]
 pub(super) struct Request<'a> {
     protocol: &'static str,
-    sources: Vec<NodeId>,
-    sinks: Vec<NodeId>,
-    steps: Vec<IndexedChange>,
-    #[serde(skip)]
-    names: Vec<&'a str>,
-}
-
-#[derive(Serialize, Default)]
-struct IndexedChange {
-    add: Vec<[NodeId; 2]>,
-    remove: Vec<[NodeId; 2]>,
+    sources: &'a [String],
+    sinks: &'a [String],
+    steps: &'a [Change],
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Response {
     protocol: String,
-    decisions: Vec<IndexedDecision>,
-}
-
-#[derive(Deserialize)]
-#[serde(rename_all = "lowercase")]
-enum IndexedDecision {
-    Approve(Vec<NodeId>),
-    Reject(Vec<NodeId>),
+    decisions: Vec<Decision>,
 }
 
 impl<'a> Request<'a> {
     pub(super) fn new(plan: &'a Plan) -> Self {
-        let names = node_names(plan);
-        let index = |name: &String| names.binary_search(&name.as_str()).expect("indexed node");
-        let edge = |[from, to]: &Edge| [index(from), index(to)];
-        let steps = plan
-            .steps
-            .iter()
-            .map(|change| match change {
-                Change::Add(edges) => IndexedChange {
-                    add: edges.iter().map(edge).collect(),
-                    ..Default::default()
-                },
-                Change::Remove(edges) => IndexedChange {
-                    remove: edges.iter().map(edge).collect(),
-                    ..Default::default()
-                },
-            })
-            .collect();
-
         Self {
             protocol: PROTOCOL,
-            sources: plan.sources.iter().map(index).collect(),
-            sinks: plan.sinks.iter().map(index).collect(),
-            steps,
-            names,
+            sources: &plan.sources,
+            sinks: &plan.sinks,
+            steps: &plan.steps,
         }
     }
 
@@ -70,59 +34,43 @@ impl<'a> Request<'a> {
         Ok(line)
     }
 
-    pub(super) fn decode(&self, output: &[u8]) -> Result<Vec<Decision<'a>>, String> {
+    pub(super) fn decode(&self, output: &[u8]) -> Result<Vec<Decision>, String> {
         let response: Response = serde_json::from_slice(output)
             .map_err(|error| format!("invalid kernel response: {error}"))?;
         if response.protocol != PROTOCOL || response.decisions.len() != self.steps.len() {
             return Err("kernel protocol or decision count mismatch".into());
         }
-        response
-            .decisions
-            .into_iter()
-            .map(|decision| self.resolve(decision))
-            .collect()
+        let nodes = self.nodes();
+        for decision in &response.decisions {
+            let (Decision::Approve(named) | Decision::Reject(named)) = decision;
+            if let Some(unknown) = named.iter().find(|name| !nodes.contains(name.as_str())) {
+                return Err(format!("unknown kernel node {unknown:?}"));
+            }
+            if let Decision::Reject(witness) = decision {
+                self.check_endpoints(witness)?;
+            }
+        }
+        Ok(response.decisions)
     }
 
-    fn resolve(&self, decision: IndexedDecision) -> Result<Decision<'a>, String> {
-        match decision {
-            IndexedDecision::Approve(nodes) => Ok(Decision::Approve {
-                newly_exposed: self.labels(nodes)?,
-            }),
-            IndexedDecision::Reject(nodes) => {
-                let [first, .., last] = nodes.as_slice() else {
-                    return Err("invalid kernel witness".into());
-                };
-                if !self.sources.contains(first) || !self.sinks.contains(last) {
-                    return Err("invalid kernel witness".into());
-                }
-                Ok(Decision::Reject {
-                    witness: self.labels(nodes)?,
-                })
+    fn check_endpoints(&self, witness: &[String]) -> Result<(), String> {
+        match witness {
+            [first, .., last] if self.sources.contains(first) && self.sinks.contains(last) => {
+                Ok(())
             }
+            _ => Err("invalid kernel witness".into()),
         }
     }
 
-    fn labels(&self, nodes: Vec<NodeId>) -> Result<Vec<&'a str>, String> {
+    fn nodes(&self) -> BTreeSet<&'a str> {
+        let mut nodes = BTreeSet::new();
+        nodes.extend(self.sources.iter().chain(self.sinks).map(String::as_str));
+        for change in self.steps {
+            let (Change::Add(edges) | Change::Remove(edges)) = change;
+            nodes.extend(edges.iter().flatten().map(String::as_str));
+        }
         nodes
-            .into_iter()
-            .map(|id| {
-                self.names
-                    .get(id)
-                    .copied()
-                    .ok_or_else(|| format!("unknown kernel node {id}"))
-            })
-            .collect()
     }
-}
-
-fn node_names(plan: &Plan) -> Vec<&str> {
-    let mut names = BTreeSet::new();
-    names.extend(plan.sources.iter().chain(&plan.sinks).map(String::as_str));
-    for change in &plan.steps {
-        let (Change::Add(edges) | Change::Remove(edges)) = change;
-        names.extend(edges.iter().flatten().map(String::as_str));
-    }
-    names.into_iter().collect()
 }
 
 #[cfg(test)]

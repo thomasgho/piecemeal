@@ -36,6 +36,11 @@ fn invalid_inputs_never_produce_a_verdict() {
         "version: 1\nsources: [x]\nsinks: [y]\nsteps: [{add: [[x]]}]",
         "version: 1\nsources: [x]\nsinks: [y]\nsteps: [{add: [[x, y]], remove: [[x, y]]}]",
         "version: 1\nsources: [x]\nsinks: [y]\nsteps: [{add: [[x, y]], typo: 1}]",
+        "version: 1\nsources: [x]\nsinks: [y]\nsteps: [{add: [[x, caf\u{e9}]]}]",
+        &format!(
+            "version: 1\nsources: [x]\nsinks: [y]\nsteps: [{{add: [[x, {}]]}}]",
+            "n".repeat(129)
+        ),
     ] {
         let result = run(
             Command::new(env!("CARGO_BIN_EXE_piecemeal")).args(["check", "--json", "-"]),

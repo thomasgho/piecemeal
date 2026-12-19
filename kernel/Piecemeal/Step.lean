@@ -5,9 +5,10 @@ namespace Piecemeal
 def initialFleet (sources : List Node) : Fleet :=
   ⟨sources.map (fun node ↦ ⟨node, []⟩), []⟩
 
-def candidateEdges (fleet : Fleet) (change : Change) : List Edge :=
-  let retained := fleet.edges.filter (fun edge ↦ !change.remove.contains edge)
-  (retained ++ change.add).eraseDups
+def candidateEdges (fleet : Fleet) : Change → List Edge
+  | .add edges =>
+    fleet.edges ++ (edges.filter (fun edge ↦ !fleet.edges.contains edge)).eraseDups
+  | .remove edges => fleet.edges.filter (fun edge ↦ !edges.contains edge)
 
 def findSink (paths : Trails) (sinks : List Node) : Option Trail :=
   paths.find? (fun path ↦ sinks.contains path.node)

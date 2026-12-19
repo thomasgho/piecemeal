@@ -66,10 +66,7 @@ fn check(path: &Path, format: Format) -> Result<ExitCode, String> {
         Format::Text => report::text(path, &decisions),
         Format::Json => report::json(&decisions),
     }
-    if decisions
-        .iter()
-        .any(|d| matches!(d, Decision::Reject { .. }))
-    {
+    if decisions.iter().any(|d| matches!(d, Decision::Reject(_))) {
         Ok(ExitCode::FAILURE)
     } else {
         Ok(ExitCode::SUCCESS)

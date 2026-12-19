@@ -1,8 +1,9 @@
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io::Read;
 
 const MAX_INPUT: u64 = 1024 * 1024;
+const MAX_NAME: usize = 128;
 
 pub(crate) type Edge = [String; 2];
 
@@ -12,6 +13,8 @@ pub struct Plan {
     pub(crate) steps: Vec<Change>,
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "lowercase")]
 pub(crate) enum Change {
     Add(Vec<Edge>),
     Remove(Vec<Edge>),
@@ -95,6 +98,9 @@ impl Step {
 }
 
 fn validate_name(name: &str) -> Result<(), String> {
+    if name.len() > MAX_NAME {
+        return Err(format!("node name exceeds {MAX_NAME} bytes"));
+    }
     if name.is_empty()
         || !name
             .bytes()

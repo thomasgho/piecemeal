@@ -2,16 +2,17 @@ import Piecemeal.History
 
 open Piecemeal
 
-private def grant (edge : Edge) : Change := ⟨[edge], []⟩
-private def revoke (edge : Edge) : Change := ⟨[], [edge]⟩
+private def grant (edge : Edge) : Change := .add [edge]
+private def revoke (edge : Edge) : Change := .remove [edge]
 
 private def checkHistory (changes : List Change) : List Decision :=
-  (runHistory [0] [2] changes).2
+  (runHistory ["s"] ["t"] changes).2
 
-#guard match checkHistory [grant (0, 1), revoke (0, 1), grant (1, 2)] with
-  | [.approve [1], .approve [], .reject [0, 1, 2]] => true
+#guard match checkHistory [grant ("s", "a"), revoke ("s", "a"), grant ("a", "t")] with
+  | [.approve ["a"], .approve [], .reject ["s", "a", "t"]] => true
   | _ => false
 
-#guard match checkHistory [grant (1, 2), grant (0, 1), revoke (1, 2), grant (0, 1)] with
-  | [.approve [], .reject [0, 1, 2], .approve [], .approve [1]] => true
+#guard match checkHistory
+    [grant ("a", "t"), grant ("s", "a"), revoke ("a", "t"), grant ("s", "a")] with
+  | [.approve [], .reject ["s", "a", "t"], .approve [], .approve ["a"]] => true
   | _ => false

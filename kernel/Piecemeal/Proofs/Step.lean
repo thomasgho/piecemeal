@@ -27,13 +27,30 @@ theorem initial_safe (sources sinks : List Node)
   intro node sink known
   exact separate node sink ((exposed_initial sources node).mp known)
 
+theorem not_contains (edges : List Edge) (edge : Edge) :
+    (!edges.contains edge) = true ↔ edge ∉ edges := by
+  rw [Bool.not_eq_true', ← Bool.not_eq_true, List.contains_iff_mem]
+
 theorem mem_candidateEdges (fleet : Fleet) (change : Change) (edge : Edge) :
     edge ∈ candidateEdges fleet change ↔
-      (edge ∈ fleet.edges ∧ edge ∉ change.remove) ∨ edge ∈ change.add := by
-  have kept : (!change.remove.contains edge) = true ↔ edge ∉ change.remove := by
-    rw [Bool.not_eq_true', ← Bool.not_eq_true, List.contains_iff_mem]
-  unfold candidateEdges
-  rw [List.mem_eraseDups, List.mem_append, List.mem_filter, kept]
+      change.apply (fun granted ↦ granted ∈ fleet.edges) edge := by
+  cases change with
+  | add edges =>
+    unfold candidateEdges
+    rw [List.mem_append, List.mem_eraseDups, List.mem_filter, not_contains]
+    constructor
+    · rintro (granted | ⟨added, _⟩)
+      · exact .inl granted
+      · exact .inr added
+    · rintro (granted | added)
+      · exact .inl granted
+      · by_cases granted : edge ∈ fleet.edges
+        · exact .inl granted
+        · exact .inr ⟨added, granted⟩
+  | remove edges =>
+    unfold candidateEdges
+    rw [List.mem_filter, not_contains]
+    rfl
 
 theorem step_rejects (fleet : Fleet) (sinks : List Node) (change : Change) (path : Trail)
     (hit : findSink (closure fleet.paths (candidateEdges fleet change)) sinks = some path) :
