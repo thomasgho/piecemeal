@@ -3,7 +3,9 @@ use crate::plan::{Change, Plan};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::fs::OpenOptions;
 use std::io::Read;
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::time::Duration;
 
@@ -226,10 +228,20 @@ fn load(connection: &Connection) -> Result<Option<History>, String> {
     if identity != (APPLICATION_ID, i64::from(FORMAT)) {
         return Err("not a ledger this version can read".into());
     }
-    let mut schema: Vec<String> = connection
-        .prepare("SELECT sql FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'")
-        .and_then(|mut statement| statement.query_map([], |row| row.get(0))?.collect())
+    let objects: Vec<(String, Option<String>)> = connection
+        .prepare("SELECT name, sql FROM sqlite_schema")
+        .and_then(|mut statement| {
+            statement
+                .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect()
+        })
         .map_err(text)?;
+    // SQLite keeps the "sqlite_" prefix for its own tables, such as statistics.
+    let mut schema: Vec<String> = objects
+        .into_iter()
+        .filter(|(name, _)| !name.starts_with("sqlite_"))
+        .map(|(_, sql)| sql.unwrap_or_default())
+        .collect();
     schema.sort();
     let mut expected = SCHEMA.map(String::from);
     expected.sort();
@@ -306,8 +318,17 @@ pub fn preview(kernel: &Kernel, path: &Path, plan: &Plan) -> Result<Admission, S
 
 /// Decides the plan's steps after the recorded entries and records them, all or none.
 pub fn record(kernel: &Kernel, path: &Path, plan: &Plan) -> Result<Admission, String> {
-    let flags = OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_CREATE;
-    let mut connection = connect(path, flags)?;
+    // A ledger describes who can reach what, so a new one is readable by its owner only.
+    if !path.as_os_str().is_empty() {
+        OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(path)
+            .map_err(text)?;
+    }
+    let mut connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     // The write lock is held while the kernel runs, so writers queue behind one another.
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)

@@ -5,8 +5,9 @@ use args::{Command, Format, Template};
 use piecemeal::ledger::{self, History, Replay};
 use piecemeal::{Decision, Kernel, PROTOCOL, Plan};
 use std::ffi::OsString;
-use std::fs::File;
+use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -160,7 +161,12 @@ fn explain(revision: usize, file: &Path, format: Format) -> Result<ExitCode, Str
 
 fn export(file: &Path, out: &Path) -> Result<ExitCode, String> {
     let (history, _) = named(file, ledger::verified(&Kernel::bundled()?, file))?;
-    let bundle = named(out, File::create_new(out).map_err(|e| e.to_string()))?;
+    let created = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(out);
+    let bundle = named(out, created.map_err(|e| e.to_string()))?;
     let mut writer = BufWriter::new(bundle);
     let written = serde_json::to_writer(&mut writer, &history)
         .map_err(|e| e.to_string())

@@ -34,6 +34,13 @@ chmod +x "$worker"
 expect_failure 'unexpected kernel response'
 printf '#!/bin/sh\nexit 1\n' > "$worker"
 expect_failure 'kernel failed'
+cat > "$worker" <<'EOF2'
+#!/bin/sh
+if [ "$1" = --protocol ]; then echo piecemeal/1; exit; fi
+cat > /dev/null
+echo '{"protocol":"piecemeal/1","decisions":[{"approve":[]},{"approve":[]}],"grants":[],"exposed":[]}'
+EOF2
+expect_failure 'did not reject a known leak'
 chmod -x "$worker"
 expect_failure 'cannot start'
 printf '#!/bin/sh\nhead -c 70000000 /dev/zero\n' > "$worker"

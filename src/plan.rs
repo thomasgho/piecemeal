@@ -1,9 +1,53 @@
+use serde::de::{Deserializer, Error, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
+use std::cell::Cell;
 use std::collections::BTreeSet;
+use std::fmt;
 use std::io::Read;
+use std::marker::PhantomData;
 
 const MAX_INPUT: u64 = 1024 * 1024;
 const MAX_NAME: usize = 128;
+const MAX_ITEMS: usize = 100_000;
+
+thread_local! {
+    static ITEMS: Cell<usize> = const { Cell::new(0) };
+}
+
+/// Reads a list while counting its items against one limit for the whole plan. A YAML alias
+/// can repeat a list without repeating its text, so the size of the file is no bound.
+fn counted<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    struct Counted<T>(PhantomData<T>);
+
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for Counted<T> {
+        type Value = Vec<T>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+            formatter.write_str("a list")
+        }
+
+        fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Vec<T>, A::Error> {
+            let mut items = Vec::new();
+            while let Some(item) = list.next_element()? {
+                let read = ITEMS.get() + 1;
+                if read > MAX_ITEMS {
+                    return Err(A::Error::custom(format!(
+                        "the plan holds more than {MAX_ITEMS} steps and edges"
+                    )));
+                }
+                ITEMS.set(read);
+                items.push(item);
+            }
+            Ok(items)
+        }
+    }
+
+    deserializer.deserialize_seq(Counted(PhantomData))
+}
 
 pub type Edge = [String; 2];
 
@@ -24,17 +68,20 @@ pub enum Change {
 #[serde(deny_unknown_fields)]
 struct Document {
     version: u32,
+    #[serde(deserialize_with = "counted")]
     sources: Vec<String>,
+    #[serde(deserialize_with = "counted")]
     sinks: Vec<String>,
+    #[serde(deserialize_with = "counted")]
     steps: Vec<Step>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Step {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "counted")]
     add: Vec<Edge>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "counted")]
     remove: Vec<Edge>,
 }
 
@@ -48,6 +95,7 @@ impl Plan {
         if data.len() > MAX_INPUT as usize {
             return Err("plan exceeds 1 MiB".into());
         }
+        ITEMS.set(0);
         let document: Document = serde_yaml_ng::from_slice(&data).map_err(|e| e.to_string())?;
         document.validate()
     }

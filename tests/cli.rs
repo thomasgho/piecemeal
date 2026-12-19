@@ -51,3 +51,24 @@ fn invalid_inputs_never_produce_a_verdict() {
         assert!(result.stderr.starts_with(b"piecemeal: -: "), "{plan}");
     }
 }
+
+#[test]
+fn aliases_cannot_expand_a_small_plan_without_bound() {
+    let edges = vec!["[x, n]"; 100].join(", ");
+    let repeats = "  - add: *edges\n".repeat(1001);
+    let plan = format!(
+        "version: 1\nsources: [x]\nsinks: [y]\nsteps:\n  - add: &edges [{edges}]\n{repeats}"
+    );
+    assert!(plan.len() < 20_000);
+    let result = run(
+        Command::new(env!("CARGO_BIN_EXE_piecemeal")).args(["check", "-"]),
+        &plan,
+    );
+    assert_eq!(result.status.code(), Some(2));
+    assert!(result.stdout.is_empty());
+    let message = String::from_utf8_lossy(&result.stderr);
+    assert!(
+        message.contains("more than 100000 steps and edges"),
+        "{message}"
+    );
+}

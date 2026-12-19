@@ -353,6 +353,14 @@ fn a_replaced_row_or_a_changed_schema_is_refused() {
         .unwrap();
     refused(&cli(&["status"], &unguarded, ""), "were changed");
 
+    let planted = scratch.file("planted.sqlite");
+    cli(&["record", "-"], &planted, RELEASE);
+    Connection::open(&planted)
+        .unwrap()
+        .execute_batch("CREATE TABLE sqliteX_stat (x)")
+        .unwrap();
+    refused(&cli(&["status"], &planted, ""), "were changed");
+
     let analyzed = scratch.file("analyzed.sqlite");
     cli(&["record", "-"], &analyzed, RELEASE);
     let connection = Connection::open(&analyzed).unwrap();
@@ -387,6 +395,11 @@ fn an_exported_history_verifies_only_against_its_own_head() {
 
     let export = cli(&["audit", "export", "--out", path], &ledger, "");
     assert_eq!(export.status.code(), Some(0));
+    for private in [&ledger, &out] {
+        let mode =
+            std::os::unix::fs::PermissionsExt::mode(&fs::metadata(private).unwrap().permissions());
+        assert_eq!(mode & 0o777, 0o600, "{}", private.display());
+    }
     assert!(String::from_utf8_lossy(&export.stdout).contains(&head));
     let again = cli(&["audit", "export", "--out", path], &ledger, "");
     refused(&again, "exists");

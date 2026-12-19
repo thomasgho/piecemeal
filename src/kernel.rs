@@ -11,6 +11,14 @@ use std::time::Duration;
 
 pub const PROTOCOL: &str = "piecemeal/1";
 
+const KNOWN_LEAK: &str = "version: 1
+sources: [secret]
+sinks: [public]
+steps:
+  - add: [[secret, worker]]
+  - add: [[worker, public]]
+";
+
 // A long history is decided from its first change, so the deadline grows with it.
 const STEP_ALLOWANCE: Duration = Duration::from_millis(20);
 
@@ -50,10 +58,21 @@ impl Kernel {
         })
     }
 
+    /// Checks that the program at the kernel's path speaks the protocol and refuses a known
+    /// leak. It cannot show that the program is the kernel this command was built with.
     pub fn probe(&self) -> Result<&Path, String> {
         let output = process::run(&self.path, "--protocol", &[], process::TIMEOUT)?;
         if output != format!("{PROTOCOL}\n").as_bytes() {
             return Err(format!("unexpected kernel response, expected {PROTOCOL}"));
+        }
+        let plan = Plan::read(KNOWN_LEAK.as_bytes())?;
+        let node = |name: &str| name.to_string();
+        let expected = [
+            Decision::Approve(vec![node("worker")]),
+            Decision::Reject(vec![node("secret"), node("worker"), node("public")]),
+        ];
+        if self.check(&plan)?.decisions != expected {
+            return Err("the kernel did not reject a known leak".into());
         }
         Ok(&self.path)
     }
