@@ -6,13 +6,22 @@ use crate::plan::Edge;
 use protocol::Request;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::env;
+use std::fs::File;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
-use std::{env, fs};
 
 pub const PROTOCOL: &str = "piecemeal/1";
 
 const PINNED: Option<&str> = option_env!("PIECEMEAL_KERNEL_SHA256");
+const MAX_KERNEL: u64 = 64 * 1024 * 1024;
+
+// A release is built by `make build`, which records the kernel it installs.
+const _: () = assert!(
+    cfg!(debug_assertions) || PINNED.is_some(),
+    "a release build needs PIECEMEAL_KERNEL_SHA256, which make build sets"
+);
 
 const KNOWN_LEAK: &str = "version: 1
 sources: [secret]
@@ -59,9 +68,7 @@ pub enum Answer {
 }
 
 impl Kernel {
-    /// The kernel installed beside this command. A build that recorded its kernel's digest
-    /// refuses any other file there. That catches a stale or swapped kernel. It does not
-    /// help against someone who can replace this command too.
+    /// The kernel installed beside this command.
     pub fn bundled() -> Result<Self, String> {
         let executable = env::current_exe()
             .and_then(|path| path.canonicalize())
@@ -70,18 +77,39 @@ impl Kernel {
             .parent()
             .and_then(Path::parent)
             .ok_or("cannot locate installation directory")?;
-        let path = root.join("libexec/piecemeal/kernel");
+        Ok(Self {
+            path: root.join("libexec/piecemeal/kernel"),
+        })
+    }
+
+    /// A build that recorded its kernel's digest starts no other file. The file is read
+    /// just before each start, which catches a stale or swapped kernel. It does not help
+    /// against someone who can swap the file in that moment or replace this command too.
+    fn run(&self, command: &str, input: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
         if let Some(pinned) = PINNED {
-            let found = fs::read(&path)
-                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
-            if crate::hex(&Sha256::digest(found)) != pinned {
-                let path = path.display();
+            let path = self.path.display();
+            let unreadable = |error| format!("cannot read {path}: {error}");
+            let mut file = File::open(&self.path)
+                .map_err(unreadable)?
+                .take(MAX_KERNEL + 1);
+            let mut digest = Sha256::new();
+            let mut buffer = [0; 64 * 1024];
+            let mut size = 0;
+            loop {
+                let read = file.read(&mut buffer).map_err(unreadable)?;
+                if read == 0 {
+                    break;
+                }
+                digest.update(&buffer[..read]);
+                size += read as u64;
+            }
+            if size > MAX_KERNEL || crate::hex(&digest.finalize()) != pinned {
                 return Err(format!(
                     "{path} is not the kernel this command was built with"
                 ));
             }
         }
-        Ok(Self { path })
+        process::run(&self.path, command, input, timeout)
     }
 
     pub fn pinned() -> bool {
@@ -91,7 +119,7 @@ impl Kernel {
     /// Checks that the program at the kernel's path speaks the protocol and refuses a known
     /// leak.
     pub fn probe(&self) -> Result<&Path, String> {
-        let output = process::run(&self.path, "--protocol", &[], process::TIMEOUT)?;
+        let output = self.run("--protocol", &[], process::TIMEOUT)?;
         if output != format!("{PROTOCOL}\n").as_bytes() {
             return Err(format!("unexpected kernel response, expected {PROTOCOL}"));
         }
@@ -114,13 +142,13 @@ impl Kernel {
         }
     }
 
-    /// Decides the plan, comparing its first steps with the decisions recorded for them.
-    /// The comparison is exact and is made by the kernel.
+    /// Decides the plan. The kernel compares its decisions for the first steps with the
+    /// ones recorded for them, name by name.
     pub fn replay(&self, plan: &Plan, recorded: &[Decision]) -> Result<Answer, String> {
-        let request = Request::new(plan, recorded);
+        let request = Request::new(plan, recorded)?;
         let steps = u32::try_from(plan.steps.len()).unwrap_or(u32::MAX);
         let timeout = process::TIMEOUT + STEP_ALLOWANCE.saturating_mul(steps);
-        let output = process::run(&self.path, "check", request.encode(), timeout)?;
+        let output = self.run("check", request.encode(), timeout)?;
         request.decode(&output)
     }
 }

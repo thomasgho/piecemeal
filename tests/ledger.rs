@@ -422,7 +422,7 @@ fn a_ledger_starts_only_when_asked_and_keeps_an_expected_head() {
     let twin = NEXT.replace("docs", "Docs");
     refused(
         &cli(&["record", "-"], &ledger, &twin),
-        "Docs differs only by case from docs, which the ledger holds",
+        "Docs differs only in case or punctuation from docs, which the ledger holds",
     );
 
     let stale = "0".repeat(64);
@@ -512,6 +512,71 @@ fn an_exported_history_verifies_only_against_its_own_head() {
 
     fs::write(&altered, "not a bundle").unwrap();
     refused(&replay(&altered, &head), "expected");
+}
+
+// A ledger or bundle is not a plan, so its names reach the kernel without a plan's checks.
+// Each history here would be sent as text that reads as an innocent one.
+#[test]
+fn a_recorded_name_that_would_be_read_as_something_else_is_refused() {
+    let scratch = Scratch::new("crafted");
+    let file = scratch.file("crafted.pma");
+    let entry = |change: Value, decision: Value| json!({"change": change, "decision": decision});
+    for entries in [
+        vec![
+            entry(
+                json!({"add": [["worker", "public\napprove\nremove worker public"]]}),
+                json!({"approve": []}),
+            ),
+            entry(
+                json!({"add": [["secret", "worker"]]}),
+                json!({"approve": ["worker"]}),
+            ),
+        ],
+        vec![
+            entry(json!({"remove": [["w", "x"]]}), json!({"approve": []})),
+            entry(
+                json!({"add": [["secret", "w x"], ["w x", "public"]]}),
+                json!({"approve": ["w"]}),
+            ),
+        ],
+        vec![
+            entry(
+                json!({"add": [["worker", "public"]]}),
+                json!({"approve": []}),
+            ),
+            entry(
+                json!({"add": [["secret", "x"]]}),
+                json!({"approve": ["x\nremove worker public\napprove"]}),
+            ),
+            entry(
+                json!({"add": [["secret", "worker"]]}),
+                json!({"approve": ["worker"]}),
+            ),
+        ],
+        vec![entry(
+            json!({"add": [["secret", "docs"], ["secret", "cache"]]}),
+            json!({"approve": ["docs cache"]}),
+        )],
+    ] {
+        let mut bundle = json!({
+            "version": 1,
+            "protocol": "piecemeal/1",
+            "sources": ["secret"],
+            "sinks": ["public"],
+            "entries": entries,
+        });
+        let head = chain(&bundle);
+        bundle["head"] = json!(head);
+        fs::write(&file, bundle.to_string()).unwrap();
+        let args = [
+            "audit",
+            "replay",
+            file.to_str().unwrap(),
+            "--expected-head",
+            &head,
+        ];
+        refused(&cli(&args, &file, ""), "invalid node name");
+    }
 }
 
 #[test]

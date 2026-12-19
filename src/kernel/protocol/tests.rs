@@ -1,4 +1,5 @@
 use super::{Answer, Decision, Outcome, Plan, Request};
+use crate::plan::Change;
 
 const REQUEST: &str = include_str!("../../../tests/fixtures/request.txt");
 const RESPONSE: &str = include_str!("../../../tests/fixtures/response.txt");
@@ -36,14 +37,18 @@ fn decisions() -> Vec<Decision> {
 #[test]
 fn a_plan_is_written_as_the_fixture_request() {
     let plan = plan();
-    assert_eq!(Request::new(&plan, &[]).encode(), REQUEST.as_bytes());
+    assert_eq!(
+        Request::new(&plan, &[]).unwrap().encode(),
+        REQUEST.as_bytes()
+    );
 }
 
 #[test]
-fn the_fixture_response_is_read_without_renaming() {
+fn the_fixture_response_is_read_as_its_decisions_and_state() {
     let plan = plan();
     assert_eq!(
         Request::new(&plan, &[])
+            .unwrap()
             .decode(RESPONSE.as_bytes())
             .unwrap(),
         Answer::Decided(Outcome {
@@ -61,7 +66,7 @@ fn the_fixture_response_is_read_without_renaming() {
 fn recorded_decisions_follow_their_steps_and_are_not_answered_again() {
     let plan = plan();
     let recorded = &decisions()[..2];
-    let request = Request::new(&plan, recorded);
+    let request = Request::new(&plan, recorded).unwrap();
     let sent = String::from_utf8(request.encode().to_vec()).unwrap();
     let first = "add customer-data writer\n";
     let second = "remove customer-data writer\n";
@@ -90,16 +95,44 @@ fn recorded_decisions_follow_their_steps_and_are_not_answered_again() {
             decision: Decision::Approve(names(&["writer"])),
         }
     );
-    for revision in ["0", "3", "two"] {
-        let diverged = format!("{sent}\ndiverged {revision} approve\n");
-        assert!(request.decode(diverged.as_bytes()).is_err(), "{revision}");
+    for answer in [
+        "diverged 0 approve",
+        "diverged 3 approve",
+        "diverged two approve",
+        "diverged +2 approve writer",
+        "diverged 02 approve writer",
+        "diverged 2 approve",
+        "diverged 2 approve writer\ngrants\nexposed",
+    ] {
+        let diverged = format!("{sent}\n{answer}\n");
+        assert!(request.decode(diverged.as_bytes()).is_err(), "{answer}");
+    }
+    assert!(Request::new(&plan, &[decisions(), decisions()].concat()).is_err());
+}
+
+#[test]
+fn a_name_that_would_be_read_as_something_else_is_never_sent() {
+    let long = "a".repeat(129);
+    for name in ["", "a b", "a\nadd a b", "a\tb", "caf\u{e9}", long.as_str()] {
+        let name = name.to_string();
+        let mut plan = plan();
+        plan.sources[0] = name.clone();
+        assert!(Request::new(&plan, &[]).is_err(), "source {name:?}");
+
+        let mut plan = self::plan();
+        plan.steps[0] = Change::Add(vec![["customer-data".into(), name.clone()]]);
+        assert!(Request::new(&plan, &[]).is_err(), "step {name:?}");
+
+        let plan = self::plan();
+        let recorded = [Decision::Approve(vec![name.clone()])];
+        assert!(Request::new(&plan, &recorded).is_err(), "decision {name:?}");
     }
 }
 
 #[test]
 fn a_response_that_is_not_exactly_an_answer_is_refused() {
     let plan = plan();
-    let request = Request::new(&plan, &[]);
+    let request = Request::new(&plan, &[]).unwrap();
     assert!(request.decode(RESPONSE.as_bytes()).is_ok());
     let answer = RESPONSE.strip_prefix(REQUEST).unwrap();
     let route = ROUTE.join(" ");
@@ -142,7 +175,7 @@ fn a_route_through_another_sink_is_refused() {
         &b"version: 1\nsources: [s]\nsinks: [t, u]\nsteps:\n  - add: [[s, t], [t, u]]\n"[..],
     )
     .unwrap();
-    let request = Request::new(&plan, &[]);
+    let request = Request::new(&plan, &[]).unwrap();
     let reply = |route: &str| {
         let sent = String::from_utf8(request.encode().to_vec()).unwrap();
         format!("{sent}\nreject {route}\ngrants\nexposed s\n")

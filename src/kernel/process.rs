@@ -33,6 +33,7 @@ pub(super) fn run(
 ) -> Result<Vec<u8>, String> {
     let mut child = Command::new(path)
         .arg(command)
+        .env_clear()
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .spawn()

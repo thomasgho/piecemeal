@@ -1,12 +1,12 @@
 use super::{Answer, Decision, Outcome, PROTOCOL};
-use crate::plan::{Change, Plan};
+use crate::plan::{Change, Plan, validate_name};
 use std::collections::BTreeSet;
 
 /// A plan as text for the kernel: one line each for the protocol, the sources and the sinks,
 /// then one line per step. A step that was decided before is followed by that decision.
 pub(super) struct Request<'a> {
     plan: &'a Plan,
-    recorded: usize,
+    recorded: &'a [Decision],
     text: String,
 }
 
@@ -41,7 +41,21 @@ fn read_decision(words: &[&str]) -> Option<Decision> {
 }
 
 impl<'a> Request<'a> {
-    pub(super) fn new(plan: &'a Plan, recorded: &[Decision]) -> Self {
+    pub(super) fn new(plan: &'a Plan, recorded: &'a [Decision]) -> Result<Self, String> {
+        if recorded.len() > plan.steps.len() {
+            return Err("more decisions than steps".into());
+        }
+        // A word ends at a space and a line at a newline, so a name holding either would be
+        // read as something else. Names from a ledger or a bundle arrive here unchecked.
+        let decided = recorded.iter().flat_map(|decision| {
+            let (Decision::Approve(nodes) | Decision::Reject(nodes)) = decision;
+            nodes
+        });
+        let endpoints = plan.sources.iter().chain(&plan.sinks);
+        let listed = endpoints.chain(decided).map(String::as_str);
+        for name in listed.chain(plan.names()) {
+            validate_name(name)?;
+        }
         let mut text = format!("{PROTOCOL}\n");
         text += &line("sources", &plan.sources);
         text += &line("sinks", &plan.sinks);
@@ -54,11 +68,11 @@ impl<'a> Request<'a> {
                 text += &decision_line(decision);
             }
         }
-        Self {
+        Ok(Self {
             plan,
-            recorded: recorded.len(),
+            recorded,
             text,
-        }
+        })
     }
 
     pub(super) fn encode(&self) -> &[u8] {
@@ -83,7 +97,11 @@ impl<'a> Request<'a> {
         let answer = match lines.as_slice() {
             [only] if only.first() == Some(&"diverged") => match only.as_slice() {
                 [_, revision, decision @ ..] => Answer::Diverged {
-                    revision: revision.parse().map_err(|_| invalid())?,
+                    revision: revision
+                        .parse()
+                        .ok()
+                        .filter(|number: &usize| number.to_string() == *revision)
+                        .ok_or_else(invalid)?,
                     decision: read_decision(decision).ok_or_else(invalid)?,
                 },
                 _ => return Err(invalid()),
@@ -91,7 +109,7 @@ impl<'a> Request<'a> {
             [decisions @ .., grants, exposed] => match (grants.as_slice(), exposed.as_slice()) {
                 (["grants", granted @ ..], ["exposed", nodes @ ..])
                     if granted.len() % 2 == 0
-                        && decisions.len() + self.recorded == self.plan.steps.len() =>
+                        && decisions.len() + self.recorded.len() == self.plan.steps.len() =>
                 {
                     let decisions: Option<Vec<_>> =
                         decisions.iter().map(|line| read_decision(line)).collect();
@@ -115,8 +133,12 @@ impl<'a> Request<'a> {
         let (decisions, state) = match answer {
             Answer::Decided(outcome) => (outcome.decisions.as_slice(), outcome),
             Answer::Diverged { revision, decision } => {
-                if !(1..=self.recorded).contains(revision) {
-                    return Err("invalid kernel response".into());
+                let recorded = revision
+                    .checked_sub(1)
+                    .and_then(|index| self.recorded.get(index));
+                match recorded {
+                    Some(recorded) if recorded != decision => {}
+                    _ => return Err("invalid kernel response".into()),
                 }
                 (std::slice::from_ref(decision), &empty)
             }

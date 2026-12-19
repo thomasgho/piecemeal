@@ -3,6 +3,8 @@ mod common;
 use common::run;
 use std::process::Command;
 
+const ALIKE: &str = "differ only in case or punctuation";
+
 #[test]
 fn version_matches_package() {
     let output = Command::new(env!("CARGO_BIN_EXE_piecemeal"))
@@ -94,8 +96,16 @@ fn a_name_that_was_not_declared_is_refused() {
             "[worker, public]",
             "data is a source or sink that no step uses",
         ),
-        ("[worker, Worker]", "[data, worker]", "differ only by case"),
-        ("[worker, Public]", "[data, worker]", "differ only by case"),
+        ("[worker, Worker]", "[data, worker]", ALIKE),
+        ("[worker, Public]", "[data, worker]", ALIKE),
+        ("[worker, worker/]", "[data, worker]", ALIKE),
+        ("[worker, ././worker]", "[data, worker]", ALIKE),
+        ("[worker, 'worker:']", "[data, worker]", ALIKE),
+        ("[worker, data.]", "[data, worker]", ALIKE),
+        ("[worker, my-docs, my_docs]", "[data, worker]", ALIKE),
+        ("[worker, a/b, a//b]", "[data, worker]", ALIKE),
+        ("[worker, /worker]", "[data, worker]", ALIKE),
+        ("[worker, -, _]", "[data, worker]", ALIKE),
         (
             "[worker, worker]",
             "[data, worker]",

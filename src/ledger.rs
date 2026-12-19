@@ -1,9 +1,9 @@
 use crate::kernel::{Answer, Decision, Kernel, Outcome, PROTOCOL};
-use crate::plan::{Change, Plan};
+use crate::plan::{Change, Plan, alike};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::io::Read;
@@ -217,16 +217,18 @@ impl History {
             let (Change::Add(edges) | Change::Remove(edges)) = &entry.change;
             edges.iter().flatten()
         });
-        let known: BTreeMap<String, &String> = recorded
+        let held: BTreeSet<&str> = recorded
             .chain(&self.sources)
             .chain(&self.sinks)
-            .map(|name| (name.to_ascii_lowercase(), name))
+            .map(String::as_str)
             .collect();
+        let known: BTreeMap<_, _> = held.iter().map(|name| (alike(name), name)).collect();
         for name in plan.names() {
-            match known.get(&name.to_ascii_lowercase()) {
-                Some(other) if *other != name => {
+            match known.get(&alike(name)) {
+                Some(other) if !held.contains(name) => {
                     return Err(format!(
-                        "{name} differs only by case from {other}, which the ledger holds"
+                        "{name} differs only in case or punctuation from {other}, which the \
+                         ledger holds"
                     ));
                 }
                 _ => {}

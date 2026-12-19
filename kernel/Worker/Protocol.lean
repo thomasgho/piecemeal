@@ -50,7 +50,7 @@ private def readStep (steps : List (Change × Option Decision)) (text : String) 
   | "remove" :: names@(_ :: _), _ => do return (.remove (← pairs names), none) :: steps
   | "approve" :: nodes, (change, none) :: earlier =>
     pure ((change, some (.approve nodes)) :: earlier)
-  | "reject" :: nodes, (change, none) :: earlier =>
+  | "reject" :: nodes@(_ :: _), (change, none) :: earlier =>
     pure ((change, some (.reject nodes)) :: earlier)
   | _, _ => throw s!"unexpected line: {text}"
 
@@ -80,7 +80,8 @@ def parse (input : String) : Except String Request := do
       throw "sources and sinks overlap"
   | _ => throw "incomplete request"
 
-/-- The request as the kernel understood it. The command compares this with what it sent. -/
+/-- The request as the kernel understood it. `check` answers only a request that is
+written exactly so, and the command compares the answer's copy with what it sent. -/
 def render (request : Request) : String :=
   let steps := (request.plan.changes.zip request.recorded).flatMap fun (change, decision) ↦
     renderChange change :: (decision.map renderDecision).toList
@@ -97,6 +98,7 @@ private def divergence :
 
 def check (input : String) : Except String String := do
   let request ← parse input
+  unless render request == input do throw "the request is not written as the kernel writes it"
   let (fleet, decisions) := request.plan.runFast
   let answer := match divergence 1 request.recorded decisions with
     | some (revision, decision) => [s!"diverged {revision} {renderDecision decision}"]

@@ -24,3 +24,4 @@ diverged 1 approve a
 #guard (Worker.check (request.replace "add a t t u" "add a t t")).toOption.isNone
 #guard (Worker.check (request.replace "sinks t u" "sinks t s")).toOption.isNone
 #guard (Worker.check (request ++ "approve\napprove\n")).toOption.isNone
+#guard (Worker.check (request.replace "approve a" "reject")).toOption.isNone

@@ -48,8 +48,8 @@ fn print(text: impl AsRef<str>) -> Result<ExitCode, String> {
 }
 
 fn doctor() -> Result<ExitCode, String> {
-    let probed = Kernel::bundled().and_then(|kernel| Ok(kernel.probe()?.to_path_buf()));
-    match probed {
+    let kernel = Kernel::bundled()?;
+    match kernel.probe() {
         Ok(path) => {
             let pinned = if Kernel::pinned() {
                 ""

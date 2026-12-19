@@ -137,8 +137,10 @@ impl Document {
             if !declared.insert(name.as_str()) {
                 return Err(format!("{name} is declared twice"));
             }
-            if let Some(other) = folded.insert(name.to_ascii_lowercase(), name) {
-                return Err(format!("{other} and {name} differ only by case"));
+            if let Some(other) = folded.insert(alike(name), name) {
+                return Err(format!(
+                    "{other} and {name} differ only in case or punctuation"
+                ));
             }
         }
 
@@ -173,7 +175,16 @@ impl Step {
     }
 }
 
-fn validate_name(name: &str) -> Result<(), String> {
+/// What two names share when they differ only in case or punctuation: their runs of
+/// letters and digits, in order.
+pub(crate) fn alike(name: &str) -> Vec<String> {
+    name.split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .map(str::to_ascii_lowercase)
+        .collect()
+}
+
+pub(crate) fn validate_name(name: &str) -> Result<(), String> {
     if name.len() > MAX_NAME {
         return Err(format!("node name exceeds {MAX_NAME} bytes"));
     }
@@ -185,4 +196,17 @@ fn validate_name(name: &str) -> Result<(), String> {
         return Err(format!("invalid node name: {name:?}"));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Plan;
+
+    #[test]
+    fn names_with_other_letters_or_digits_are_told_apart() {
+        let plan = "version: 1\nsources: [data]\nsinks: [public]\n\
+                    nodes: [v1.2, v12, v1, docs, docs2, a/b, ab, b/a]\n\
+                    steps: [{add: [[data, v1.2], [v1.2, public]]}]";
+        Plan::read(plan.as_bytes()).unwrap();
+    }
 }
