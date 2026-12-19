@@ -1,0 +1,23 @@
+name = "piecemeal"
+defaultTargets = ["Piecemeal", "Worker", "kernel", "Tests"]
+builtinLint = true
+
+[leanOptions]
+autoImplicit = false
+warningAsError = true
+linter.extra = true
+
+[[lean_lib]]
+name = "Piecemeal"
+
+[[lean_lib]]
+name = "Worker"
+roots = ["Worker.Protocol"]
+
+[[lean_exe]]
+name = "kernel"
+root = "Main"
+supportInterpreter = false
+
+[[lean_lib]]
+name = "Tests"
