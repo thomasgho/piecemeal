@@ -3,24 +3,83 @@ import Piecemeal.Proofs.Closure
 
 namespace Piecemeal
 
+def Safe (fleet : Fleet) (sinks : List Node) : Prop :=
+  ∀ node ∈ sinks, exposed fleet.paths node ≠ true
+
+theorem exposed_initial (sources : List Node) (node : Node) :
+    exposed (initialFleet sources).paths node = true ↔ node ∈ sources := by
+  constructor
+  · intro known
+    obtain ⟨path, member, same⟩ := List.any_eq_true.mp known
+    obtain ⟨source, isSource, origin⟩ := List.mem_map.mp member
+    subst path
+    have equal : source = node := eq_of_beq same
+    rw [← equal]
+    exact isSource
+  · intro isSource
+    have member : (⟨node, []⟩ : Trail) ∈ (initialFleet sources).paths :=
+      List.mem_map.mpr ⟨node, isSource, rfl⟩
+    exact List.any_eq_true.mpr ⟨⟨node, []⟩, member, beq_self_eq_true _⟩
+
 theorem initial_safe (sources sinks : List Node)
     (separate : ∀ node ∈ sinks, node ∉ sources) :
     Safe (initialFleet sources) sinks := by
   intro node sink known
-  obtain ⟨path, member, same⟩ := List.any_eq_true.mp known
-  obtain ⟨source, isSource, origin⟩ := List.mem_map.mp member
-  subst path
-  have equal : source = node := eq_of_beq same
-  rw [equal] at isSource
-  exact separate node sink isSource
+  exact separate node sink ((exposed_initial sources node).mp known)
 
-theorem rejection_preserves_fleet (fleet : Fleet) (sinks : List Node) (change : Change)
-    (witness : List Node) (denied : (step fleet sinks change).2 = .reject witness) :
-    (step fleet sinks change).1 = fleet := by
-  dsimp only [step] at denied ⊢
-  split at denied
-  · rfl
-  · contradiction
+theorem mem_candidateEdges (fleet : Fleet) (change : Change) (edge : Edge) :
+    edge ∈ candidateEdges fleet change ↔
+      (edge ∈ fleet.edges ∧ edge ∉ change.remove) ∨ edge ∈ change.add := by
+  have kept : (!change.remove.contains edge) = true ↔ edge ∉ change.remove := by
+    rw [Bool.not_eq_true', ← Bool.not_eq_true, List.contains_iff_mem]
+  unfold candidateEdges
+  rw [List.mem_eraseDups, List.mem_append, List.mem_filter, kept]
+
+theorem step_rejects (fleet : Fleet) (sinks : List Node) (change : Change) (path : Trail)
+    (hit : findSink (closure fleet.paths (candidateEdges fleet change)) sinks = some path) :
+    step fleet sinks change = (fleet, .reject path.reversedNodes.reverse) := by
+  unfold step
+  simp only [hit]
+
+theorem step_approves (fleet : Fleet) (sinks : List Node) (change : Change)
+    (clear : findSink (closure fleet.paths (candidateEdges fleet change)) sinks = none) :
+    step fleet sinks change =
+      (⟨closure fleet.paths (candidateEdges fleet change), candidateEdges fleet change⟩,
+        .approve
+          (newlyExposed fleet.paths (closure fleet.paths (candidateEdges fleet change)))) := by
+  unfold step
+  simp only [clear]
+
+theorem findSink_some {paths : Trails} {sinks : List Node} {path : Trail}
+    (hit : findSink paths sinks = some path) : path ∈ paths ∧ path.node ∈ sinks := by
+  unfold findSink at hit
+  have isSink : sinks.contains path.node = true :=
+    List.find?_some (p := fun (path : Trail) ↦ sinks.contains path.node) hit
+  exact ⟨List.mem_of_find?_eq_some hit, List.contains_iff_mem.mp isSink⟩
+
+theorem newlyExposed_exact (paths : Trails) (edges : List Edge) :
+    (newlyExposed paths (closure paths edges)).Nodup ∧
+      ∀ node, node ∈ newlyExposed paths (closure paths edges) ↔
+        exposed (closure paths edges) node = true ∧ exposed paths node ≠ true := by
+  obtain ⟨added, grown, distinct, fresh⟩ := closure_prepends paths edges
+  have listed : newlyExposed paths (closure paths edges) = (added.map Trail.node).reverse := by
+    rw [grown, newlyExposed, List.length_append, Nat.add_sub_cancel, List.take_left,
+      List.map_reverse]
+  rw [listed, grown]
+  refine ⟨(List.reverse_perm _).symm.nodup distinct, ?_⟩
+  intro node
+  rw [List.mem_reverse]
+  constructor
+  · intro member
+    obtain ⟨trail, recent, origin⟩ := List.mem_map.mp member
+    rw [← origin]
+    refine ⟨?_, fresh trail recent⟩
+    exact List.any_eq_true.mpr ⟨trail, List.mem_append_left _ recent, beq_self_eq_true _⟩
+  · rintro ⟨known, unknown⟩
+    obtain ⟨trail, member, same⟩ := List.any_eq_true.mp known
+    rcases List.mem_append.mp member with recent | old
+    · exact List.mem_map.mpr ⟨trail, recent, eq_of_beq same⟩
+    · exact absurd (List.any_eq_true.mpr ⟨trail, old, same⟩) unknown
 
 theorem findSink_iff_exposed (paths : Trails) (sinks : List Node) :
     (findSink paths sinks).isSome = true ↔
@@ -35,16 +94,6 @@ theorem findSink_iff_exposed (paths : Trails) (sinks : List Node) :
     have equal : path.node = node := eq_of_beq same
     rw [← equal] at sink
     exact ⟨path, member, List.contains_iff_mem.mpr sink⟩
-
-theorem reject_iff_reachable (fleet : Fleet) (sinks : List Node) (change : Change) :
-    (∃ witness, (step fleet sinks change).2 = .reject witness) ↔
-    ∃ sink ∈ sinks, Reachable (exposed fleet.paths) (candidateEdges fleet change) sink := by
-  simp only [← closure_exact]
-  rw [← findSink_iff_exposed]
-  dsimp only [step]
-  cases findSink (closure fleet.paths (candidateEdges fleet change)) sinks with
-  | none => simp
-  | some path => simp
 
 theorem step_preserves_safety (fleet : Fleet) (sinks : List Node) (change : Change)
     (safe : Safe fleet sinks) : Safe (step fleet sinks change).1 sinks := by

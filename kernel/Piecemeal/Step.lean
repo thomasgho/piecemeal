@@ -12,7 +12,7 @@ def candidateEdges (fleet : Fleet) (change : Change) : List Edge :=
 def findSink (paths : Trails) (sinks : List Node) : Option Trail :=
   paths.find? (fun path ↦ sinks.contains path.node)
 
-private def newlyExposed (before after : Trails) : List Node :=
+def newlyExposed (before after : Trails) : List Node :=
   let added := after.take (after.length - before.length)
   added.reverse.map Trail.node
 

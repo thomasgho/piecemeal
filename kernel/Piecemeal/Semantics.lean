@@ -13,7 +13,69 @@ inductive Reachable (seeds : Exposure) (edges : List Edge) : Node → Prop where
 def ClosedUnder (edges : List Edge) (property : Node → Prop) : Prop :=
   ∀ edge ∈ edges, property edge.1 → property edge.2
 
-def Safe (fleet : Fleet) (sinks : List Node) : Prop :=
-  ∀ node ∈ sinks, exposed fleet.paths node ≠ true
+abbrev Grants := Edge → Prop
+
+/-- Newest first. -/
+abbrev Timeline := List Grants
+
+def Timeline.current : Timeline → Grants
+  | [] => fun _ ↦ False
+  | grants :: _ => grants
+
+def Change.apply (change : Change) (before : Grants) : Grants :=
+  fun edge ↦ (before edge ∧ edge ∉ change.remove) ∨ edge ∈ change.add
+
+def Decision.rejects : Decision → Bool
+  | .approve _ => false
+  | .reject _ => true
+
+def Timeline.record (timeline : Timeline) (change : Change) : Decision → Timeline
+  | .approve _ => change.apply timeline.current :: timeline
+  | .reject _ => timeline.current :: timeline
+
+inductive Moves (grants : Grants) (before : Exposure) : Exposure → Prop where
+  | stay : Moves grants before before
+  | move {holds : Exposure} (edge : Edge) :
+      grants edge → Moves grants before holds →
+      Moves grants before (transfer holds edge.1 edge.2)
+
+def Possible (sources : List Node) : Timeline → Exposure → Prop
+  | [], holds => holds = fun node ↦ sources.contains node
+  | grants :: timeline, holds =>
+      ∃ before, Possible sources timeline before ∧ Moves grants before holds
+
+def MayHold (sources : List Node) (timeline : Timeline) (node : Node) : Prop :=
+  ∃ holds, Possible sources timeline holds ∧ holds node = true
+
+def Secure (sources sinks : List Node) (timeline : Timeline) : Prop :=
+  ∀ sink ∈ sinks, ¬ MayHold sources timeline sink
+
+/-- `previous` lists the nearest predecessor first. No hop uses an older revision than the
+hop before it. The route need not be the shortest. -/
+inductive Flow (sources : List Node) : Timeline → Node → List Node → Prop where
+  | source {node : Node} : node ∈ sources → Flow sources [] node []
+  | wait {timeline : Timeline} {grants : Grants} {node : Node} {previous : List Node} :
+      Flow sources timeline node previous → Flow sources (grants :: timeline) node previous
+  | hop {timeline : Timeline} {grants : Grants} {node target : Node} {previous : List Node} :
+      grants (node, target) → Flow sources (grants :: timeline) node previous →
+      Flow sources (grants :: timeline) target (node :: previous)
+
+/-- The order of an approval's list and the choice among routes are left open. -/
+def Explains (sources sinks : List Node) (timeline : Timeline) (change : Change) :
+    Decision → Prop
+  | .approve new => new.Nodup ∧ ∀ node, node ∈ new ↔
+      MayHold sources (change.apply timeline.current :: timeline) node ∧
+        ¬ MayHold sources timeline node
+  | .reject witness => ∃ sink previous, witness = (sink :: previous).reverse ∧ sink ∈ sinks ∧
+      (sink :: previous).Nodup ∧
+      Flow sources (change.apply timeline.current :: timeline) sink previous
+
+def Justified (sources sinks : List Node) (timeline : Timeline) :
+    List Change → List Decision → Prop
+  | [], [] => Secure sources sinks timeline
+  | change :: changes, decision :: decisions =>
+      Secure sources sinks timeline ∧ Explains sources sinks timeline change decision ∧
+        Justified sources sinks (timeline.record change decision) changes decisions
+  | _, _ => False
 
 end Piecemeal

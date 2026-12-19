@@ -1,26 +1,38 @@
 import Piecemeal.History
-import Piecemeal.Proofs.Step
+import Piecemeal.Proofs.Invariant
 
 namespace Piecemeal
 
-theorem changes_preserve_safety (history : History) (sinks : List Node) (changes : List Change)
-    (safe : Safe history.1 sinks) :
-    Safe (changes.foldl (advance sinks) history).1 sinks := by
-  induction changes generalizing history with
-  | nil => exact safe
+theorem changes_justified {sources : List Node} {timeline : Timeline} (sinks : List Node)
+    (changes : List Change) (history : History)
+    (tracked : Tracks sources sinks history.1 timeline) :
+    ∃ decisions, (changes.foldl (advance sinks) history).2 = decisions.reverse ++ history.2 ∧
+      Justified sources sinks timeline changes decisions := by
+  induction changes generalizing history timeline with
+  | nil => exact ⟨[], rfl, tracked_secure tracked⟩
   | cons change rest next =>
-    let updated := advance sinks history change
-    have stillSafe : Safe updated.1 sinks := step_preserves_safety history.1 sinks change safe
-    exact next updated stillSafe
+    have recorded :
+        (advance sinks history change).2 = (step history.1 sinks change).2 :: history.2 := rfl
+    obtain ⟨decisions, later, justified⟩ :=
+      next (advance sinks history change) (step_tracks change tracked)
+    refine ⟨(step history.1 sinks change).2 :: decisions, ?_, ?_⟩
+    · rw [List.foldl_cons, later, recorded, List.reverse_cons, List.append_assoc,
+        List.singleton_append]
+    · exact ⟨tracked_secure tracked, step_explains change tracked, justified⟩
 
-theorem history_safe (sources sinks : List Node) (changes : List Change)
+theorem history_justified (sources sinks : List Node) (changes : List Change)
     (separate : ∀ node ∈ sinks, node ∉ sources) :
-    Safe (runHistory sources sinks changes).1 sinks := by
-  let start : History := (initialFleet sources, [])
-  have safe : Safe start.1 sinks := initial_safe sources sinks separate
-  exact changes_preserve_safety start sinks changes safe
+    Justified sources sinks [] changes (runHistory sources sinks changes).2 := by
+  obtain ⟨decisions, reported, justified⟩ :=
+    changes_justified sinks changes (initialFleet sources, []) (initial_tracks separate)
+  have same : (runHistory sources sinks changes).2 = decisions := by
+    change (changes.foldl (advance sinks) (initialFleet sources, [])).2.reverse = decisions
+    rw [reported, List.append_nil, List.reverse_reverse]
+  rw [same]
+  exact justified
 
-theorem Plan.run_safe (plan : Plan) : Safe plan.run.1 plan.sinks :=
-  history_safe plan.sources plan.sinks plan.changes plan.separate
+theorem Plan.run_justified (plan : Plan) :
+    Justified plan.sources plan.sinks [] plan.changes plan.run.2 :=
+  history_justified plan.sources plan.sinks plan.changes plan.separate
 
 end Piecemeal

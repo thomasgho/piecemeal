@@ -29,6 +29,7 @@ test: build
 	cargo test --locked
 	cargo test --locked --test bundle
 	python3 tests/histories.py
+	python3 tests/mutants.py
 	bash tests/install.sh
 	bash tests/hooks.sh
 

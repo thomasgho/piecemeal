@@ -9,3 +9,4 @@
 *.pm
 *.pma
 *.sqlite*
+__pycache__/
