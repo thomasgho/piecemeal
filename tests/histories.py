@@ -62,6 +62,7 @@ def check_cli(steps, decisions, labels):
         "version": 1,
         "sources": [labels[n] for n in sorted(SOURCES)],
         "sinks": [labels[n] for n in sorted(SINKS)],
+        "nodes": [labels[n] for n in range(6) if n not in SOURCES | SINKS],
         "steps": named(steps, labels),
     }
     result = subprocess.run(
@@ -102,14 +103,17 @@ def check_ledger(rng, steps, decisions, labels, exposed, grants):
         "version": 1,
         "sources": [labels[n] for n in sorted(SOURCES)],
         "sinks": [labels[n] for n in sorted(SINKS)],
+        "nodes": [labels[n] for n in range(6) if n not in SOURCES | SINKS],
     }
     with tempfile.TemporaryDirectory() as tmp:
         ledger = ["--ledger", str(Path(tmp) / "fleet.sqlite")]
         recorded = []
+        guard = ["--create"]
         while len(recorded) < len(steps):
             piece = steps[len(recorded) : len(recorded) + rng.randint(1, 8)]
             plan["steps"] = named(piece, labels)
-            report = json.loads(cli("record", "-", "--json", *ledger, plan=plan).stdout)
+            report = json.loads(cli("record", "-", "--json", *ledger, *guard, plan=plan).stdout)
+            guard = ["--expected-head", report["head"]]
             assert report["baseline"] == len(recorded)
             recorded += report["steps"]
         for decision, actual in zip(decisions, recorded, strict=True):
@@ -134,7 +138,7 @@ def check_history(seed):
         (rng.choice(("add", "remove")), rng.sample(EDGES, rng.randint(1, 5)))
         for _ in range(30)
     ]
-    labels = ["a", "A", "docs:v1", "git:/repo", "node-10", "node-2"]
+    labels = ["a", "Z", "docs:v1", "git:/repo", "node-10", "node-2"]
     rng.shuffle(labels)
     decisions = check_worker(steps, labels)
     check_cli(steps, decisions, labels)

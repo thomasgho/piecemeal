@@ -12,6 +12,7 @@ const RELEASE: &str = include_str!("../examples/release/plan.yaml");
 const NEXT: &str = "version: 1
 sources: [customer-data]
 sinks: [public]
+nodes: [docs, approved-export, fresh-publisher]
 steps:
   - add: [[approved-export, fresh-publisher], [fresh-publisher, public]]
   - add: [[docs, fresh-publisher]]
@@ -130,7 +131,7 @@ fn recording_continues_where_the_ledger_stopped() {
     let scratch = Scratch::new("continue");
     let ledger = scratch.ledger();
 
-    let first = cli(&["record", "-", "--json"], &ledger, RELEASE);
+    let first = cli(&["record", "-", "--create", "--json"], &ledger, RELEASE);
     assert_eq!(first.status.code(), Some(1));
     let first = report(&first);
     assert_eq!(first["baseline"], 0);
@@ -189,7 +190,11 @@ fn recording_continues_where_the_ledger_stopped() {
 #[test]
 fn the_head_of_a_known_history_is_stable() {
     let scratch = Scratch::new("stable");
-    let recorded = report(&cli(&["record", "-", "--json"], &scratch.ledger(), RELEASE));
+    let recorded = report(&cli(
+        &["record", "-", "--create", "--json"],
+        &scratch.ledger(),
+        RELEASE,
+    ));
     assert_eq!(
         recorded["head"],
         "f111048196a8126e955b9d750a54104ecc6317fc43379d9a353cb23dc1f6f7c7"
@@ -200,10 +205,12 @@ fn the_head_of_a_known_history_is_stable() {
 fn nothing_is_recorded_unless_every_step_is_decided() {
     let scratch = Scratch::new("atomic");
     let ledger = scratch.ledger();
-    cli(&["record", "-"], &ledger, RELEASE);
+    cli(&["record", "-", "--create"], &ledger, RELEASE);
     let before = status(&ledger);
 
-    let other = NEXT.replace("sinks: [public]", "sinks: [elsewhere]");
+    let other = NEXT
+        .replace("sinks: [public]", "sinks: [elsewhere]")
+        .replace("nodes: [", "nodes: [public, ");
     refused(
         &cli(&["record", "-"], &ledger, &other),
         "different sources or sinks",
@@ -229,14 +236,16 @@ fn nothing_is_recorded_unless_every_step_is_decided() {
     );
     let fresh = scratch.file("fresh.sqlite");
     refused(
-        &piecemeal(&binary, &["record", "-"], &fresh, RELEASE),
+        &piecemeal(&binary, &["record", "-", "--create"], &fresh, RELEASE),
         "kernel failed",
     );
 
     assert_eq!(status(&ledger), before);
-    refused(&cli(&["status"], &fresh, ""), "the ledger is empty");
+    assert!(!fresh.exists());
     assert_eq!(
-        cli(&["record", "-"], &fresh, RELEASE).status.code(),
+        cli(&["record", "-", "--create"], &fresh, RELEASE)
+            .status
+            .code(),
         Some(1)
     );
     assert_eq!(status(&fresh)["revision"], 4);
@@ -246,7 +255,7 @@ fn nothing_is_recorded_unless_every_step_is_decided() {
 fn plain_updates_and_deletes_are_refused() {
     let scratch = Scratch::new("fixed");
     let ledger = scratch.ledger();
-    cli(&["record", "-"], &ledger, RELEASE);
+    cli(&["record", "-", "--create"], &ledger, RELEASE);
     let connection = Connection::open(&ledger).unwrap();
     for statement in [
         "UPDATE entry SET decision = '{\"approve\":[]}' WHERE revision = 4",
@@ -262,7 +271,7 @@ fn plain_updates_and_deletes_are_refused() {
 fn a_ledger_that_was_altered_is_refused() {
     let scratch = Scratch::new("altered");
     let ledger = scratch.ledger();
-    cli(&["record", "-"], &ledger, RELEASE);
+    cli(&["record", "-", "--create"], &ledger, RELEASE);
 
     let approve = "UPDATE entry SET decision = '{\"approve\":[]}' WHERE revision = 4";
     alter(&ledger, approve, &[]);
@@ -311,7 +320,10 @@ fn a_ledger_that_was_altered_is_refused() {
         .unwrap()
         .execute_batch("CREATE TABLE unrelated (x)")
         .unwrap();
-    refused(&cli(&["record", "-"], &other, RELEASE), "not a ledger");
+    refused(
+        &cli(&["record", "-", "--create"], &other, RELEASE),
+        "not a ledger",
+    );
     refused(&cli(&["status"], &scratch.file("missing.sqlite"), ""), "");
     assert!(!scratch.file("missing.sqlite").exists());
 }
@@ -320,7 +332,7 @@ fn a_ledger_that_was_altered_is_refused() {
 fn a_replaced_row_or_a_changed_schema_is_refused() {
     let scratch = Scratch::new("schema");
     let replaced = scratch.file("replaced.sqlite");
-    cli(&["record", "-"], &replaced, RELEASE);
+    cli(&["record", "-", "--create"], &replaced, RELEASE);
     let replace = "INSERT OR REPLACE INTO entry (revision, change, decision, head)
         SELECT revision, change, '{\"approve\":[]}', head FROM entry WHERE revision = 4";
     Connection::open(&replaced)
@@ -333,7 +345,7 @@ fn a_replaced_row_or_a_changed_schema_is_refused() {
     );
 
     let swallowing = scratch.file("swallowing.sqlite");
-    cli(&["record", "-"], &swallowing, RELEASE);
+    cli(&["record", "-", "--create"], &swallowing, RELEASE);
     Connection::open(&swallowing)
         .unwrap()
         .execute_batch(
@@ -346,7 +358,7 @@ fn a_replaced_row_or_a_changed_schema_is_refused() {
     refused(&cli(&["status"], &swallowing, ""), "were changed");
 
     let unguarded = scratch.file("unguarded.sqlite");
-    cli(&["record", "-"], &unguarded, RELEASE);
+    cli(&["record", "-", "--create"], &unguarded, RELEASE);
     Connection::open(&unguarded)
         .unwrap()
         .execute_batch("DROP TRIGGER entry_update")
@@ -354,7 +366,7 @@ fn a_replaced_row_or_a_changed_schema_is_refused() {
     refused(&cli(&["status"], &unguarded, ""), "were changed");
 
     let planted = scratch.file("planted.sqlite");
-    cli(&["record", "-"], &planted, RELEASE);
+    cli(&["record", "-", "--create"], &planted, RELEASE);
     Connection::open(&planted)
         .unwrap()
         .execute_batch("CREATE TABLE sqliteX_stat (x)")
@@ -362,7 +374,7 @@ fn a_replaced_row_or_a_changed_schema_is_refused() {
     refused(&cli(&["status"], &planted, ""), "were changed");
 
     let analyzed = scratch.file("analyzed.sqlite");
-    cli(&["record", "-"], &analyzed, RELEASE);
+    cli(&["record", "-", "--create"], &analyzed, RELEASE);
     let connection = Connection::open(&analyzed).unwrap();
     connection.execute_batch("ANALYZE; VACUUM;").unwrap();
     drop(connection);
@@ -375,7 +387,10 @@ fn a_ledger_is_always_a_file_with_the_name_given() {
     let record = |name: &str| {
         let mut command = Command::new(installed());
         command.current_dir(&scratch.0);
-        run(command.args(["record", "-", "--ledger", name]), RELEASE)
+        run(
+            command.args(["record", "-", "--create", "--ledger", name]),
+            RELEASE,
+        )
     };
     refused(&record(""), "the ledger needs a file name");
     for name in [":memory:", "file:fleet.sqlite?mode=memory"] {
@@ -385,10 +400,58 @@ fn a_ledger_is_always_a_file_with_the_name_given() {
 }
 
 #[test]
+fn a_ledger_starts_only_when_asked_and_keeps_an_expected_head() {
+    let scratch = Scratch::new("guard");
+    let ledger = scratch.ledger();
+    refused(
+        &cli(&["record", "-"], &ledger, RELEASE),
+        "pass --create to start one",
+    );
+    assert!(!ledger.exists());
+
+    let first = report(&cli(
+        &["record", "-", "--create", "--json"],
+        &ledger,
+        RELEASE,
+    ));
+    let head = first["head"].as_str().unwrap();
+    refused(
+        &cli(&["record", "-", "--create"], &ledger, NEXT),
+        "the ledger already exists",
+    );
+    let twin = NEXT.replace("docs", "Docs");
+    refused(
+        &cli(&["record", "-"], &ledger, &twin),
+        "Docs differs only by case from docs, which the ledger holds",
+    );
+
+    let stale = "0".repeat(64);
+    for args in [
+        &["status"][..],
+        &["explain", "1"],
+        &["check", "-"],
+        &["record", "-"],
+    ] {
+        let expecting = |expected: &str| {
+            let args = [args, &["--expected-head", expected]].concat();
+            cli(&args, &ledger, NEXT)
+        };
+        refused(&expecting(&stale), "not the expected one");
+        assert_ne!(expecting(head).status.code(), Some(2), "{args:?}");
+    }
+    assert_eq!(status(&ledger)["revision"], 6);
+    refused(
+        &cli(&["record", "-", "--expected-head", head], &ledger, NEXT),
+        "not the expected one",
+    );
+    assert_eq!(status(&ledger)["revision"], 6);
+}
+
+#[test]
 fn an_exported_history_verifies_only_against_its_own_head() {
     let scratch = Scratch::new("audit");
     let ledger = scratch.ledger();
-    cli(&["record", "-"], &ledger, RELEASE);
+    cli(&["record", "-", "--create"], &ledger, RELEASE);
     let head = status(&ledger)["head"].as_str().unwrap().to_string();
     let out = scratch.file("fleet.pma");
     let path = out.to_str().unwrap();
@@ -455,7 +518,7 @@ fn an_exported_history_verifies_only_against_its_own_head() {
 fn concurrent_writers_are_serialized() {
     let scratch = Scratch::new("concurrent");
     let ledger = scratch.ledger();
-    cli(&["record", "-"], &ledger, RELEASE);
+    cli(&["record", "-", "--create"], &ledger, RELEASE);
     let writers: Vec<_> = (0..6)
         .map(|writer| {
             let ledger = ledger.clone();

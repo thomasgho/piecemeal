@@ -9,7 +9,7 @@ structure Tracks (sources sinks : List Node) (fleet : Fleet) (timeline : Timelin
   grants : ∀ edge, timeline.current edge ↔ edge ∈ fleet.edges
   covered : ∀ holds, Possible sources timeline holds →
     ∀ node, holds node = true → exposed fleet.paths node = true
-  closed : ClosedUnder fleet.edges (fun node ↦ exposed fleet.paths node = true)
+  closed : Closed fleet
   grounded : Grounded sources timeline fleet.paths
   simple : Simple fleet.paths
   ordered : Ordered fleet.paths
@@ -61,12 +61,9 @@ theorem initial_tracks (separate : ∀ node ∈ sinks, node ∉ sources) :
     exact .source isSource
   simple := by
     intro trail member
-    obtain ⟨source, isSource, origin⟩ := List.mem_map.mp member
+    obtain ⟨source, _, origin⟩ := List.mem_map.mp member
     subst trail
-    refine ⟨List.nodup_cons.mpr ⟨List.not_mem_nil, List.nodup_nil⟩, ?_⟩
-    intro node inside
-    rw [List.mem_singleton.mp inside]
-    exact (exposed_initial sources source).mpr isSource
+    exact List.nodup_cons.mpr ⟨List.not_mem_nil, List.nodup_nil⟩
   ordered := initial_ordered sources
   safe := initial_safe sources sinks separate
 
@@ -136,8 +133,8 @@ theorem approval_tracks (tracked : Tracks sources sinks fleet timeline) (change 
       exact closure_retains _ _ node (tracked.covered before earlier node held)
   closed := closure_is_closed _ _
   grounded := candidate_grounded tracked change
-  simple := closure_simple _ _ tracked.simple
-  ordered := closure_ordered _ _ tracked.simple tracked.ordered
+  simple := closure_simple _ _ tracked.simple tracked.ordered
+  ordered := closure_ordered _ _ tracked.ordered
   safe := by
     have safe := step_preserves_safety fleet sinks change tracked.safe
     rw [step_approves fleet sinks change clear] at safe
@@ -161,8 +158,8 @@ theorem step_explains (change : Change) (tracked : Tracks sources sinks fleet ti
     rw [step_rejects fleet sinks change path hit]
     obtain ⟨member, isSink⟩ := findSink_some hit
     obtain ⟨newer, older, split, clear⟩ := findSink_oldest hit
-    have distinct := (closure_simple _ _ tracked.simple path member).1
-    have ordered := closure_ordered _ (candidateEdges fleet change) tracked.simple tracked.ordered
+    have distinct := closure_simple _ _ tracked.simple tracked.ordered path member
+    have ordered := closure_ordered _ (candidateEdges fleet change) tracked.ordered
     rw [split] at ordered
     have apart : ∀ node ∈ path.previous, node ∉ sinks := by
       intro node inside reached

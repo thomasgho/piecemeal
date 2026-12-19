@@ -133,9 +133,7 @@ theorem runHistoryFast_eq (sources sinks : List Node) (changes : List Change)
     apply Bool.eq_iff_iff.mpr
     rw [List.contains_iff_mem]
     exact (exposed_initial sources node).symm
-  have closed : Closed (initialFleet sources) := by
-    intro edge member
-    cases member
+  have closed : Closed (initialFleet sources) := (initial_tracks (sinks := sinks) separate).closed
   have same := foldFast_eq sinks changes ⟨initialFleet sources, Std.HashSet.ofList sources⟩ []
     mirror closed (initial_safe sources sinks separate)
   have fleet := congrArg Prod.fst same

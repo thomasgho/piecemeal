@@ -9,7 +9,7 @@ namespace Worker
 
 def protocol := "piecemeal/1"
 
-/-- Names are compared exactly, so only names with a single spelling are accepted. -/
+/-- Names are compared byte for byte, so only characters with one encoding are accepted. -/
 private def validName (name : String) : Bool :=
   !name.isEmpty && name.length ≤ 128 &&
     name.toList.all (fun char ↦ char.isAlphanum || "_-.:/".toList.contains char)

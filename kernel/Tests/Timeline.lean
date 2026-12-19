@@ -73,6 +73,19 @@ example : ¬ Explains ["s"] ["t"] [] (.add [("a", "t")]) (.reject ["a", "t"]) :=
       cases flow with
       | source isSource => exact absurd isSource (by decide)
 
+-- A route must stop at the first sink it reaches.
+example :
+    ¬ Explains ["s"] ["t", "u"] [] (.add [("s", "t"), ("t", "u")])
+      (.reject ["s", "t", "u"]) := by
+  rintro ⟨sink, previous, shown, _, _, apart, _⟩
+  have nodes : [sink] ++ previous = ["u", "t", "s"] := by
+    have reversed := congrArg List.reverse shown
+    rw [List.reverse_reverse] at reversed
+    exact reversed.symm
+  injection nodes with sameSink rest
+  subst sameSink rest
+  exact apart "t" (by decide) (by decide)
+
 -- Restated so that weakening the headline claim breaks the build.
 example (plan : Plan) : Justified plan.sources plan.sinks [] plan.changes plan.run.2 :=
   plan.run_justified
@@ -121,3 +134,8 @@ example (sources sinks : List Node) (first second : List Change) :
     (runHistory sources sinks (first ++ second)).2.take first.length =
       (runHistory sources sinks first).2 :=
   runHistory_prefix sources sinks first second
+
+example {sources : List Node} {timeline : Timeline} {node : Node} {previous : List Node}
+    (flow : Flow sources timeline node previous) :
+    ∃ source ∈ sources, (node :: previous).getLast? = some source :=
+  flow_starts_at_source flow

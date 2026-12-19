@@ -5,9 +5,6 @@ namespace Piecemeal
 def transfer (before : Exposure) (source destination : Node) : Exposure :=
   fun node ↦ before node || (node == destination && before source)
 
-def ClosedUnder (edges : List Edge) (property : Node → Prop) : Prop :=
-  ∀ edge ∈ edges, property edge.1 → property edge.2
-
 abbrev Grants := Edge → Prop
 
 /-- Newest first. -/

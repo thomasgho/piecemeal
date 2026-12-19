@@ -8,8 +8,7 @@ def Grounded (sources : List Node) (timeline : Timeline) (paths : Trails) : Prop
   ∀ trail ∈ paths, Flow sources timeline trail.node trail.previous
 
 def Simple (paths : Trails) : Prop :=
-  ∀ trail ∈ paths, trail.reversedNodes.Nodup ∧
-    ∀ node ∈ trail.reversedNodes, exposed paths node = true
+  ∀ trail ∈ paths, trail.reversedNodes.Nodup
 
 def Ordered : Trails → Prop
   | [] => True
@@ -21,6 +20,20 @@ theorem ordered_split {newer older : Trails} {trail : Trail}
   induction newer with
   | nil => exact ordered.1
   | cons _ rest next => exact next ordered.2
+
+theorem ordered_visits {paths : Trails} {trail : Trail} (ordered : Ordered paths)
+    (member : trail ∈ paths) : ∀ node ∈ trail.reversedNodes, exposed paths node = true := by
+  obtain ⟨newer, older, split⟩ := List.append_of_mem member
+  subst split
+  intro node inside
+  rcases List.mem_cons.mp inside with same | earlier
+  · rw [same]
+    exact List.any_eq_true.mpr ⟨trail, member, beq_self_eq_true _⟩
+  · obtain ⟨recorded, present, named⟩ :=
+      List.any_eq_true.mp (ordered_split ordered node earlier)
+    have later : recorded ∈ newer ++ trail :: older :=
+      List.mem_append_right _ (List.mem_cons_of_mem _ present)
+    exact List.any_eq_true.mpr ⟨recorded, later, named⟩
 
 theorem extend_grounded {grants : Grants} {paths : Trails} {edge : Edge}
     (grounded : Grounded sources (grants :: timeline) paths)
@@ -53,52 +66,45 @@ theorem closure_grounded {grants : Grants} (paths : Trails) (edges : List Edge)
       exact live remaining (List.mem_of_mem_erase present)
 
 theorem extend_simple {paths : Trails} {edge : Edge} (simple : Simple paths)
-    (active : enabled paths edge = true) : Simple (extend paths edge) := by
-  obtain ⟨source, present, origin, extended⟩ := extend_source active
-  obtain ⟨distinct, visited⟩ := simple source present
+    (ordered : Ordered paths) (active : enabled paths edge = true) :
+    Simple (extend paths edge) := by
+  obtain ⟨source, present, _, extended⟩ := extend_source active
   intro trail member
   rw [extended] at member
   rcases List.mem_cons.mp member with new | old
   · rw [new]
-    constructor
-    · apply List.nodup_cons.mpr
-      exact ⟨fun inside ↦ enabled_target active (visited edge.2 inside), distinct⟩
-    · intro node inside
-      rcases List.mem_cons.mp inside with target | earlier
-      · exact (exposed_extend paths edge node).mpr (.inl target)
-      · exact (exposed_extend paths edge node).mpr (.inr (visited node earlier))
-  · obtain ⟨unique, known⟩ := simple trail old
-    refine ⟨unique, ?_⟩
-    intro node inside
-    exact (exposed_extend paths edge node).mpr (.inr (known node inside))
+    apply List.nodup_cons.mpr
+    refine ⟨?_, simple source present⟩
+    intro inside
+    exact enabled_target active (ordered_visits ordered present edge.2 inside)
+  · exact simple trail old
 
-theorem closure_simple (paths : Trails) (edges : List Edge) (simple : Simple paths) :
-    Simple (closure paths edges) := by
-  induction paths, edges using closure.induct with
-  | case1 paths edges done =>
-    rw [closure, done]
-    exact simple
-  | case2 paths edges edge found next =>
-    rw [closure, found]
-    exact next (extend_simple simple (List.find?_some found))
-
-theorem extend_ordered {paths : Trails} {edge : Edge} (simple : Simple paths)
-    (ordered : Ordered paths) (active : enabled paths edge = true) :
-    Ordered (extend paths edge) := by
+theorem extend_ordered {paths : Trails} {edge : Edge} (ordered : Ordered paths)
+    (active : enabled paths edge = true) : Ordered (extend paths edge) := by
   obtain ⟨source, present, _, extended⟩ := extend_source active
   rw [extended]
-  exact ⟨(simple source present).2, ordered⟩
+  exact ⟨ordered_visits ordered present, ordered⟩
 
-theorem closure_ordered (paths : Trails) (edges : List Edge) (simple : Simple paths)
-    (ordered : Ordered paths) : Ordered (closure paths edges) := by
+theorem closure_ordered (paths : Trails) (edges : List Edge) (ordered : Ordered paths) :
+    Ordered (closure paths edges) := by
   induction paths, edges using closure.induct with
   | case1 paths edges done =>
     rw [closure, done]
     exact ordered
   | case2 paths edges edge found next =>
     rw [closure, found]
+    exact next (extend_ordered ordered (List.find?_some found))
+
+theorem closure_simple (paths : Trails) (edges : List Edge) (simple : Simple paths)
+    (ordered : Ordered paths) : Simple (closure paths edges) := by
+  induction paths, edges using closure.induct with
+  | case1 paths edges done =>
+    rw [closure, done]
+    exact simple
+  | case2 paths edges edge found next =>
+    rw [closure, found]
     have active := List.find?_some found
-    exact next (extend_simple simple active) (extend_ordered simple ordered active)
+    exact next (extend_simple simple ordered active) (extend_ordered ordered active)
 
 theorem flow_is_possible {node : Node} {previous : List Node}
     (flow : Flow sources timeline node previous) : MayHold sources timeline node := by
@@ -111,6 +117,18 @@ theorem flow_is_possible {node : Node} {previous : List Node}
     obtain ⟨holds, ⟨before, possible, moves⟩, held⟩ := earlier
     exact ⟨_, ⟨before, possible, .move _ live moves⟩,
       transfer_exposes_destination holds _ _ held⟩
+
+theorem flow_starts_at_source {node : Node} {previous : List Node}
+    (flow : Flow sources timeline node previous) :
+    ∃ source ∈ sources, (node :: previous).getLast? = some source := by
+  induction flow with
+  | source isSource => exact ⟨_, isSource, rfl⟩
+  | wait _ earlier => exact earlier
+  | hop _ _ earlier =>
+    obtain ⟨source, isSource, last⟩ := earlier
+    refine ⟨source, isSource, ?_⟩
+    rw [List.getLast?_cons_cons]
+    exact last
 
 theorem mayHold_iff_flow {sources : List Node} {timeline : Timeline} {node : Node} :
     MayHold sources timeline node ↔ ∃ previous, Flow sources timeline node previous := by

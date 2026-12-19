@@ -2,8 +2,8 @@ mod args;
 mod report;
 
 use args::{Command, Format, Template};
-use piecemeal::ledger::{self, History, Replay};
-use piecemeal::{Decision, Kernel, PROTOCOL, Plan};
+use piecemeal::ledger::{self, History, Ledger, Replay};
+use piecemeal::{Decision, Kernel, Outcome, PROTOCOL, Plan};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
@@ -19,12 +19,13 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
             plan,
             ledger,
             format,
-        } => check(&plan, ledger.as_deref(), format),
+        } => check(&plan, ledger.as_ref(), format),
         Command::Record {
             plan,
             ledger,
+            create,
             format,
-        } => record(&plan, &ledger, format),
+        } => record(&plan, &ledger, create, format),
         Command::Status { ledger, format } => status(&ledger, format),
         Command::Explain {
             revision,
@@ -59,9 +60,7 @@ fn doctor() -> Result<ExitCode, String> {
 
 fn init(template: Template) -> Result<ExitCode, String> {
     let contents = match template {
-        Template::Starter => {
-            "version: 1\nsources: [private]\nsinks: [public]\nsteps:\n  - add: [[private, worker]]\n"
-        }
+        Template::Starter => include_str!("../examples/starter.yaml"),
         Template::Release => include_str!("../examples/release/plan.yaml"),
     };
     let mut file = File::create_new(DEFAULT_PLAN).map_err(|e| format!("{DEFAULT_PLAN}: {e}"))?;
@@ -76,6 +75,10 @@ fn init(template: Template) -> Result<ExitCode, String> {
 
 fn named<T>(path: &Path, result: Result<T, String>) -> Result<T, String> {
     result.map_err(|error| format!("{}: {error}", path.display()))
+}
+
+fn verified(ledger: &Ledger) -> Result<(History, Outcome), String> {
+    named(&ledger.path, ledger::verified(&Kernel::bundled()?, ledger))
 }
 
 fn read(path: &Path) -> Result<Plan, String> {
@@ -97,13 +100,21 @@ fn verdict(decisions: &[Decision]) -> ExitCode {
     }
 }
 
-fn check(path: &Path, ledger: Option<&Path>, format: Format) -> Result<ExitCode, String> {
+fn check(path: &Path, ledger: Option<&Ledger>, format: Format) -> Result<ExitCode, String> {
     let plan = read(path)?;
     let kernel = Kernel::bundled()?;
     let (baseline, decisions) = match ledger {
-        None => (None, kernel.check(&plan)?.decisions),
-        Some(file) => {
-            let admission = named(file, ledger::preview(&kernel, file, &plan))?;
+        None => {
+            // With no recorded history the plan is everything there is.
+            if let Some(name) = plan.unused_endpoint() {
+                let unused = format!("{name} is a source or sink that no step uses");
+                return named(path, Err(unused));
+            }
+            (None, kernel.check(&plan)?.decisions)
+        }
+        Some(ledger) => {
+            let preview = ledger::preview(&kernel, ledger, &plan);
+            let admission = named(&ledger.path, preview)?;
             (Some(admission.baseline), admission.decisions)
         }
     };
@@ -111,8 +122,8 @@ fn check(path: &Path, ledger: Option<&Path>, format: Format) -> Result<ExitCode,
         Format::Json => report::steps_json(baseline, None, &decisions),
         Format::Text => {
             let start = match (baseline, ledger) {
-                (Some(revision), Some(file)) => {
-                    format!("after revision {revision} of {}", file.display())
+                (Some(revision), Some(ledger)) => {
+                    format!("after revision {revision} of {}", ledger.path.display())
                 }
                 _ => "initial grants: none".into(),
             };
@@ -123,9 +134,11 @@ fn check(path: &Path, ledger: Option<&Path>, format: Format) -> Result<ExitCode,
     Ok(verdict(&decisions))
 }
 
-fn record(path: &Path, file: &Path, format: Format) -> Result<ExitCode, String> {
+fn record(path: &Path, ledger: &Ledger, create: bool, format: Format) -> Result<ExitCode, String> {
     let plan = read(path)?;
-    let admission = named(file, ledger::record(&Kernel::bundled()?, file, &plan))?;
+    let file = &ledger.path;
+    let recorded = ledger::record(&Kernel::bundled()?, ledger, &plan, create);
+    let admission = named(file, recorded)?;
     let (baseline, head, decisions) = (admission.baseline, admission.head, admission.decisions);
     print(match format {
         Format::Json => report::steps_json(Some(baseline), Some(&head), &decisions),
@@ -138,16 +151,17 @@ fn record(path: &Path, file: &Path, format: Format) -> Result<ExitCode, String> 
     Ok(verdict(&decisions))
 }
 
-fn status(file: &Path, format: Format) -> Result<ExitCode, String> {
-    let (history, outcome) = named(file, ledger::verified(&Kernel::bundled()?, file))?;
+fn status(ledger: &Ledger, format: Format) -> Result<ExitCode, String> {
+    let (history, outcome) = verified(ledger)?;
     print(match format {
         Format::Json => report::status_json(&history, &outcome),
-        Format::Text => report::status_text(file, &history, &outcome),
+        Format::Text => report::status_text(&ledger.path, &history, &outcome),
     })
 }
 
-fn explain(revision: usize, file: &Path, format: Format) -> Result<ExitCode, String> {
-    let (history, _) = named(file, ledger::verified(&Kernel::bundled()?, file))?;
+fn explain(revision: usize, ledger: &Ledger, format: Format) -> Result<ExitCode, String> {
+    let (history, _) = verified(ledger)?;
+    let file = &ledger.path;
     let entry = history.entries.get(revision - 1).ok_or(format!(
         "{}: no revision {revision}, the last is {}",
         file.display(),
@@ -159,8 +173,8 @@ fn explain(revision: usize, file: &Path, format: Format) -> Result<ExitCode, Str
     })
 }
 
-fn export(file: &Path, out: &Path) -> Result<ExitCode, String> {
-    let (history, _) = named(file, ledger::verified(&Kernel::bundled()?, file))?;
+fn export(ledger: &Ledger, out: &Path) -> Result<ExitCode, String> {
+    let (history, _) = verified(ledger)?;
     let created = OpenOptions::new()
         .write(true)
         .create_new(true)

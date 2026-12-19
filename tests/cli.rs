@@ -57,7 +57,7 @@ fn aliases_cannot_expand_a_small_plan_without_bound() {
     let edges = vec!["[x, n]"; 100].join(", ");
     let repeats = "  - add: *edges\n".repeat(1001);
     let plan = format!(
-        "version: 1\nsources: [x]\nsinks: [y]\nsteps:\n  - add: &edges [{edges}]\n{repeats}"
+        "version: 1\nsources: [x]\nsinks: [y]\nnodes: [n]\nsteps:\n  - add: &edges [{edges}]\n{repeats}"
     );
     assert!(plan.len() < 20_000);
     let result = run(
@@ -67,8 +67,49 @@ fn aliases_cannot_expand_a_small_plan_without_bound() {
     assert_eq!(result.status.code(), Some(2));
     assert!(result.stdout.is_empty());
     let message = String::from_utf8_lossy(&result.stderr);
-    assert!(
-        message.contains("more than 100000 steps and edges"),
-        "{message}"
-    );
+    assert!(message.contains("more than 100000 entries"), "{message}");
+}
+
+#[test]
+fn a_name_that_was_not_declared_is_refused() {
+    let plan = |nodes: &str, edge: &str| {
+        format!(
+            "version: 1\nsources: [data]\nsinks: [public]\nnodes: {nodes}\nsteps: [{{add: [{edge}]}}]"
+        )
+    };
+    for (nodes, edge, reason) in [
+        (
+            "[worker]",
+            "[data, wroker]",
+            "wroker is not a source, a sink or a declared node",
+        ),
+        ("[]", "[data_, public]", "data_ is not a source"),
+        (
+            "[worker]",
+            "[data, worker]",
+            "public is a source or sink that no step uses",
+        ),
+        (
+            "[worker]",
+            "[worker, public]",
+            "data is a source or sink that no step uses",
+        ),
+        ("[worker, Worker]", "[data, worker]", "differ only by case"),
+        ("[worker, Public]", "[data, worker]", "differ only by case"),
+        (
+            "[worker, worker]",
+            "[data, worker]",
+            "worker is declared twice",
+        ),
+        ("[worker, data]", "[data, worker]", "data is declared twice"),
+    ] {
+        let result = run(
+            Command::new(env!("CARGO_BIN_EXE_piecemeal")).args(["check", "-"]),
+            &plan(nodes, edge),
+        );
+        let message = String::from_utf8_lossy(&result.stderr);
+        assert_eq!(result.status.code(), Some(2), "{message}");
+        assert!(result.stdout.is_empty());
+        assert!(message.contains(reason), "{message}");
+    }
 }

@@ -9,6 +9,7 @@ fn plan() -> Plan {
         &b"version: 1
 sources: [customer-data]
 sinks: [public]
+nodes: [writer, docs, publisher]
 steps:
   - add: [[customer-data, writer]]
   - remove: [[customer-data, writer]]
@@ -80,6 +81,8 @@ fn malformed_responses_never_return_a_partial_result() {
         json!({"reject": ["writer", "public"]}),
         json!({"reject": ["customer-data", "writer"]}),
         json!({"reject": ["customer-data", "stranger", "public"]}),
+        json!({"reject": ["customer-data", "writer", "writer", "public"]}),
+        json!({"reject": ["customer-data", "public", "public"]}),
         json!({"allow": []}),
     ] {
         let mut decisions = valid();
@@ -108,4 +111,24 @@ fn malformed_responses_never_return_a_partial_result() {
         assert!(request.decode(reply.to_string().as_bytes()).is_err());
     }
     assert!(request.decode(b"invalid").is_err());
+}
+
+#[test]
+fn a_route_through_another_sink_is_refused() {
+    let plan = Plan::read(
+        &b"version: 1\nsources: [s]\nsinks: [t, u]\nsteps:\n  - add: [[s, t], [t, u]]\n"[..],
+    )
+    .unwrap();
+    let request = Request::new(&plan);
+    let reply = |route: Value| {
+        let decisions = json!([{"reject": route}]);
+        json!({"protocol": "piecemeal/1", "decisions": decisions, "grants": [], "exposed": ["s"]})
+            .to_string()
+    };
+    assert!(request.decode(reply(json!(["s", "t"])).as_bytes()).is_ok());
+    assert!(
+        request
+            .decode(reply(json!(["s", "t", "u"])).as_bytes())
+            .is_err()
+    );
 }

@@ -3,10 +3,12 @@ use crate::plan::{Change, Plan};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::OpenOptions;
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
+use std::io::ErrorKind;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const FORMAT: u32 = 1;
@@ -64,6 +66,26 @@ pub struct Admission {
     pub baseline: usize,
     pub decisions: Vec<Decision>,
     pub head: String,
+}
+
+/// The ledger a command works on. With a head, the command stops unless the ledger still has
+/// it, which is the only protection against a file that was replaced or rewritten.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Ledger {
+    pub path: PathBuf,
+    pub head: Option<String>,
+}
+
+impl Ledger {
+    fn expect(&self, history: &History) -> Result<(), String> {
+        match &self.head {
+            Some(expected) if *expected != history.head => Err(format!(
+                "the ledger has head {}, not the expected one",
+                history.head
+            )),
+            _ => Ok(()),
+        }
+    }
 }
 
 pub enum Replay {
@@ -193,6 +215,26 @@ impl History {
         {
             return Err("the plan and the ledger name different sources or sinks".into());
         }
+        // A plan declares its own nodes, so it could spell a recorded name another way.
+        let recorded = self.entries.iter().flat_map(|entry| {
+            let (Change::Add(edges) | Change::Remove(edges)) = &entry.change;
+            edges.iter().flatten()
+        });
+        let known: BTreeMap<String, &String> = recorded
+            .chain(&self.sources)
+            .chain(&self.sinks)
+            .map(|name| (name.to_ascii_lowercase(), name))
+            .collect();
+        for name in plan.names() {
+            match known.get(&name.to_ascii_lowercase()) {
+                Some(other) if *other != name => {
+                    return Err(format!(
+                        "{name} differs only by case from {other}, which the ledger holds"
+                    ));
+                }
+                _ => {}
+            }
+        }
         match self.decide(kernel, &plan.steps)? {
             Replay::Consistent(outcome) => Ok(outcome.decisions[self.entries.len()..].to_vec()),
             Replay::Diverged(reason) => Err(format!("the ledger does not replay: {reason}")),
@@ -290,25 +332,27 @@ fn load(connection: &Connection) -> Result<Option<History>, String> {
     Ok(Some(history))
 }
 
-fn recorded(path: &Path) -> Result<History, String> {
+fn recorded(ledger: &Ledger) -> Result<History, String> {
     // Writable when possible, so that an interrupted write can be rolled back.
-    let mut connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)
-        .or_else(|_| connect(path, OpenFlags::SQLITE_OPEN_READ_ONLY))?;
+    let mut connection = connect(&ledger.path, OpenFlags::SQLITE_OPEN_READ_WRITE)
+        .or_else(|_| connect(&ledger.path, OpenFlags::SQLITE_OPEN_READ_ONLY))?;
     let snapshot = connection.transaction().map_err(text)?;
-    load(&snapshot)?.ok_or_else(|| "the ledger is empty".into())
+    let history = load(&snapshot)?.ok_or("the ledger is empty")?;
+    ledger.expect(&history)?;
+    Ok(history)
 }
 
 /// The recorded history and the state it leaves, once the kernel has reproduced it.
-pub fn verified(kernel: &Kernel, path: &Path) -> Result<(History, Outcome), String> {
-    let history = recorded(path)?;
+pub fn verified(kernel: &Kernel, ledger: &Ledger) -> Result<(History, Outcome), String> {
+    let history = recorded(ledger)?;
     match history.replay(kernel)? {
         Replay::Consistent(outcome) => Ok((history, outcome)),
         Replay::Diverged(reason) => Err(format!("the ledger does not replay: {reason}")),
     }
 }
 
-pub fn preview(kernel: &Kernel, path: &Path, plan: &Plan) -> Result<Admission, String> {
-    let history = recorded(path)?;
+pub fn preview(kernel: &Kernel, ledger: &Ledger, plan: &Plan) -> Result<Admission, String> {
+    let history = recorded(ledger)?;
     Ok(Admission {
         baseline: history.entries.len(),
         decisions: history.admit(kernel, plan)?,
@@ -316,45 +360,79 @@ pub fn preview(kernel: &Kernel, path: &Path, plan: &Plan) -> Result<Admission, S
     })
 }
 
-/// Decides the plan's steps after the recorded entries and records them, all or none.
-pub fn record(kernel: &Kernel, path: &Path, plan: &Plan) -> Result<Admission, String> {
-    // A ledger describes who can reach what, so a new one is readable by its owner only.
-    if !path.as_os_str().is_empty() {
-        OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .open(path)
-            .map_err(text)?;
+fn initialize(transaction: &Connection, plan: &Plan) -> Result<History, String> {
+    let history = History::start(plan)?;
+    transaction
+        .execute_batch(&SCHEMA.join(";\n"))
+        .map_err(text)?;
+    transaction
+        .pragma_update(None, "application_id", APPLICATION_ID)
+        .map_err(text)?;
+    transaction
+        .pragma_update(None, "user_version", FORMAT)
+        .map_err(text)?;
+    transaction
+        .execute(
+            "INSERT INTO fleet (id, protocol, sources, sinks) VALUES (1, ?1, ?2, ?3)",
+            (PROTOCOL, json(&history.sources)?, json(&history.sinks)?),
+        )
+        .map_err(text)?;
+    Ok(history)
+}
+
+/// Decides the plan's steps after the recorded entries and records them, all or none. A new
+/// ledger is started only with `create`, so a mistyped path does not begin a second history.
+pub fn record(
+    kernel: &Kernel,
+    ledger: &Ledger,
+    plan: &Plan,
+    create: bool,
+) -> Result<Admission, String> {
+    let path = &ledger.path;
+    if path.as_os_str().is_empty() {
+        return Err("the ledger needs a file name".into());
     }
-    let mut connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    if !create && !path.exists() {
+        return Err("there is no ledger here; pass --create to start one".into());
+    }
+    // A ledger describes who can reach what, so a new one is readable by its owner only.
+    let made = create && {
+        let private = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(path);
+        match private {
+            Ok(_) => true,
+            Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
+            Err(error) => return Err(text(error)),
+        }
+    };
+    let admission = append(kernel, ledger, plan, create);
+    if admission.is_err() && made {
+        let _ = fs::remove_file(path);
+    }
+    admission
+}
+
+fn append(
+    kernel: &Kernel,
+    ledger: &Ledger,
+    plan: &Plan,
+    create: bool,
+) -> Result<Admission, String> {
+    let mut connection = connect(&ledger.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     // The write lock is held while the kernel runs, so writers queue behind one another.
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(text)?;
-    let mut history = match load(&transaction)? {
-        Some(history) => history,
-        None => {
-            let history = History::start(plan)?;
-            transaction
-                .execute_batch(&SCHEMA.join(";\n"))
-                .map_err(text)?;
-            transaction
-                .pragma_update(None, "application_id", APPLICATION_ID)
-                .map_err(text)?;
-            transaction
-                .pragma_update(None, "user_version", FORMAT)
-                .map_err(text)?;
-            transaction
-                .execute(
-                    "INSERT INTO fleet (id, protocol, sources, sinks) VALUES (1, ?1, ?2, ?3)",
-                    (PROTOCOL, json(&history.sources)?, json(&history.sinks)?),
-                )
-                .map_err(text)?;
-            history
-        }
+    let mut history = match (load(&transaction)?, create) {
+        (Some(history), false) => history,
+        (None, true) => initialize(&transaction, plan)?,
+        (Some(_), true) => return Err("the ledger already exists".into()),
+        (None, false) => return Err("the ledger is empty; pass --create to start it".into()),
     };
+    ledger.expect(&history)?;
     let baseline = history.entries.len();
     let decisions = history.admit(kernel, plan)?;
     for (change, decision) in plan.steps.iter().zip(&decisions) {

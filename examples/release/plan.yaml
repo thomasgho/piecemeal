@@ -1,6 +1,7 @@
 version: 1
 sources: [customer-data]
 sinks: [public]
+nodes: [writer, docs, publisher]
 steps:
   - add: [[customer-data, writer]]
   - remove: [[customer-data, writer]]

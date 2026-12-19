@@ -67,9 +67,30 @@ theorem step_approves (fleet : Fleet) (sinks : List Node) (change : Change)
   unfold step
   simp only [clear]
 
+theorem foldl_oldest (sinks : List Node) (paths : Trails) (oldest : Option Trail) :
+    paths.foldl (fun oldest path ↦ if sinks.contains path.node then some path else oldest)
+        oldest =
+      (paths.reverse.find? (fun path ↦ sinks.contains path.node)).or oldest := by
+  induction paths generalizing oldest with
+  | nil => rfl
+  | cons path rest next =>
+    rw [List.foldl_cons, next, List.reverse_cons, List.find?_append]
+    cases rest.reverse.find? (fun path ↦ sinks.contains path.node) with
+    | some found => rfl
+    | none =>
+      rw [List.find?_cons, List.find?_nil]
+      cases sinks.contains path.node with
+      | true => rfl
+      | false => rfl
+
+theorem findSink_reverse (paths : Trails) (sinks : List Node) :
+    findSink paths sinks = paths.reverse.find? (fun path ↦ sinks.contains path.node) := by
+  unfold findSink
+  rw [foldl_oldest, Option.or_none]
+
 theorem findSink_some {paths : Trails} {sinks : List Node} {path : Trail}
     (hit : findSink paths sinks = some path) : path ∈ paths ∧ path.node ∈ sinks := by
-  unfold findSink at hit
+  rw [findSink_reverse] at hit
   have isSink : sinks.contains path.node = true :=
     List.find?_some (p := fun (path : Trail) ↦ sinks.contains path.node) hit
   exact ⟨List.mem_reverse.mp (List.mem_of_find?_eq_some hit), List.contains_iff_mem.mp isSink⟩
@@ -77,7 +98,7 @@ theorem findSink_some {paths : Trails} {sinks : List Node} {path : Trail}
 theorem findSink_oldest {paths : Trails} {sinks : List Node} {path : Trail}
     (hit : findSink paths sinks = some path) :
     ∃ newer older, paths = newer ++ path :: older ∧ ∀ trail ∈ older, trail.node ∉ sinks := by
-  unfold findSink at hit
+  rw [findSink_reverse] at hit
   obtain ⟨_, later, earlier, split, clear⟩ := List.find?_eq_some_iff_append.mp hit
   refine ⟨earlier.reverse, later.reverse, ?_, ?_⟩
   · have turned := congrArg List.reverse split
@@ -116,7 +137,7 @@ theorem newlyExposed_exact (paths : Trails) (edges : List Edge) :
 theorem findSink_iff_exposed (paths : Trails) (sinks : List Node) :
     (findSink paths sinks).isSome = true ↔
       ∃ node ∈ sinks, exposed paths node = true := by
-  rw [findSink, List.find?_isSome]
+  rw [findSink_reverse, List.find?_isSome]
   constructor
   · rintro ⟨path, member, sink⟩
     refine ⟨path.node, List.contains_iff_mem.mp sink, ?_⟩
@@ -129,13 +150,15 @@ theorem findSink_iff_exposed (paths : Trails) (sinks : List Node) :
 
 theorem step_preserves_safety (fleet : Fleet) (sinks : List Node) (change : Change)
     (safe : Safe fleet sinks) : Safe (step fleet sinks change).1 sinks := by
-  dsimp only [step]
-  split
-  · exact safe
-  · rename_i noHit
+  cases hit : findSink (closure fleet.paths (candidateEdges fleet change)) sinks with
+  | some path =>
+    rw [step_rejects fleet sinks change path hit]
+    exact safe
+  | none =>
+    rw [step_approves fleet sinks change hit]
     intro node sink known
-    have hit := (findSink_iff_exposed _ sinks).mpr ⟨node, sink, known⟩
-    rw [noHit] at hit
+    have found := (findSink_iff_exposed _ sinks).mpr ⟨node, sink, known⟩
+    rw [hit] at found
     contradiction
 
 def Closed (fleet : Fleet) : Prop :=

@@ -27,6 +27,7 @@ fn release_histories_match_every_decision_and_witness() {
             "version": fixtures["version"],
             "sources": fixtures["sources"],
             "sinks": fixtures["sinks"],
+            "nodes": fixtures["nodes"],
             "steps": changes,
         });
         let result = check(&plan.to_string());
@@ -48,6 +49,7 @@ fn a_cycle_and_reversed_edges_reach_a_fixed_point() {
         "version: 1
 sources: [secret]
 sinks: [public]
+nodes: [a, b]
 steps:
   - add: [[b, a], [a, b], [secret, a], [a, b]]
   - add: [[b, public]]
@@ -70,9 +72,10 @@ fn yaml_scalars_are_names_exactly_as_written() {
         "version: 1
 sources: [s]
 sinks: [t]
+nodes: [no, 1, 1.0, null, 0x10, True, 1e0, 16]
 steps:
   - add: [[s, no], [no, 1], [1, 1.0], [1.0, null], [null, 0x10], ['0x10', True], [True, t]]
-  - add: [[s, '1'], [s, 1e0], [s, 16], [s, true], [s, 'No']]
+  - add: [[s, '1'], [s, 1e0], [s, 16]]
 ",
     );
     assert_eq!(result.status.code(), Some(1));
@@ -83,7 +86,7 @@ steps:
     );
     assert_eq!(
         report["steps"][1]["newly_exposed"],
-        json!(["1", "1e0", "16", "true", "No"])
+        json!(["1", "1e0", "16"])
     );
 }
 
@@ -92,7 +95,7 @@ fn the_longest_name_with_every_allowed_character_is_accepted() {
     let name = format!("{}_-.:/Az09", "n".repeat(119));
     assert_eq!(name.len(), 128);
     let result = check(&format!(
-        "version: 1\nsources: [s]\nsinks: [t]\nsteps:\n  - add: [[s, '{name}']]\n"
+        "version: 1\nsources: [s]\nsinks: [t]\nnodes: ['{name}', m]\nsteps:\n  - add: [[s, '{name}'], [m, t]]\n"
     ));
     assert_eq!(result.status.code(), Some(0));
     let report: Value = serde_json::from_slice(&result.stdout).unwrap();

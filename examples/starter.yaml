@@ -1,0 +1,7 @@
+version: 1
+sources: [private]
+sinks: [public]
+nodes: [worker, mirror]
+steps:
+  - add: [[private, worker]]
+  - add: [[mirror, public]]

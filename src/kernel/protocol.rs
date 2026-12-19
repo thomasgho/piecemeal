@@ -56,7 +56,7 @@ impl<'a> Request<'a> {
         }
         for decision in &response.decisions {
             if let Decision::Reject(witness) = decision {
-                self.check_endpoints(witness)?;
+                self.check_route(witness)?;
             }
         }
         Ok(Outcome {
@@ -66,9 +66,17 @@ impl<'a> Request<'a> {
         })
     }
 
-    fn check_endpoints(&self, witness: &[String]) -> Result<(), String> {
+    /// A route runs from a source to a sink, reaches no other sink and repeats no node. The
+    /// kernel is proved to answer so. This catches a program that is not the kernel.
+    fn check_route(&self, witness: &[String]) -> Result<(), String> {
+        let distinct: BTreeSet<_> = witness.iter().collect();
         match witness {
-            [first, .., last] if self.sources.contains(first) && self.sinks.contains(last) => {
+            [first, between @ .., last]
+                if self.sources.contains(first)
+                    && self.sinks.contains(last)
+                    && between.iter().all(|node| !self.sinks.contains(node))
+                    && distinct.len() == witness.len() =>
+            {
                 Ok(())
             }
             _ => Err("invalid kernel witness".into()),

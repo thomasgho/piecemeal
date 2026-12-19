@@ -13,10 +13,11 @@ pub const PROTOCOL: &str = "piecemeal/1";
 
 const KNOWN_LEAK: &str = "version: 1
 sources: [secret]
-sinks: [public]
+sinks: [public, mirror]
+nodes: [worker]
 steps:
   - add: [[secret, worker]]
-  - add: [[worker, public]]
+  - add: [[worker, public], [public, mirror]]
 ";
 
 // A long history is decided from its first change, so the deadline grows with it.

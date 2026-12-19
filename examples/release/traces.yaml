@@ -2,6 +2,7 @@
 version: 1
 sources: [customer-data]
 sinks: [public]
+nodes: [writer, docs, publisher, approved-export, fresh-publisher]
 cases:
   - name: simultaneous-access
     steps:

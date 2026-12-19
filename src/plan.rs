@@ -1,7 +1,7 @@
 use serde::de::{Deserializer, Error, SeqAccess, Visitor};
 use serde::{Deserialize, Serialize};
 use std::cell::Cell;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::io::Read;
 use std::marker::PhantomData;
@@ -36,7 +36,7 @@ where
                 let read = ITEMS.get() + 1;
                 if read > MAX_ITEMS {
                     return Err(A::Error::custom(format!(
-                        "the plan holds more than {MAX_ITEMS} steps and edges"
+                        "the plan holds more than {MAX_ITEMS} entries"
                     )));
                 }
                 ITEMS.set(read);
@@ -72,6 +72,8 @@ struct Document {
     sources: Vec<String>,
     #[serde(deserialize_with = "counted")]
     sinks: Vec<String>,
+    #[serde(default, deserialize_with = "counted")]
+    nodes: Vec<String>,
     #[serde(deserialize_with = "counted")]
     steps: Vec<Step>,
 }
@@ -86,6 +88,23 @@ struct Step {
 }
 
 impl Plan {
+    /// A source or sink that no step mentions. In a plan that stands alone that is a
+    /// mistake, most often a name spelt differently where it is used.
+    pub fn unused_endpoint(&self) -> Option<&str> {
+        let used: BTreeSet<&str> = self.names().collect();
+        let endpoints = self.sources.iter().chain(&self.sinks);
+        endpoints
+            .map(String::as_str)
+            .find(|name| !used.contains(name))
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
+        self.steps.iter().flat_map(|change| {
+            let (Change::Add(edges) | Change::Remove(edges)) = change;
+            edges.iter().flatten().map(String::as_str)
+        })
+    }
+
     pub fn read(input: impl Read) -> Result<Self, String> {
         let mut data = Vec::new();
         input
@@ -109,18 +128,24 @@ impl Document {
         if self.sources.is_empty() || self.sinks.is_empty() || self.steps.is_empty() {
             return Err("sources, sinks and steps must all be nonempty".into());
         }
-        let mut endpoints = BTreeSet::new();
-        for name in self.sources.iter().chain(&self.sinks) {
+        // A name used in a step must be declared, so that a misspelling is an error and not
+        // a new node that happens to break a route.
+        let mut declared = BTreeSet::new();
+        let mut folded = BTreeMap::new();
+        for name in self.sources.iter().chain(&self.sinks).chain(&self.nodes) {
             validate_name(name)?;
-            if !endpoints.insert(name) {
-                return Err(format!("duplicate source or sink: {name}"));
+            if !declared.insert(name.as_str()) {
+                return Err(format!("{name} is declared twice"));
+            }
+            if let Some(other) = folded.insert(name.to_ascii_lowercase(), name) {
+                return Err(format!("{other} and {name} differ only by case"));
             }
         }
 
         let mut steps = Vec::with_capacity(self.steps.len());
         for (index, step) in self.steps.into_iter().enumerate() {
             let change = step
-                .validate()
+                .validate(&declared)
                 .map_err(|error| format!("step {}: {error}", index + 1))?;
             steps.push(change);
         }
@@ -133,9 +158,12 @@ impl Document {
 }
 
 impl Step {
-    fn validate(self) -> Result<Change, String> {
+    fn validate(self, declared: &BTreeSet<&str>) -> Result<Change, String> {
         for name in self.add.iter().chain(&self.remove).flatten() {
             validate_name(name)?;
+            if !declared.contains(name.as_str()) {
+                return Err(format!("{name} is not a source, a sink or a declared node"));
+            }
         }
         match (self.add.is_empty(), self.remove.is_empty()) {
             (false, true) => Ok(Change::Add(self.add)),

@@ -12,9 +12,10 @@ def candidateEdges (fleet : Fleet) : Change → List Edge
   | .add edges => fleet.edges ++ freshEdges fleet edges
   | .remove edges => fleet.edges.filter (fun edge ↦ !edges.contains edge)
 
-/-- The sink exposed first, so that the route to it passes through no other sink. -/
+/-- The sink exposed first, so that the route to it passes through no other sink. Trails
+are newest first, so that is the last one found. -/
 def findSink (paths : Trails) (sinks : List Node) : Option Trail :=
-  paths.reverse.find? (fun path ↦ sinks.contains path.node)
+  paths.foldl (fun oldest path ↦ if sinks.contains path.node then some path else oldest) none
 
 def newlyExposed (before after : Trails) : List Node :=
   let added := after.take (after.length - before.length)
