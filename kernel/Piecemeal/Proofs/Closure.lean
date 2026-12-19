@@ -153,4 +153,14 @@ theorem closure_exact (paths : Trails) (edges : List Edge) (node : Node) :
     | seed known => exact closure_retains paths edges _ known
     | follow member _ source => exact closure_is_closed paths edges _ member source
 
+theorem closure_idle {paths : Trails} {edges : List Edge}
+    (idle : ∀ edge ∈ edges, ¬ enabled paths edge = true) : closure paths edges = paths := by
+  rw [closure, List.find?_eq_none.mpr idle]
+
+theorem closed_idle {paths : Trails} {edges : List Edge}
+    (closed : ClosedUnder edges (fun node ↦ exposed paths node = true)) :
+    ∀ edge ∈ edges, ¬ enabled paths edge = true := by
+  intro edge member active
+  exact enabled_target active (closed edge member (enabled_source active))
+
 end Piecemeal

@@ -3,6 +3,7 @@ import Piecemeal.Semantics
 import Piecemeal.Closure
 import Piecemeal.Step
 import Piecemeal.History
+import Piecemeal.Fast
 import Piecemeal.Proofs.Exposure
 import Piecemeal.Proofs.Closure
 import Piecemeal.Proofs.Step
@@ -10,3 +11,5 @@ import Piecemeal.Proofs.History
 import Piecemeal.Proofs.Witness
 import Piecemeal.Proofs.Justified
 import Piecemeal.Proofs.Invariant
+import Piecemeal.Proofs.Distinct
+import Piecemeal.Proofs.Fast

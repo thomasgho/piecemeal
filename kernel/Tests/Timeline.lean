@@ -1,5 +1,7 @@
 import Piecemeal.Proofs.History
 import Piecemeal.Proofs.Justified
+import Piecemeal.Proofs.Distinct
+import Piecemeal.Proofs.Fast
 
 open Piecemeal
 
@@ -94,3 +96,31 @@ example {sources sinks : List Node} {timeline : Timeline} {changes : List Change
     (justified : Justified sources sinks timeline changes decisions) :
     decisions.length = changes.length :=
   justified_length justified
+
+-- The worker runs the fast kernel, so what it reports is what the proofs are about.
+example (plan : Plan) : plan.runFast = plan.run := plan.runFast_eq
+
+example (plan : Plan) : Justified plan.sources plan.sinks [] plan.changes plan.runFast.2 :=
+  plan.runFast_justified
+
+-- The grants and the exposed nodes are printed without repeats.
+example (plan : Plan) :
+    plan.runFast.1.edges.Nodup ∧
+      (distinct plan.sources = true →
+        (plan.runFast.1.paths.reverse.map Trail.node).Nodup) :=
+  plan.runFast_distinct
+
+example {sources : List Node} {timeline : Timeline} {node : Node} :
+    MayHold sources timeline node ↔ ∃ previous, Flow sources timeline node previous :=
+  mayHold_iff_flow
+
+example {sources sinks : List Node} {timeline : Timeline} {edges : List Edge}
+    {decision : Decision} (secure : Secure sources sinks timeline)
+    (explained : Explains sources sinks timeline (.remove edges) decision) :
+    decision = .approve [] :=
+  removal_approved secure explained
+
+example (sources sinks : List Node) (first second : List Change) :
+    (runHistory sources sinks (first ++ second)).2.take first.length =
+      (runHistory sources sinks first).2 :=
+  runHistory_prefix sources sinks first second

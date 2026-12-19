@@ -68,4 +68,62 @@ theorem justified_verdicts {changes : List Change} {left right : List Decision}
           | reject _ => exact congrArg (true :: ·) (next onward further)
           | approve new => exact (approval_excludes_rejection further explained).elim
 
+theorem moves_trans {grants : Grants} {first middle last : Exposure}
+    (earlier : Moves grants first middle) (later : Moves grants middle last) :
+    Moves grants first last := by
+  induction later with
+  | stay => exact earlier
+  | move edge live _ joined => exact .move edge live joined
+
+theorem moves_mono {narrow wide : Grants} {before holds : Exposure}
+    (included : ∀ edge, narrow edge → wide edge) (moves : Moves narrow before holds) :
+    Moves wide before holds := by
+  induction moves with
+  | stay => exact .stay
+  | move edge live _ widened => exact .move edge (included edge live) widened
+
+theorem possible_narrower {grants : Grants} {holds : Exposure}
+    (included : ∀ edge, grants edge → timeline.current edge)
+    (possible : Possible sources (grants :: timeline) holds) :
+    Possible sources timeline holds := by
+  obtain ⟨before, earlier, moves⟩ := possible
+  cases timeline with
+  | nil =>
+    have same : holds = before := by
+      induction moves with
+      | stay => rfl
+      | move edge live _ _ => exact (included edge live).elim
+    rw [same]
+    exact earlier
+  | cons current rest =>
+    obtain ⟨start, origin, old⟩ := earlier
+    exact ⟨start, origin, moves_trans old (moves_mono included moves)⟩
+
+theorem narrowing_approved {change : Change} {decision : Decision}
+    (included : ∀ edge, change.apply timeline.current edge → timeline.current edge)
+    (secure : Secure sources sinks timeline)
+    (explained : Explains sources sinks timeline change decision) :
+    decision = .approve [] := by
+  have shrinks : ∀ node, MayHold sources (change.apply timeline.current :: timeline) node →
+      MayHold sources timeline node := by
+    rintro node ⟨holds, possible, held⟩
+    exact ⟨holds, possible_narrower included possible, held⟩
+  cases decision with
+  | reject witness =>
+    obtain ⟨sink, previous, _, isSink, _, flow⟩ := explained
+    exact (secure sink isSink (shrinks sink (flow_is_possible flow))).elim
+  | approve new =>
+    have empty : new = [] := by
+      apply List.eq_nil_iff_forall_not_mem.mpr
+      intro node member
+      obtain ⟨after, notBefore⟩ := (explained.2 node).mp member
+      exact notBefore (shrinks node after)
+    rw [empty]
+
+theorem removal_approved {edges : List Edge} {decision : Decision}
+    (secure : Secure sources sinks timeline)
+    (explained : Explains sources sinks timeline (.remove edges) decision) :
+    decision = .approve [] :=
+  narrowing_approved (change := .remove edges) (fun _ granted ↦ And.left granted) secure explained
+
 end Piecemeal

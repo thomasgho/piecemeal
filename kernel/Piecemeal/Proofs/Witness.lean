@@ -95,4 +95,29 @@ theorem flow_starts_at_source {node : Node} {previous : List Node}
     rw [List.getLast?_cons_cons]
     exact last
 
+theorem mayHold_iff_flow {sources : List Node} {timeline : Timeline} {node : Node} :
+    MayHold sources timeline node ↔ ∃ previous, Flow sources timeline node previous := by
+  constructor
+  · rintro ⟨holds, possible, held⟩
+    induction timeline generalizing holds node with
+    | nil =>
+      rw [possible] at held
+      exact ⟨[], .source (List.contains_iff_mem.mp held)⟩
+    | cons grants rest earlier =>
+      obtain ⟨before, origin, moves⟩ := possible
+      induction moves generalizing node with
+      | stay =>
+        obtain ⟨previous, flow⟩ := earlier before origin held
+        exact ⟨previous, .wait flow⟩
+      | move edge live _ reached =>
+        unfold transfer at held
+        rcases Bool.or_eq_true_iff.mp held with old | moved
+        · exact reached old
+        · have parts := (Bool.and_eq_true _ _).mp moved
+          obtain ⟨previous, flow⟩ := reached parts.2
+          rw [eq_of_beq parts.1]
+          exact ⟨edge.1 :: previous, .hop live flow⟩
+  · rintro ⟨previous, flow⟩
+    exact flow_is_possible flow
+
 end Piecemeal

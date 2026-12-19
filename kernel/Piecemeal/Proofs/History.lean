@@ -47,4 +47,40 @@ theorem Plan.run_state (plan : Plan) :
   have tracked := (history_replayed plan.sources plan.sinks plan.changes plan.separate).2
   exact ⟨fun edge ↦ (tracked.grants edge).symm, fun node ↦ (tracked_exposure tracked node).symm⟩
 
+theorem advance_decisions (sinks : List Node) (changes : List Change) (history : History) :
+    (changes.foldl (advance sinks) history).2 =
+        (changes.foldl (advance sinks) (history.1, [])).2 ++ history.2 ∧
+      (changes.foldl (advance sinks) (history.1, [])).2.length = changes.length := by
+  induction changes generalizing history with
+  | nil => exact ⟨rfl, rfl⟩
+  | cons change rest next =>
+    have here := next (advance sinks history change)
+    have fresh := next (advance sinks (history.1, []) change)
+    have recorded : (advance sinks history change).2 =
+        (step history.1 sinks change).2 :: history.2 := rfl
+    have alone : (advance sinks (history.1, []) change).2 =
+        [(step history.1 sinks change).2] := rfl
+    have state : (advance sinks (history.1, []) change).1 =
+        (advance sinks history change).1 := rfl
+    rw [List.foldl_cons, List.foldl_cons]
+    constructor
+    · rw [here.1, fresh.1, state, recorded, alone, List.append_assoc, List.singleton_append]
+    · rw [fresh.1, state, List.length_append, here.2, alone, List.length_singleton,
+        List.length_cons]
+
+theorem runHistory_prefix (sources sinks : List Node) (first second : List Change) :
+    (runHistory sources sinks (first ++ second)).2.take first.length =
+      (runHistory sources sinks first).2 := by
+  have split := advance_decisions sinks second
+    (first.foldl (advance sinks) (initialFleet sources, []))
+  have counted := (advance_decisions sinks first (initialFleet sources, [])).2
+  change ((first ++ second).foldl (advance sinks) (initialFleet sources, [])).2.reverse.take _ =
+    (first.foldl (advance sinks) (initialFleet sources, [])).2.reverse
+  rw [List.foldl_append, split.1, List.reverse_append]
+  have length : (first.foldl (advance sinks) (initialFleet sources, [])).2.reverse.length =
+      first.length := by
+    rw [List.length_reverse]
+    exact counted
+  rw [← length, List.take_left]
+
 end Piecemeal

@@ -1,7 +1,7 @@
 import Lean.Data.Json.FromToJson.Basic
 import Lean.Data.Json.Parser
 import Lean.Data.Json.Printer
-import Piecemeal.History
+import Piecemeal.Fast
 
 open Lean Piecemeal
 
@@ -36,7 +36,7 @@ def parsePlan (line : String) : Except String Plan := do
   unless (← request.getObj?).size == 4 do throw "unexpected request field"
   if sources.isEmpty || sinks.isEmpty || steps.isEmpty then
     throw "sources, sinks and steps must all be nonempty"
-  unless sources.Nodup ∧ sinks.Nodup do throw "duplicate endpoint"
+  unless distinct sources && distinct sinks do throw "duplicate endpoint"
   let changes ← steps.mapM parseChange
   unless (sources ++ sinks ++ changes.flatMap names).all validName do throw "invalid node name"
   if separate : ∀ node ∈ sinks, node ∉ sources then
@@ -50,7 +50,7 @@ private def encodeDecision : Decision → Json
 
 def check (line : String) : Except String Json := do
   let plan ← parsePlan line
-  let (fleet, decisions) := plan.run
+  let (fleet, decisions) := plan.runFast
   return Json.mkObj [
     ("protocol", toJson protocol),
     ("decisions", toJson (decisions.map encodeDecision)),

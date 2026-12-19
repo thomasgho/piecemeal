@@ -36,7 +36,7 @@ theorem mem_candidateEdges (fleet : Fleet) (change : Change) (edge : Edge) :
       change.apply (fun granted ↦ granted ∈ fleet.edges) edge := by
   cases change with
   | add edges =>
-    unfold candidateEdges
+    unfold candidateEdges freshEdges
     rw [List.mem_append, List.mem_eraseDups, List.mem_filter, not_contains]
     constructor
     · rintro (granted | ⟨added, _⟩)
@@ -122,5 +122,42 @@ theorem step_preserves_safety (fleet : Fleet) (sinks : List Node) (change : Chan
     have hit := (findSink_iff_exposed _ sinks).mpr ⟨node, sink, known⟩
     rw [noHit] at hit
     contradiction
+
+def Closed (fleet : Fleet) : Prop :=
+  ClosedUnder fleet.edges (fun node ↦ exposed fleet.paths node = true)
+
+theorem step_closed (fleet : Fleet) (sinks : List Node) (change : Change)
+    (closed : Closed fleet) : Closed (step fleet sinks change).1 := by
+  cases hit : findSink (closure fleet.paths (candidateEdges fleet change)) sinks with
+  | some path =>
+    rw [step_rejects fleet sinks change path hit]
+    exact closed
+  | none =>
+    rw [step_approves fleet sinks change hit]
+    exact closure_is_closed _ _
+
+theorem findSink_safe {fleet : Fleet} {sinks : List Node} (safe : Safe fleet sinks) :
+    findSink fleet.paths sinks = none := by
+  cases hit : findSink fleet.paths sinks with
+  | none => rfl
+  | some path =>
+    obtain ⟨member, isSink⟩ := findSink_some hit
+    have known : exposed fleet.paths path.node = true :=
+      List.any_eq_true.mpr ⟨path, member, beq_self_eq_true _⟩
+    exact (safe path.node isSink known).elim
+
+theorem newlyExposed_same (paths : Trails) : newlyExposed paths paths = [] := by
+  unfold newlyExposed
+  rw [Nat.sub_self, List.take_zero]
+  rfl
+
+theorem step_idle {fleet : Fleet} {sinks : List Node} {change : Change}
+    (safe : Safe fleet sinks)
+    (idle : ∀ edge ∈ candidateEdges fleet change, ¬ enabled fleet.paths edge = true) :
+    step fleet sinks change = (⟨fleet.paths, candidateEdges fleet change⟩, .approve []) := by
+  have clear : findSink (closure fleet.paths (candidateEdges fleet change)) sinks = none := by
+    rw [closure_idle idle]
+    exact findSink_safe safe
+  rw [step_approves fleet sinks change clear, closure_idle idle, newlyExposed_same]
 
 end Piecemeal
