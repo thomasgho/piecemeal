@@ -28,3 +28,8 @@ private def checkHistoryFast (changes : List Change) : List Decision :=
     [grant ("a", "t"), grant ("s", "a"), revoke ("a", "t"), grant ("s", "a")] with
   | [.approve [], .reject ["s", "a", "t"], .approve [], .approve ["a"]] => true
   | _ => false
+
+-- With two sinks the route stops at the first one it reaches.
+#guard match (runHistoryFast ["s"] ["t", "u"] [.add [("s", "t"), ("t", "u")]]).2 with
+  | [.reject ["s", "t"]] => true
+  | _ => false

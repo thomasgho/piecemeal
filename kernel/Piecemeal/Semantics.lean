@@ -5,11 +5,6 @@ namespace Piecemeal
 def transfer (before : Exposure) (source destination : Node) : Exposure :=
   fun node ↦ before node || (node == destination && before source)
 
-inductive Reachable (seeds : Exposure) (edges : List Edge) : Node → Prop where
-  | seed {node} : seeds node = true → Reachable seeds edges node
-  | follow {edge : Edge} :
-      edge ∈ edges → Reachable seeds edges edge.1 → Reachable seeds edges edge.2
-
 def ClosedUnder (edges : List Edge) (property : Node → Prop) : Prop :=
   ∀ edge ∈ edges, property edge.1 → property edge.2
 
@@ -66,14 +61,14 @@ inductive Flow (sources : List Node) : Timeline → Node → List Node → Prop 
       grants (node, target) → Flow sources (grants :: timeline) node previous →
       Flow sources (grants :: timeline) target (node :: previous)
 
-/-- The order of an approval's list and the choice among routes are left open. -/
+/-- The order of an approval's list and the choice among such routes are left open. -/
 def Explains (sources sinks : List Node) (timeline : Timeline) (change : Change) :
     Decision → Prop
   | .approve new => new.Nodup ∧ ∀ node, node ∈ new ↔
       MayHold sources (change.apply timeline.current :: timeline) node ∧
         ¬ MayHold sources timeline node
   | .reject witness => ∃ sink previous, witness = (sink :: previous).reverse ∧ sink ∈ sinks ∧
-      (sink :: previous).Nodup ∧
+      (sink :: previous).Nodup ∧ (∀ node ∈ previous, node ∉ sinks) ∧
       Flow sources (change.apply timeline.current :: timeline) sink previous
 
 def Justified (sources sinks : List Node) (timeline : Timeline) :

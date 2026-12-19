@@ -16,12 +16,4 @@ theorem transfer_exposes_destination (before : Exposure) (source destination : N
   rw [sourceExposed, beq_self_eq_true]
   exact Bool.or_true _
 
-theorem transfer_leaves_other_nodes_unchanged (before : Exposure) (source destination node : Node)
-    (other : node ≠ destination) :
-    transfer before source destination node = before node := by
-  have different : (node == destination) = false := beq_eq_false_iff_ne.mpr other
-  unfold transfer
-  rw [different]
-  exact Bool.or_false _
-
 end Piecemeal

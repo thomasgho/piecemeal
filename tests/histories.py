@@ -27,6 +27,7 @@ def possible_states(initial, edges):
 
 def check_witness(path, revisions):
     assert path[0] in SOURCES and path[-1] in SINKS
+    assert len(set(path)) == len(path) and not SINKS.intersection(path[:-1]), path
     revision = 0
     for edge in itertools.pairwise(path):
         while revision < len(revisions) and edge not in revisions[revision]:

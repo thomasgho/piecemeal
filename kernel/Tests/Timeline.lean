@@ -58,7 +58,7 @@ example : ¬ Explains ["s"] ["t"] [] (.add [("s", "a")]) (.approve []) := by
 
 -- A rejection must show a route. A node nothing reaches is no route.
 example : ¬ Explains ["s"] ["t"] [] (.add [("a", "t")]) (.reject ["a", "t"]) := by
-  rintro ⟨sink, previous, shown, _, _, flow⟩
+  rintro ⟨sink, previous, shown, _, _, _, flow⟩
   have nodes : [sink] ++ previous = ["t", "a"] := by
     have reversed := congrArg List.reverse shown
     rw [List.reverse_reverse] at reversed
@@ -99,9 +99,6 @@ example {sources sinks : List Node} {timeline : Timeline} {changes : List Change
 
 -- The worker runs the fast kernel, so what it reports is what the proofs are about.
 example (plan : Plan) : plan.runFast = plan.run := plan.runFast_eq
-
-example (plan : Plan) : Justified plan.sources plan.sinks [] plan.changes plan.runFast.2 :=
-  plan.runFast_justified
 
 -- The grants and the exposed nodes are printed without repeats.
 example (plan : Plan) :

@@ -12,8 +12,9 @@ def candidateEdges (fleet : Fleet) : Change → List Edge
   | .add edges => fleet.edges ++ freshEdges fleet edges
   | .remove edges => fleet.edges.filter (fun edge ↦ !edges.contains edge)
 
+/-- The sink exposed first, so that the route to it passes through no other sink. -/
 def findSink (paths : Trails) (sinks : List Node) : Option Trail :=
-  paths.find? (fun path ↦ sinks.contains path.node)
+  paths.reverse.find? (fun path ↦ sinks.contains path.node)
 
 def newlyExposed (before after : Trails) : List Node :=
   let added := after.take (after.length - before.length)

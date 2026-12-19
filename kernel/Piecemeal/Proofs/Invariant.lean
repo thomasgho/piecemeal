@@ -12,6 +12,7 @@ structure Tracks (sources sinks : List Node) (fleet : Fleet) (timeline : Timelin
   closed : ClosedUnder fleet.edges (fun node ↦ exposed fleet.paths node = true)
   grounded : Grounded sources timeline fleet.paths
   simple : Simple fleet.paths
+  ordered : Ordered fleet.paths
   safe : Safe fleet sinks
 
 theorem tracked_exposure (tracked : Tracks sources sinks fleet timeline) (node : Node) :
@@ -29,6 +30,14 @@ theorem tracked_secure (tracked : Tracks sources sinks fleet timeline) :
     Secure sources sinks timeline := by
   intro sink isSink held
   exact tracked.safe sink isSink ((tracked_exposure tracked sink).mp held)
+
+theorem initial_ordered (sources : List Node) : Ordered (initialFleet sources).paths := by
+  induction sources with
+  | nil => trivial
+  | cons source rest next =>
+    refine ⟨?_, next⟩
+    intro node inside
+    cases inside
 
 theorem initial_tracks (separate : ∀ node ∈ sinks, node ∉ sources) :
     Tracks sources sinks (initialFleet sources) [] where
@@ -58,6 +67,7 @@ theorem initial_tracks (separate : ∀ node ∈ sinks, node ∉ sources) :
     intro node inside
     rw [List.mem_singleton.mp inside]
     exact (exposed_initial sources source).mpr isSource
+  ordered := initial_ordered sources
   safe := initial_safe sources sinks separate
 
 theorem moves_covered {grants : Grants} {before holds : Exposure} (property : Node → Prop)
@@ -106,6 +116,7 @@ theorem rejection_tracks (tracked : Tracks sources sinks fleet timeline) :
     intro trail old
     exact .wait (tracked.grounded trail old)
   simple := tracked.simple
+  ordered := tracked.ordered
   safe := tracked.safe
 
 theorem approval_tracks (tracked : Tracks sources sinks fleet timeline) (change : Change)
@@ -126,6 +137,7 @@ theorem approval_tracks (tracked : Tracks sources sinks fleet timeline) (change 
   closed := closure_is_closed _ _
   grounded := candidate_grounded tracked change
   simple := closure_simple _ _ tracked.simple
+  ordered := closure_ordered _ _ tracked.simple tracked.ordered
   safe := by
     have safe := step_preserves_safety fleet sinks change tracked.safe
     rw [step_approves fleet sinks change clear] at safe
@@ -148,8 +160,17 @@ theorem step_explains (change : Change) (tracked : Tracks sources sinks fleet ti
   | some path =>
     rw [step_rejects fleet sinks change path hit]
     obtain ⟨member, isSink⟩ := findSink_some hit
+    obtain ⟨newer, older, split, clear⟩ := findSink_oldest hit
     have distinct := (closure_simple _ _ tracked.simple path member).1
-    exact ⟨path.node, path.previous, rfl, isSink, distinct,
+    have ordered := closure_ordered _ (candidateEdges fleet change) tracked.simple tracked.ordered
+    rw [split] at ordered
+    have apart : ∀ node ∈ path.previous, node ∉ sinks := by
+      intro node inside reached
+      obtain ⟨trail, present, same⟩ := List.any_eq_true.mp (ordered_split ordered node inside)
+      have equal : trail.node = node := eq_of_beq same
+      rw [← equal] at reached
+      exact clear trail present reached
+    exact ⟨path.node, path.previous, rfl, isSink, distinct, apart,
       candidate_grounded tracked change path member⟩
   | none =>
     rw [step_approves fleet sinks change hit]

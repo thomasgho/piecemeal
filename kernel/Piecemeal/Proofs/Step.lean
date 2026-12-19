@@ -72,7 +72,22 @@ theorem findSink_some {paths : Trails} {sinks : List Node} {path : Trail}
   unfold findSink at hit
   have isSink : sinks.contains path.node = true :=
     List.find?_some (p := fun (path : Trail) ↦ sinks.contains path.node) hit
-  exact ⟨List.mem_of_find?_eq_some hit, List.contains_iff_mem.mp isSink⟩
+  exact ⟨List.mem_reverse.mp (List.mem_of_find?_eq_some hit), List.contains_iff_mem.mp isSink⟩
+
+theorem findSink_oldest {paths : Trails} {sinks : List Node} {path : Trail}
+    (hit : findSink paths sinks = some path) :
+    ∃ newer older, paths = newer ++ path :: older ∧ ∀ trail ∈ older, trail.node ∉ sinks := by
+  unfold findSink at hit
+  obtain ⟨_, later, earlier, split, clear⟩ := List.find?_eq_some_iff_append.mp hit
+  refine ⟨earlier.reverse, later.reverse, ?_, ?_⟩
+  · have turned := congrArg List.reverse split
+    rw [List.reverse_reverse, List.reverse_append, List.reverse_cons, List.append_assoc,
+      List.singleton_append] at turned
+    exact turned
+  · intro trail member isSink
+    have unmatched := clear trail (List.mem_reverse.mp member)
+    rw [List.contains_iff_mem.mpr isSink] at unmatched
+    exact Bool.false_ne_true unmatched
 
 theorem newlyExposed_exact (paths : Trails) (edges : List Edge) :
     (newlyExposed paths (closure paths edges)).Nodup ∧
@@ -105,12 +120,12 @@ theorem findSink_iff_exposed (paths : Trails) (sinks : List Node) :
   constructor
   · rintro ⟨path, member, sink⟩
     refine ⟨path.node, List.contains_iff_mem.mp sink, ?_⟩
-    exact List.any_eq_true.mpr ⟨path, member, beq_self_eq_true _⟩
+    exact List.any_eq_true.mpr ⟨path, List.mem_reverse.mp member, beq_self_eq_true _⟩
   · rintro ⟨node, sink, known⟩
     obtain ⟨path, member, same⟩ := List.any_eq_true.mp known
     have equal : path.node = node := eq_of_beq same
     rw [← equal] at sink
-    exact ⟨path, member, List.contains_iff_mem.mpr sink⟩
+    exact ⟨path, List.mem_reverse.mpr member, List.contains_iff_mem.mpr sink⟩
 
 theorem step_preserves_safety (fleet : Fleet) (sinks : List Node) (change : Change)
     (safe : Safe fleet sinks) : Safe (step fleet sinks change).1 sinks := by

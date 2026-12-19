@@ -34,7 +34,7 @@ theorem approval_excludes_rejection {change : Change} {new witness : List Node}
     {changes : List Change} {decisions : List Decision}
     (approved : Justified sources sinks (timeline.record change (.approve new)) changes decisions)
     (rejected : Explains sources sinks timeline change (.reject witness)) : False := by
-  obtain ⟨sink, previous, _, isSink, _, flow⟩ := rejected
+  obtain ⟨sink, previous, _, isSink, _, _, flow⟩ := rejected
   exact justified_secure approved sink isSink (flow_is_possible flow)
 
 theorem justified_verdicts {changes : List Change} {left right : List Decision}
@@ -110,7 +110,7 @@ theorem narrowing_approved {change : Change} {decision : Decision}
     exact ⟨holds, possible_narrower included possible, held⟩
   cases decision with
   | reject witness =>
-    obtain ⟨sink, previous, _, isSink, _, flow⟩ := explained
+    obtain ⟨sink, previous, _, isSink, _, _, flow⟩ := explained
     exact (secure sink isSink (shrinks sink (flow_is_possible flow))).elim
   | approve new =>
     have empty : new = [] := by

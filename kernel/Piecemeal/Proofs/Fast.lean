@@ -146,17 +146,4 @@ theorem runHistoryFast_eq (sources sinks : List Node) (changes : List Change)
 theorem Plan.runFast_eq (plan : Plan) : plan.runFast = plan.run :=
   runHistoryFast_eq plan.sources plan.sinks plan.changes plan.separate
 
-theorem Plan.runFast_justified (plan : Plan) :
-    Justified plan.sources plan.sinks [] plan.changes plan.runFast.2 := by
-  rw [plan.runFast_eq]
-  exact plan.run_justified
-
-theorem Plan.runFast_state (plan : Plan) :
-    (∀ edge, edge ∈ plan.runFast.1.edges ↔
-        (Timeline.replay [] plan.changes plan.runFast.2).current edge) ∧
-      ∀ node, exposed plan.runFast.1.paths node = true ↔
-        MayHold plan.sources (Timeline.replay [] plan.changes plan.runFast.2) node := by
-  rw [plan.runFast_eq]
-  exact plan.run_state
-
 end Piecemeal

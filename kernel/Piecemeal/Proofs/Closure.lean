@@ -83,27 +83,6 @@ theorem closure_is_closed (paths : Trails) (edges : List Edge) :
     · have remaining := (List.mem_erase_of_ne same).mpr member
       exact next edge remaining source
 
-theorem closure_preserves (paths : Trails) (edges : List Edge) (property : Node → Prop)
-    (initial : ∀ node, exposed paths node = true → property node)
-    (closed : ClosedUnder edges property) :
-    ∀ node, exposed (closure paths edges) node = true → property node := by
-  induction paths, edges using closure.induct with
-  | case1 paths edges done =>
-    rw [closure, done]
-    exact initial
-  | case2 paths edges edge found next =>
-    have member := List.mem_of_find?_eq_some found
-    have source := enabled_source (List.find?_some found)
-    rw [closure, found]
-    apply next
-    · intro node known
-      rcases (exposed_extend paths edge node).mp known with added | old
-      · rw [added]
-        exact closed edge member (initial edge.1 source)
-      · exact initial node old
-    · intro remaining present
-      exact closed remaining (List.mem_of_mem_erase present)
-
 theorem closure_prepends (paths : Trails) (edges : List Edge) :
     ∃ added, closure paths edges = added ++ paths ∧ (added.map Trail.node).Nodup ∧
       ∀ trail ∈ added, exposed paths trail.node ≠ true := by
@@ -139,19 +118,6 @@ theorem closure_prepends (paths : Trails) (edges : List Edge) :
         exact fresh trail earlier ((exposed_extend paths edge trail.node).mpr (.inr known))
       · rw [List.mem_singleton.mp last, target]
         exact enabled_target (List.find?_some found)
-
-theorem closure_exact (paths : Trails) (edges : List Edge) (node : Node) :
-    exposed (closure paths edges) node = true ↔ Reachable (exposed paths) edges node := by
-  constructor
-  · apply closure_preserves paths edges (Reachable (exposed paths) edges)
-    · intro seed known
-      exact .seed known
-    · intro edge member reachable
-      exact .follow member reachable
-  · intro reachable
-    induction reachable with
-    | seed known => exact closure_retains paths edges _ known
-    | follow member _ source => exact closure_is_closed paths edges _ member source
 
 theorem closure_idle {paths : Trails} {edges : List Edge}
     (idle : ∀ edge ∈ edges, ¬ enabled paths edge = true) : closure paths edges = paths := by
