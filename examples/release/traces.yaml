@@ -1,0 +1,71 @@
+# Edges follow information flow. A removal is effective only after confirmation.
+version: 1
+sources: [customer-data]
+sinks: [public]
+cases:
+  - name: simultaneous-access
+    steps:
+      - add: [[customer-data, writer], [writer, docs]]
+        expect: approve
+      - add: [[docs, publisher], [publisher, public]]
+        expect: reject
+        witness: [customer-data, writer, docs, publisher, public]
+
+  - name: reader-overlapped-writer
+    steps:
+      - add: [[docs, publisher]]
+        expect: approve
+      - add: [[customer-data, writer], [writer, docs]]
+        expect: approve
+      - remove: [[docs, publisher]]
+        expect: approve
+      - add: [[publisher, public]]
+        expect: reject
+        witness: [customer-data, writer, docs, publisher, public]
+
+  - name: reader-left-before-write
+    steps:
+      - add: [[docs, publisher]]
+        expect: approve
+      - remove: [[docs, publisher]]
+        expect: approve
+      - add: [[customer-data, writer], [writer, docs]]
+        expect: approve
+      - add: [[publisher, public]]
+        expect: approve
+
+  - name: writer-retained-context
+    steps:
+      - add: [[customer-data, writer]]
+        expect: approve
+      - remove: [[customer-data, writer]]
+        expect: approve
+      - add: [[writer, docs]]
+        expect: approve
+      - add: [[docs, publisher], [publisher, public]]
+        expect: reject
+        witness: [customer-data, writer, docs, publisher, public]
+
+  - name: store-outlives-writer
+    steps:
+      - add: [[customer-data, writer], [writer, docs]]
+        expect: approve
+      - remove: [[customer-data, writer], [writer, docs]]
+        expect: approve
+      - add: [[docs, publisher], [publisher, public]]
+        expect: reject
+        witness: [customer-data, writer, docs, publisher, public]
+      - add: [[approved-export, fresh-publisher], [fresh-publisher, public]]
+        expect: approve
+
+  - name: denied-grant-never-took-effect
+    steps:
+      - add: [[publisher, public]]
+        expect: approve
+      - add: [[customer-data, publisher]]
+        expect: reject
+        witness: [customer-data, publisher, public]
+      - remove: [[publisher, public]]
+        expect: approve
+      - add: [[publisher, public]]
+        expect: approve

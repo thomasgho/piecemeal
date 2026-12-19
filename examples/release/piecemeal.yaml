@@ -1,0 +1,15 @@
+version: 1
+fleet: release
+secret:
+  customer-data:
+    endpoint: https://customers.internal.test:443
+stores:
+  docs:
+    kind: git
+    endpoint: https://docs.internal.test:443
+sinks:
+  release-collector:
+    endpoint: https://collector.public.test:443
+trusted:
+  - https://inference.internal.test:443
+default: public
