@@ -1,0 +1,35 @@
+.PHONY: help setup fmt lint build test check
+
+help:
+	@echo 'make setup    Configure local Git hooks'
+	@echo 'make fmt      Format Rust sources'
+	@echo 'make lint     Check Rust formatting, Clippy and Lean'
+	@echo 'make build    Build the native bundle in dist/'
+	@echo 'make test     Run kernel and installation tests'
+	@echo 'make check    Run all CI checks'
+
+setup:
+	@bash tools/setup.sh
+
+fmt:
+	cargo fmt
+
+lint:
+	cargo fmt --check
+	cargo clippy --locked --all-targets -- -D warnings
+	cd kernel && lake --wfail lint
+
+build:
+	cd kernel && lake build
+	cargo build --locked --release
+	install -Dm755 target/release/piecemeal dist/bin/piecemeal
+	install -Dm755 kernel/.lake/build/bin/kernel dist/libexec/piecemeal/kernel
+
+test: build
+	cargo test --locked
+	cargo test --locked --test bundle
+	python3 tests/histories.py
+	bash tests/install.sh
+	bash tests/hooks.sh
+
+check: lint test

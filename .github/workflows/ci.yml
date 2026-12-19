@@ -1,0 +1,62 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Check repository contents
+        run: |
+          if git ls-files --cached --ignored --exclude-per-directory=.gitignore | grep .; then
+            exit 1
+          fi
+
+      - name: Check commit subjects
+        if: github.event_name != 'workflow_dispatch'
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          range="$HEAD_SHA"
+          if git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            range="$BASE..$HEAD_SHA"
+            git diff --check "$BASE" "$HEAD_SHA"
+          fi
+          git rev-list --no-merges "$range" | while read -r commit; do
+            git show -s --format=%s "$commit" > "$RUNNER_TEMP/subject"
+            .githooks/commit-msg "$RUNNER_TEMP/subject"
+          done
+
+      - name: Install Lean
+        run: |
+          version=$(sed -n 's/^leanprover\/lean4:v//p' kernel/lean-toolchain)
+          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          url="https://github.com/leanprover/lean4/releases/download/v$version"
+          curl -fsSL --retry 3 "$url/lean-$version-linux.tar.zst" -o "$RUNNER_TEMP/lean.tar.zst"
+          sha=7b808df6098591a7f3ce1d473e7a6d55043683fc9fb35242db744ce871f25a43
+          echo "$sha  $RUNNER_TEMP/lean.tar.zst" | sha256sum --check
+          tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/lean-$version-linux/bin" >> "$GITHUB_PATH"
+
+      - name: Install Rust
+        run: rustup show active-toolchain
+
+      - name: Run checks
+        run: make check
