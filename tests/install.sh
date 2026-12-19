@@ -12,6 +12,14 @@ worker="install path/libexec/piecemeal/kernel"
 env -i PATH=/nonexistent ./piecemeal doctor
 ./piecemeal --version
 ./piecemeal init --example release
+for created in plan.yaml piecemeal.yaml writer.yaml publisher.yaml; do
+  [[ -f $created ]]
+done
+rm writer.yaml
+if ./piecemeal init --example release 2>/dev/null || [[ -e writer.yaml ]]; then
+  echo 'Overwrote existing work' >&2
+  exit 1
+fi
 if ./piecemeal init 2>/dev/null; then
   echo 'Overwrote an existing plan' >&2
   exit 1

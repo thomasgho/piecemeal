@@ -1,53 +1,10 @@
-use serde::de::{Deserializer, Error, SeqAccess, Visitor};
+use crate::yaml::{self, counted};
 use serde::{Deserialize, Serialize};
-use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
 use std::io::Read;
-use std::marker::PhantomData;
 
 const MAX_INPUT: u64 = 1024 * 1024;
 const MAX_NAME: usize = 128;
-const MAX_ITEMS: usize = 100_000;
-
-thread_local! {
-    static ITEMS: Cell<usize> = const { Cell::new(0) };
-}
-
-/// Reads a list while counting its items against one limit for the whole plan. A YAML alias
-/// can repeat a list without repeating its text, so the size of the file is no bound.
-fn counted<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    struct Counted<T>(PhantomData<T>);
-
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for Counted<T> {
-        type Value = Vec<T>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-            formatter.write_str("a list")
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Vec<T>, A::Error> {
-            let mut items = Vec::new();
-            while let Some(item) = list.next_element()? {
-                let read = ITEMS.get() + 1;
-                if read > MAX_ITEMS {
-                    return Err(A::Error::custom(format!(
-                        "the plan holds more than {MAX_ITEMS} entries"
-                    )));
-                }
-                ITEMS.set(read);
-                items.push(item);
-            }
-            Ok(items)
-        }
-    }
-
-    deserializer.deserialize_seq(Counted(PhantomData))
-}
 
 pub type Edge = [String; 2];
 
@@ -55,6 +12,17 @@ pub struct Plan {
     pub(crate) sources: Vec<String>,
     pub(crate) sinks: Vec<String>,
     pub(crate) steps: Vec<Change>,
+    pub(crate) origin: Option<Origin>,
+}
+
+/// Where a plan made from a sandbox's policy came from. A ledger holds its history to it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Origin {
+    /// Identifies the catalog the policy was read against.
+    pub(crate) catalog: String,
+    pub sandbox: String,
+    /// Whether the sandbox is new, as opposed to one whose policy changes.
+    pub fresh: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -98,6 +66,10 @@ impl Plan {
             .find(|name| !used.contains(name))
     }
 
+    pub fn origin(&self) -> Option<&Origin> {
+        self.origin.as_ref()
+    }
+
     pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
         self.steps.iter().flat_map(|change| {
             let (Change::Add(edges) | Change::Remove(edges)) = change;
@@ -106,17 +78,31 @@ impl Plan {
     }
 
     pub fn read(input: impl Read) -> Result<Self, String> {
-        let mut data = Vec::new();
-        input
-            .take(MAX_INPUT + 1)
-            .read_to_end(&mut data)
-            .map_err(|e| e.to_string())?;
-        if data.len() > MAX_INPUT as usize {
-            return Err("plan exceeds 1 MiB".into());
-        }
-        ITEMS.set(0);
-        let document: Document = serde_yaml_ng::from_slice(&data).map_err(|e| e.to_string())?;
-        document.validate()
+        yaml::read::<Document>(input, MAX_INPUT)?.validate()
+    }
+
+    /// A plan the command builds for itself, held to the rules of one that was read.
+    pub(crate) fn adding(
+        sources: Vec<String>,
+        sinks: Vec<String>,
+        nodes: Vec<String>,
+        edges: Vec<Edge>,
+        origin: Origin,
+    ) -> Result<Self, String> {
+        let step = Step {
+            add: edges,
+            remove: Vec::new(),
+        };
+        let document = Document {
+            version: 1,
+            sources,
+            sinks,
+            nodes,
+            steps: vec![step],
+        };
+        let mut plan = document.validate()?;
+        plan.origin = Some(origin);
+        Ok(plan)
     }
 }
 
@@ -155,6 +141,7 @@ impl Document {
             sources: self.sources,
             sinks: self.sinks,
             steps,
+            origin: None,
         })
     }
 }
@@ -175,13 +162,11 @@ impl Step {
     }
 }
 
-/// What two names share when they differ only in case or punctuation: their runs of
-/// letters and digits, in order.
-pub(crate) fn alike(name: &str) -> Vec<String> {
-    name.split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|word| !word.is_empty())
-        .map(str::to_ascii_lowercase)
-        .collect()
+/// What two names share when they differ only in case or punctuation: their letters and
+/// digits, in order.
+pub(crate) fn alike(name: &str) -> String {
+    let kept = name.chars().filter(char::is_ascii_alphanumeric);
+    kept.map(|c| c.to_ascii_lowercase()).collect()
 }
 
 pub(crate) fn validate_name(name: &str) -> Result<(), String> {
@@ -204,8 +189,9 @@ mod tests {
 
     #[test]
     fn names_with_other_letters_or_digits_are_told_apart() {
+        assert_eq!(super::alike("./My_Docs:1/"), super::alike("mydocs1"));
         let plan = "version: 1\nsources: [data]\nsinks: [public]\n\
-                    nodes: [v1.2, v12, v1, docs, docs2, a/b, ab, b/a]\n\
+                    nodes: [v1.2, v13, v1, docs, docs2, a/b, b/a]\n\
                     steps: [{add: [[data, v1.2], [v1.2, public]]}]";
         Plan::read(plan.as_bytes()).unwrap();
     }

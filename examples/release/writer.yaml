@@ -1,0 +1,24 @@
+version: 1
+
+network_policies:
+  customers:
+    endpoints:
+      - host: customers.internal.test
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-only
+    binaries:
+      - path: /usr/bin/curl
+  docs:
+    endpoints:
+      - host: docs.internal.test
+        port: 443
+    binaries:
+      - path: /usr/bin/git
+  inference:
+    endpoints:
+      - host: inference.internal.test
+        port: 443
+    binaries:
+      - path: /usr/bin/curl

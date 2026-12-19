@@ -514,6 +514,204 @@ fn an_exported_history_verifies_only_against_its_own_head() {
     refused(&replay(&altered, &head), "expected");
 }
 
+#[test]
+fn a_policy_is_decided_against_what_earlier_policies_were_granted() {
+    let scratch = Scratch::new("policies");
+    let ledger = scratch.ledger();
+    let example = |name: &str| format!("examples/release/{name}");
+    let (writer, publisher) = (example("writer.yaml"), example("publisher.yaml"));
+    let catalog = example("piecemeal.yaml");
+    let decide = |command: &str, sandbox: [&str; 2], policy: &str, more: &[&str]| {
+        let mut args = vec![command, sandbox[0], sandbox[1], "--policy", policy];
+        if !more.contains(&"--catalog") {
+            args.extend(["--catalog", &catalog]);
+        }
+        args.extend(more);
+        args.push("--json");
+        cli(&args, &ledger, "")
+    };
+    let new = |name| ["--new-sandbox", name];
+    let known = |name| ["--sandbox", name];
+
+    let first = decide("record", new("writer"), &writer, &["--create"]);
+    assert_eq!(first.status.code(), Some(0));
+    assert_eq!(
+        report(&first)["steps"],
+        json!([{"decision": "approve", "newly_exposed": ["writer", "docs"]}])
+    );
+
+    for command in ["check", "record"] {
+        let output = decide(command, new("publisher"), &publisher, &[]);
+        assert_eq!(output.status.code(), Some(1), "{command}");
+        let route = [
+            "customer-data",
+            "writer",
+            "docs",
+            "publisher",
+            "release-collector",
+        ];
+        assert_eq!(report(&output)["steps"][0]["witness"], json!(route));
+    }
+    let widened = decide("check", known("writer"), &publisher, &[]);
+    assert_eq!(widened.status.code(), Some(1));
+    assert_eq!(
+        report(&widened)["steps"][0]["witness"],
+        json!(["customer-data", "writer", "release-collector"])
+    );
+
+    // A sandbox is the node it was when first approved. One that was rejected never began.
+    refused(
+        &decide("check", known("writr"), &publisher, &[]),
+        "writr is not in the ledger. Use --new-sandbox",
+    );
+    refused(
+        &decide("check", known("publisher"), &publisher, &[]),
+        "publisher is not in the ledger",
+    );
+    refused(
+        &decide("check", new("writer"), &publisher, &[]),
+        "writer is already in the ledger. Use --sandbox",
+    );
+    refused(
+        &decide("check", new("Writer"), &publisher, &[]),
+        "Writer differs only in case or punctuation from writer",
+    );
+
+    let file = |name: &str, text: &str| {
+        let file = scratch.file(name);
+        fs::write(&file, text).unwrap();
+        file.to_str().unwrap().to_string()
+    };
+    // What a destination is must not change under a history that was decided with it.
+    let listed = fs::read_to_string(&catalog).unwrap();
+    let trusting = listed
+        .replace(
+            "stores:\n  docs:\n    kind: git\n    endpoint: https://docs.internal.test:443\n",
+            "",
+        )
+        .replace("trusted:", "trusted:\n  - https://docs.internal.test:443");
+    assert_ne!(trusting, listed);
+    let trusting = file("trusting.yaml", &trusting);
+    refused(
+        &decide(
+            "check",
+            new("publisher"),
+            &publisher,
+            &["--catalog", &trusting],
+        ),
+        "the ledger was started with another catalog",
+    );
+    refused(
+        &cli(&["check", "-"], &ledger, RELEASE),
+        "started with a catalog and continues from policies",
+    );
+    let plain = scratch.file("plain.sqlite");
+    cli(&["record", "-", "--create"], &plain, RELEASE);
+    let mismatched = [
+        "check",
+        "--new-sandbox",
+        "probe",
+        "--policy",
+        &writer,
+        "--catalog",
+        &catalog,
+    ];
+    refused(
+        &cli(&mismatched, &plain, ""),
+        "the ledger was started without a catalog",
+    );
+
+    let unlisted = file(
+        "unlisted.yaml",
+        "version: 1\nnetwork_policies: {r: {endpoints: [{host: 10.0.5.20, port: 443}]}}\n",
+    );
+    for command in ["check", "record"] {
+        let output = decide(command, new("probe"), &unlisted, &[]);
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(3), "{message}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            message.contains("unresolved: 10.0.5.20 is an address"),
+            "{message}"
+        );
+    }
+
+    // A policy that reaches nothing is still held to the ledger it names.
+    let idle = file("idle.yaml", "version: 1\n");
+    let nothing = decide("record", new("idle"), &idle, &[]);
+    assert_eq!(nothing.status.code(), Some(0));
+    let head = status(&ledger)["head"].clone();
+    assert_eq!(
+        (
+            &report(&nothing)["steps"],
+            &report(&nothing)["baseline"],
+            &report(&nothing)["head"]
+        ),
+        (&json!([]), &json!(2), &head)
+    );
+    refused(
+        &decide("record", known("ghost"), &idle, &[]),
+        "ghost is not in the ledger",
+    );
+    refused(
+        &decide(
+            "check",
+            new("idle"),
+            &idle,
+            &["--expected-head", &"0".repeat(64)],
+        ),
+        "not the expected one",
+    );
+    refused(
+        &decide("check", new("idle"), &idle, &["--catalog", &trusting]),
+        "another catalog",
+    );
+    let absent = scratch.file("absent.sqlite");
+    let start = [
+        "record",
+        "--new-sandbox",
+        "idle",
+        "--policy",
+        &idle,
+        "--catalog",
+        &catalog,
+        "--create",
+    ];
+    refused(
+        &cli(&start, &absent, ""),
+        "reaches nothing, so no ledger is started",
+    );
+    assert!(!absent.exists());
+
+    refused(
+        &decide("check", new("docs"), &writer, &[]),
+        "the sandbox name docs is too close to docs",
+    );
+    refused(
+        &decide(
+            "check",
+            new("probe"),
+            &file("bad.yaml", "version: 1\nextra: 1\n"),
+            &[],
+        ),
+        "unknown field",
+    );
+    let alone = Command::new(installed())
+        .args([
+            "check",
+            "--sandbox",
+            "writer",
+            "--policy",
+            &writer,
+            "--catalog",
+            &catalog,
+        ])
+        .output()
+        .unwrap();
+    refused(&alone, "writer is not known without a ledger");
+    assert_eq!(status(&ledger)["revision"], 2);
+}
+
 // A ledger or bundle is not a plan, so its names reach the kernel without a plan's checks.
 // Each history here would be sent as text that reads as an innocent one.
 #[test]

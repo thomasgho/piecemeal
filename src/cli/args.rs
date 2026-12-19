@@ -1,15 +1,19 @@
-use super::DEFAULT_PLAN;
+use super::{DEFAULT_CATALOG, DEFAULT_PLAN};
 use piecemeal::ledger::Ledger;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
 pub(super) const HELP: &str = "Piecemeal · Offline information-flow checks
 
-  init [--example release]          Create plan.yaml in the current directory
+  init [--example release]          Create plan.yaml, or the release example's files
   doctor                            Check the installed kernel and protocol
   check [PLAN] [--ledger FILE]      Preview changes without recording them
   record [PLAN] --ledger FILE [--create]
                                     Decide changes and record every decision
+  check|record --sandbox NAME --policy FILE [--catalog FILE] ...
+                                    Decide what a new OpenShell policy lets a sandbox reach
+  check|record --new-sandbox NAME --policy FILE [--catalog FILE] ...
+                                    The same for a sandbox the ledger has not seen
   status --ledger FILE              Show the grants in force and the exposed nodes
   explain REVISION --ledger FILE    Show one recorded decision
   audit export --ledger FILE --out FILE
@@ -22,26 +26,39 @@ Add --json to check, record, status or explain for a single JSON result.
 A plan lists every node it uses under sources, sinks or nodes.
 Each edge points from source to recipient. A removal counts once it is confirmed.
 Without a ledger a plan starts with no grants. With one it continues the record.
+A policy is read against the catalog, piecemeal.yaml by default, which says what
+each destination is. Its grants are added to those in force. A ledger keeps to
+the catalog it was started with.
 Rejected steps change nothing. No live permissions are modified.
 A ledger is replayed through the kernel every time it is opened. With
 --expected-head HEAD a command stops unless the ledger still has that head.
 Exit 0 means approved or verified, 1 a rejected step or a failed audit replay,
-2 an error. A ledger that no longer replays is an error.";
+2 an error, 3 a policy that reaches something the catalog cannot classify.
+A ledger that no longer replays is an error.";
 
 const UNKNOWN: &str = "Unknown arguments. Run piecemeal --help.";
-const VALUED: [&str; 4] = ["--ledger", "--out", "--expected-head", "--example"];
+const VALUED: [&str; 8] = [
+    "--ledger",
+    "--out",
+    "--expected-head",
+    "--example",
+    "--sandbox",
+    "--new-sandbox",
+    "--policy",
+    "--catalog",
+];
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Command {
     Init(Template),
     Doctor,
     Check {
-        plan: PathBuf,
+        input: Input,
         ledger: Option<Ledger>,
         format: Format,
     },
     Record {
-        plan: PathBuf,
+        input: Input,
         ledger: Ledger,
         create: bool,
         format: Format,
@@ -65,6 +82,19 @@ pub(super) enum Command {
     },
     Help,
     Version,
+}
+
+/// The changes to decide: a plan of edges, or a policy to turn into one.
+#[derive(Debug, PartialEq)]
+pub(super) enum Input {
+    Plan(PathBuf),
+    Policy {
+        sandbox: String,
+        /// Whether the sandbox is new to the ledger.
+        fresh: bool,
+        policy: PathBuf,
+        catalog: PathBuf,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -154,9 +184,30 @@ impl Arguments {
         self.ledger()?.ok_or("--ledger FILE is required".into())
     }
 
-    fn plan(&mut self) -> PathBuf {
-        self.word()
-            .map_or_else(|| DEFAULT_PLAN.into(), PathBuf::from)
+    fn input(&mut self) -> Result<Input, String> {
+        let known = self.option("--sandbox");
+        let fresh = self.option("--new-sandbox");
+        let policy = self.option("--policy");
+        let catalog = self.option("--catalog");
+        let sandbox = match (known, fresh) {
+            (None, None) => None,
+            (Some(name), None) => Some((name, false)),
+            (None, Some(name)) => Some((name, true)),
+            (Some(_), Some(_)) => return Err("give --sandbox or --new-sandbox, not both".into()),
+        };
+        match (sandbox, policy) {
+            (None, None) if catalog.is_none() => Ok(Input::Plan(
+                self.word()
+                    .map_or_else(|| DEFAULT_PLAN.into(), PathBuf::from),
+            )),
+            (Some((sandbox, fresh)), Some(policy)) => Ok(Input::Policy {
+                sandbox: sandbox.into_string().map_err(|_| UNKNOWN)?,
+                fresh,
+                policy: policy.into(),
+                catalog: catalog.map_or_else(|| DEFAULT_CATALOG.into(), PathBuf::from),
+            }),
+            _ => Err("a sandbox and --policy FILE go together".into()),
+        }
     }
 
     fn format(&mut self) -> Format {
@@ -187,7 +238,7 @@ impl Command {
             },
             Some("doctor") => Self::Doctor,
             Some("check") => Self::Check {
-                plan: given.plan(),
+                input: given.input()?,
                 ledger: given.ledger()?,
                 format: given.format(),
             },
@@ -198,7 +249,7 @@ impl Command {
                     return Err("--create starts a ledger, which has no head yet".into());
                 }
                 Self::Record {
-                    plan: given.plan(),
+                    input: given.input()?,
                     ledger,
                     create,
                     format: given.format(),
@@ -245,7 +296,7 @@ impl Command {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, Format, Ledger, Template};
+    use super::{Command, Format, Input, Ledger, Template};
     use std::ffi::OsString;
 
     fn parse(line: &str) -> Result<Command, String> {
@@ -262,12 +313,12 @@ mod tests {
     #[test]
     fn commands_take_their_options_in_any_order() {
         let check = |plan: &str, ledger: Option<Ledger>, format| Command::Check {
-            plan: plan.into(),
+            input: Input::Plan(plan.into()),
             ledger,
             format,
         };
         let record = |create, head| Command::Record {
-            plan: "p.yaml".into(),
+            input: Input::Plan("p.yaml".into()),
             ledger: target(head),
             create,
             format: Format::Json,
@@ -288,6 +339,33 @@ mod tests {
             (
                 "check --expected-head abc --ledger f",
                 check("plan.yaml", Some(target(Some("abc"))), Format::Text),
+            ),
+            (
+                "check --policy w.yaml --new-sandbox writer",
+                Command::Check {
+                    input: Input::Policy {
+                        sandbox: "writer".into(),
+                        fresh: true,
+                        policy: "w.yaml".into(),
+                        catalog: "piecemeal.yaml".into(),
+                    },
+                    ledger: None,
+                    format: Format::Text,
+                },
+            ),
+            (
+                "record --sandbox writer --catalog c.yaml --ledger f --policy w.yaml --json",
+                Command::Record {
+                    input: Input::Policy {
+                        sandbox: "writer".into(),
+                        fresh: false,
+                        policy: "w.yaml".into(),
+                        catalog: "c.yaml".into(),
+                    },
+                    ledger: target(None),
+                    create: false,
+                    format: Format::Json,
+                },
             ),
             ("record p.yaml --json --ledger f", record(false, None)),
             (
@@ -336,6 +414,13 @@ mod tests {
     fn anything_a_command_does_not_take_is_refused() {
         for line in [
             "unknown",
+            "check --sandbox writer",
+            "check --sandbox writer --new-sandbox writer --policy w.yaml",
+            "check --policy w.yaml",
+            "check --catalog c.yaml",
+            "check p.yaml --sandbox writer --policy w.yaml",
+            "status --ledger f --sandbox writer --policy w.yaml",
+            "check --sandbox writer --policy w.yaml --policy x.yaml",
             "--help extra",
             "check a b",
             "check --json --json",

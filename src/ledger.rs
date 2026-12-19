@@ -1,5 +1,5 @@
 use crate::kernel::{Answer, Decision, Kernel, Outcome, PROTOCOL};
-use crate::plan::{Change, Plan, alike};
+use crate::plan::{Change, Origin, Plan, alike};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -21,7 +21,8 @@ const SCHEMA: [&str; 6] = [
   id INTEGER PRIMARY KEY CHECK (id = 1),
   protocol TEXT NOT NULL,
   sources TEXT NOT NULL,
-  sinks TEXT NOT NULL
+  sinks TEXT NOT NULL,
+  catalog TEXT
 ) STRICT",
     "CREATE TABLE entry (
   revision INTEGER PRIMARY KEY,
@@ -54,6 +55,9 @@ pub struct History {
     protocol: String,
     pub sources: Vec<String>,
     pub sinks: Vec<String>,
+    /// Identifies the catalog the history's policies were read against, if any were.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    catalog: Option<String>,
     pub entries: Vec<Entry>,
     /// Chains the fleet and every entry in order.
     pub head: String,
@@ -118,6 +122,7 @@ impl History {
             protocol: PROTOCOL.into(),
             sources: plan.sources.clone(),
             sinks: plan.sinks.clone(),
+            catalog: plan.origin.as_ref().map(|origin| origin.catalog.clone()),
             entries: Vec::new(),
             head: String::new(),
         };
@@ -138,10 +143,44 @@ impl History {
     }
 
     fn genesis(&self) -> Result<String, String> {
-        Ok(link(
-            &self.protocol,
-            [&json(&self.sources)?, &json(&self.sinks)?],
-        ))
+        let fleet = link(&self.protocol, [&json(&self.sources)?, &json(&self.sinks)?]);
+        Ok(match &self.catalog {
+            None => fleet,
+            Some(catalog) => link(&fleet, ["catalog", catalog]),
+        })
+    }
+
+    /// Whether the history can be continued from there. What a destination is must not
+    /// change under a history, and a sandbox is the node it was when first recorded, so a
+    /// misspelt name must not pass for a new one.
+    pub fn accepts(&self, origin: Option<&Origin>) -> Result<(), String> {
+        let origin = match (origin, &self.catalog) {
+            (None, None) => return Ok(()),
+            (Some(origin), Some(catalog)) if origin.catalog == *catalog => origin,
+            (Some(_), Some(_)) => return Err("the ledger was started with another catalog".into()),
+            (Some(_), None) => return Err("the ledger was started without a catalog".into()),
+            (None, Some(_)) => {
+                return Err(
+                    "the ledger was started with a catalog and continues from policies".into(),
+                );
+            }
+        };
+        let sandbox = &origin.sandbox;
+        // A change that was rejected was never made, so it began no sandbox.
+        let held = self.entries.iter().any(|entry| {
+            let (Change::Add(edges) | Change::Remove(edges)) = &entry.change;
+            matches!(entry.decision, Decision::Approve(_))
+                && edges.iter().flatten().any(|name| name == sandbox)
+        });
+        match (origin.fresh, held) {
+            (true, true) => Err(format!(
+                "{sandbox} is already in the ledger. Use --sandbox to change its policy"
+            )),
+            (false, false) => Err(format!(
+                "{sandbox} is not in the ledger. Use --new-sandbox to add it"
+            )),
+            _ => Ok(()),
+        }
     }
 
     fn next(head: &str, entry: &Entry) -> Result<String, String> {
@@ -158,7 +197,7 @@ impl History {
     /// again, so a recorded decision the kernel would not make now is reported.
     fn decide(&self, kernel: &Kernel, steps: &[Change]) -> Result<Replay, String> {
         if self.version != FORMAT || self.protocol != PROTOCOL {
-            let found = format!("format {} for {}", self.version, self.protocol);
+            let found = format!("format {} for {:?}", self.version, self.protocol);
             return Ok(Replay::Diverged(format!("unsupported {found}")));
         }
         let mut head = self.genesis()?;
@@ -176,6 +215,7 @@ impl History {
             sources: self.sources.clone(),
             sinks: self.sinks.clone(),
             steps: changes.chain(steps.iter().cloned()).collect(),
+            origin: None,
         };
         if plan.steps.is_empty() {
             return Err("the history holds no entries".into());
@@ -202,6 +242,7 @@ impl History {
     }
 
     fn admit(&self, kernel: &Kernel, plan: &Plan) -> Result<Vec<Decision>, String> {
+        self.accepts(plan.origin.as_ref())?;
         let endpoints = |nodes: &[String]| {
             let mut sorted = nodes.to_vec();
             sorted.sort();
@@ -289,16 +330,19 @@ fn load(connection: &Connection) -> Result<Option<History>, String> {
     if schema != expected {
         return Err("the ledger's tables or triggers were changed".into());
     }
-    let (protocol, sources, sinks): (String, String, String) = connection
-        .query_row("SELECT protocol, sources, sinks FROM fleet", [], |row| {
-            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-        })
+    let (protocol, sources, sinks, catalog): (String, String, String, Option<String>) = connection
+        .query_row(
+            "SELECT protocol, sources, sinks, catalog FROM fleet",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
         .map_err(text)?;
     let mut history = History {
         version: FORMAT,
         protocol,
         sources: serde_json::from_str(&sources).map_err(text)?,
         sinks: serde_json::from_str(&sinks).map_err(text)?,
+        catalog,
         entries: Vec::new(),
         head: String::new(),
     };
@@ -372,8 +416,13 @@ fn initialize(transaction: &Connection, plan: &Plan) -> Result<History, String> 
         .map_err(text)?;
     transaction
         .execute(
-            "INSERT INTO fleet (id, protocol, sources, sinks) VALUES (1, ?1, ?2, ?3)",
-            (PROTOCOL, json(&history.sources)?, json(&history.sinks)?),
+            "INSERT INTO fleet (id, protocol, sources, sinks, catalog) VALUES (1, ?1, ?2, ?3, ?4)",
+            (
+                PROTOCOL,
+                json(&history.sources)?,
+                json(&history.sinks)?,
+                &history.catalog,
+            ),
         )
         .map_err(text)?;
     Ok(history)

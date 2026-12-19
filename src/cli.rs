@@ -1,9 +1,11 @@
 mod args;
 mod report;
 
-use args::{Command, Format, Template};
+use args::{Command, Format, Input, Template};
+use piecemeal::catalog::Catalog;
 use piecemeal::ledger::{self, History, Ledger, Replay};
-use piecemeal::{Decision, Kernel, Outcome, PROTOCOL, Plan};
+use piecemeal::openshell::{self, Failure, Policy};
+use piecemeal::{Decision, Kernel, Origin, Outcome, PROTOCOL, Plan};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
@@ -12,20 +14,21 @@ use std::path::Path;
 use std::process::ExitCode;
 
 const DEFAULT_PLAN: &str = "plan.yaml";
+const DEFAULT_CATALOG: &str = "piecemeal.yaml";
 
 pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     match Command::parse(args)? {
         Command::Check {
-            plan,
+            input,
             ledger,
             format,
-        } => check(&plan, ledger.as_ref(), format),
+        } => check(&input, ledger.as_ref(), format),
         Command::Record {
-            plan,
+            input,
             ledger,
             create,
             format,
-        } => record(&plan, &ledger, create, format),
+        } => record(&input, &ledger, create, format),
         Command::Status { ledger, format } => status(&ledger, format),
         Command::Explain {
             revision,
@@ -66,16 +69,42 @@ fn doctor() -> Result<ExitCode, String> {
 }
 
 fn init(template: Template) -> Result<ExitCode, String> {
-    let contents = match template {
-        Template::Starter => include_str!("../examples/starter.yaml"),
-        Template::Release => include_str!("../examples/release/plan.yaml"),
+    let starter = [(DEFAULT_PLAN, include_str!("../examples/starter.yaml"))];
+    let release = [
+        (DEFAULT_PLAN, include_str!("../examples/release/plan.yaml")),
+        (
+            DEFAULT_CATALOG,
+            include_str!("../examples/release/piecemeal.yaml"),
+        ),
+        (
+            "writer.yaml",
+            include_str!("../examples/release/writer.yaml"),
+        ),
+        (
+            "publisher.yaml",
+            include_str!("../examples/release/publisher.yaml"),
+        ),
+    ];
+    let files = match template {
+        Template::Starter => &starter[..],
+        Template::Release => &release[..],
     };
-    let mut file = File::create_new(DEFAULT_PLAN).map_err(|e| format!("{DEFAULT_PLAN}: {e}"))?;
-    file.write_all(contents.as_bytes())
-        .map_err(|e| e.to_string())?;
-    let mut message = format!("Created {DEFAULT_PLAN}. Run piecemeal check.");
+    let present = |name: &str| Path::new(name).symlink_metadata().is_ok();
+    if let Some((name, _)) = files.iter().find(|(name, _)| present(name)) {
+        return Err(format!("{name} already exists"));
+    }
+    for (name, contents) in files {
+        let mut file = File::create_new(name).map_err(|e| format!("{name}: {e}"))?;
+        file.write_all(contents.as_bytes())
+            .map_err(|e| format!("{name}: {e}"))?;
+    }
+    let names: Vec<_> = files.iter().map(|(name, _)| *name).collect();
+    let mut message = format!("Created {}. Run piecemeal check.", names.join(", "));
     if matches!(template, Template::Release) {
-        message += "\nThe last step demonstrates a rejected publication (exit 1).";
+        message += "\nThe last step demonstrates a rejected publication (exit 1).\n\
+                    The same history from policy files, with --ledger FILE on each:\n  \
+                    piecemeal record --create --new-sandbox writer --policy writer.yaml\n  \
+                    piecemeal check --new-sandbox publisher --policy publisher.yaml";
     }
     print(message)
 }
@@ -99,6 +128,71 @@ fn read(path: &Path) -> Result<Plan, String> {
     named(path, plan)
 }
 
+/// What a command was asked to decide, and the name to report it under.
+enum Loaded {
+    Plan(Plan, String),
+    /// The policy lets the sandbox reach nothing, so there is nothing to decide.
+    Nothing(Origin, String),
+    Unresolved,
+}
+
+fn load(input: &Input) -> Result<Loaded, String> {
+    let (sandbox, fresh, policy, catalog) = match input {
+        Input::Plan(path) => return Ok(Loaded::Plan(read(path)?, path.display().to_string())),
+        Input::Policy {
+            sandbox,
+            fresh,
+            policy,
+            catalog,
+        } => (sandbox, *fresh, policy, catalog),
+    };
+    let open = |path: &Path| File::open(path).map_err(|e| e.to_string());
+    let classified = named(catalog, open(catalog).and_then(Catalog::read))?;
+    let document = named(policy, open(policy).and_then(Policy::read))?;
+    let title = format!("{} as {sandbox}", policy.display());
+    match openshell::plan(&classified, sandbox, fresh, &document) {
+        Ok((_, Some(plan))) => Ok(Loaded::Plan(plan, title)),
+        Ok((origin, None)) => Ok(Loaded::Nothing(origin, title)),
+        Err(Failure::Invalid(error)) => named(policy, Err(error)),
+        Err(Failure::Unresolved(reason)) => {
+            eprintln!("piecemeal: {}: unresolved: {reason}", policy.display());
+            Ok(Loaded::Unresolved)
+        }
+    }
+}
+
+const UNRESOLVED: u8 = 3;
+
+/// Without a ledger there is no sandbox whose policy could change.
+fn unknown(sandbox: &str) -> String {
+    format!("{sandbox} is not known without a ledger. Use --new-sandbox to add it")
+}
+
+/// Reports a policy that reaches nothing. A ledger is still opened and held to its head
+/// and catalog, so that the report is about the history it names.
+fn nothing(
+    origin: &Origin,
+    title: &str,
+    ledger: Option<&Ledger>,
+    format: Format,
+) -> Result<ExitCode, String> {
+    let recorded = match ledger {
+        None if origin.fresh => None,
+        None => return Err(unknown(&origin.sandbox)),
+        Some(ledger) => {
+            let (history, _) = verified(ledger)?;
+            named(&ledger.path, history.accepts(Some(origin)))?;
+            Some(history)
+        }
+    };
+    let baseline = recorded.as_ref().map(|history| history.entries.len());
+    let head = recorded.as_ref().map(|history| history.head.as_str());
+    print(match format {
+        Format::Json => report::steps_json(baseline, head, &[]),
+        Format::Text => format!("{title} reaches nothing on the network. Nothing to decide."),
+    })
+}
+
 fn verdict(decisions: &[Decision]) -> ExitCode {
     if decisions.iter().any(|d| matches!(d, Decision::Reject(_))) {
         ExitCode::FAILURE
@@ -107,15 +201,23 @@ fn verdict(decisions: &[Decision]) -> ExitCode {
     }
 }
 
-fn check(path: &Path, ledger: Option<&Ledger>, format: Format) -> Result<ExitCode, String> {
-    let plan = read(path)?;
+fn check(input: &Input, ledger: Option<&Ledger>, format: Format) -> Result<ExitCode, String> {
+    let (plan, name) = match load(input)? {
+        Loaded::Plan(plan, name) => (plan, name),
+        Loaded::Nothing(origin, title) => return nothing(&origin, &title, ledger, format),
+        Loaded::Unresolved => return Ok(ExitCode::from(UNRESOLVED)),
+    };
     let kernel = Kernel::bundled()?;
     let (baseline, decisions) = match ledger {
         None => {
-            // With no recorded history the plan is everything there is.
-            if let Some(name) = plan.unused_endpoint() {
+            // A plan written by hand with no recorded history is everything there is. A
+            // catalog lists more than one policy reaches.
+            if let (Input::Plan(path), Some(name)) = (input, plan.unused_endpoint()) {
                 let unused = format!("{name} is a source or sink that no step uses");
                 return named(path, Err(unused));
+            }
+            if let Some(origin) = plan.origin().filter(|origin| !origin.fresh) {
+                return Err(unknown(&origin.sandbox));
             }
             (None, kernel.check(&plan)?.decisions)
         }
@@ -134,15 +236,27 @@ fn check(path: &Path, ledger: Option<&Ledger>, format: Format) -> Result<ExitCod
                 }
                 _ => "initial grants: none".into(),
             };
-            let title = format!("Offline preview · {} · {start}", path.display());
+            let title = format!("Offline preview · {name} · {start}");
             report::steps_text(title, baseline.unwrap_or(0), &decisions)
         }
     })?;
     Ok(verdict(&decisions))
 }
 
-fn record(path: &Path, ledger: &Ledger, create: bool, format: Format) -> Result<ExitCode, String> {
-    let plan = read(path)?;
+fn record(
+    input: &Input,
+    ledger: &Ledger,
+    create: bool,
+    format: Format,
+) -> Result<ExitCode, String> {
+    let (plan, name) = match load(input)? {
+        Loaded::Plan(plan, name) => (plan, name),
+        Loaded::Nothing(_, title) if create => {
+            return Err(format!("{title} reaches nothing, so no ledger is started"));
+        }
+        Loaded::Nothing(origin, title) => return nothing(&origin, &title, Some(ledger), format),
+        Loaded::Unresolved => return Ok(ExitCode::from(UNRESOLVED)),
+    };
     let file = &ledger.path;
     let recorded = ledger::record(&Kernel::bundled()?, ledger, &plan, create);
     let admission = named(file, recorded)?;
@@ -150,7 +264,7 @@ fn record(path: &Path, ledger: &Ledger, create: bool, format: Format) -> Result<
     print(match format {
         Format::Json => report::steps_json(Some(baseline), Some(&head), &decisions),
         Format::Text => {
-            let title = format!("Recorded · {} · {}", path.display(), file.display());
+            let title = format!("Recorded · {name} · {}", file.display());
             report::steps_text(title, baseline, &decisions) + &format!("\nHead  {head}")
         }
     })

@@ -19,7 +19,10 @@ const MAX_KERNEL: u64 = 64 * 1024 * 1024;
 
 // A release is built by `make build`, which records the kernel it installs.
 const _: () = assert!(
-    cfg!(debug_assertions) || PINNED.is_some(),
+    match PINNED {
+        Some(digest) => digest.len() == 64,
+        None => cfg!(debug_assertions),
+    },
     "a release build needs PIECEMEAL_KERNEL_SHA256, which make build sets"
 );
 

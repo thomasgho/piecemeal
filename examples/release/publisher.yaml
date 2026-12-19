@@ -1,0 +1,18 @@
+version: 1
+
+network_policies:
+  docs:
+    endpoints:
+      - host: docs.internal.test
+        port: 443
+    binaries:
+      - path: /usr/bin/git
+  collector:
+    endpoints:
+      - host: collector.public.test
+        port: 443
+        protocol: rest
+        enforcement: enforce
+        access: read-write
+    binaries:
+      - path: /usr/bin/curl
