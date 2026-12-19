@@ -1,0 +1,11 @@
+/tinkers/
+/target/
+/dist/
+.lake/
+*.olean
+*.ilean
+.env
+.env.*
+*.pm
+*.pma
+*.sqlite*

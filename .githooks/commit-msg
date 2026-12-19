@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+set -eu
+
+subject=$(head -n 1 "$1")
+types='feat|fix|refactor|perf|test|build|ci|chore|style|docs|revert'
+pattern="^($types)(\\([a-z0-9_-]+\\))?!?: [^[:space:]].*$"
+if [[ ! $subject =~ $pattern || ${#subject} -gt 72 || $subject == *[.[:space:]] ]]; then
+  echo 'Use a concise subject of at most 72 characters, e.g. feat(kernel): track exposure' >&2
+  exit 1
+fi
