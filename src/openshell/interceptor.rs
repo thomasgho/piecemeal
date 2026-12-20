@@ -320,6 +320,39 @@ where
     }
 }
 
+/// What an operator adds to the gateway's configuration: one registration to be asked
+/// before an operation is committed, and one to be told once it is. The gateway takes one
+/// failure policy for each, and being told cannot be allowed to fail an operation.
+pub fn registration(socket: &Path, mode: Mode) -> String {
+    let service = |name: &str, failure_policy: &str| {
+        format!(
+            "[[openshell.gateway.interceptors]]\n\
+             name = \"{name}\"\n\
+             grpc_endpoint = \"unix://{}\"\n\
+             failure_policy = \"{failure_policy}\"\n\
+             binding_policy = \"allowlist\"\n\
+             timeout = \"2s\"\n",
+            socket.display()
+        )
+    };
+    let binding = |route: &str, phase: &str| {
+        format!(
+            "\n[[openshell.gateway.interceptors.bindings]]\n\
+             rpc = \"{route}\"\n\
+             phases = [\"{phase}\"]\n"
+        )
+    };
+    let asked: String = routes::bound()
+        .map(|route| binding(route, "validate"))
+        .collect();
+    let told: String = routes::OBSERVED
+        .map(|route| binding(route, "post_commit"))
+        .concat();
+    let asking = service("piecemeal", mode.failure_policy());
+    let observing = service("piecemeal-observer", "fail_open");
+    format!("{asking}{asked}\n{observing}{told}")
+}
+
 /// The connections a Unix socket accepts.
 struct Incoming(UnixListener);
 
@@ -373,4 +406,18 @@ pub fn serve(interceptor: Interceptor, socket: &Path, ready: impl FnOnce()) -> e
     });
     let _ = fs::remove_file(socket);
     served
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, registration};
+    use std::path::Path;
+
+    /// The example an operator can copy is what `serve` prints.
+    #[test]
+    fn the_example_registration_is_the_one_printed() {
+        let example = include_str!("../../integrations/openshell/v0.1.12/gateway.toml");
+        let socket = Path::new("/var/lib/piecemeal/interceptor.sock");
+        assert_eq!(registration(socket, Mode::Enforcing), example);
+    }
 }

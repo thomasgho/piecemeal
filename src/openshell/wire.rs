@@ -1,7 +1,8 @@
-//! The gateway interceptor contract of OpenShell v0.1.12, from its
-//! `proto/gateway_interceptor.proto` and `proto/extension.proto`, written out by hand so
-//! that a build needs no protobuf compiler. Field numbers are upstream's. Messages and
-//! fields this adapter does not use are left out, which protobuf reads as unset.
+//! The gateway interceptor contract of OpenShell v0.1.12, written out by hand so that a
+//! build needs no protobuf compiler. Upstream's `gateway_interceptor.proto` and
+//! `extension.proto` are pinned in `integrations/openshell`, and a test holds every field
+//! here to its number there. Messages and fields this adapter does not use are left out,
+//! which protobuf reads as unset.
 
 use prost_types::value::Kind;
 use std::collections::BTreeMap;
@@ -147,4 +148,94 @@ pub fn json(operation: &prost_types::Struct) -> serde_json::Value {
             .map(|(name, field)| (name.clone(), value(field)))
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    const PINNED: [&str; 2] = [
+        include_str!("../../integrations/openshell/v0.1.12/proto/gateway_interceptor.proto"),
+        include_str!("../../integrations/openshell/v0.1.12/proto/extension.proto"),
+    ];
+
+    /// The number of every field and enum value upstream declares, by `Message.field`.
+    fn pinned() -> BTreeMap<String, u32> {
+        let mut numbers = BTreeMap::new();
+        for proto in PINNED {
+            let mut owner = String::new();
+            for line in proto.lines().map(str::trim) {
+                let words: Vec<&str> = line.split_whitespace().collect();
+                match words.as_slice() {
+                    ["message" | "enum", name, "{"] => owner = name.to_string(),
+                    // A field or an enum value: its name, an equals sign and its number.
+                    [.., name, "=", number] => {
+                        if let Ok(number) = number.trim_end_matches(';').parse() {
+                            numbers.insert(format!("{owner}.{name}"), number);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        numbers
+    }
+
+    fn snake(name: &str) -> String {
+        let mut snake = String::new();
+        for letter in name.chars() {
+            if letter.is_uppercase() && !snake.is_empty() {
+                snake.push('_');
+            }
+            snake.extend(letter.to_lowercase());
+        }
+        snake
+    }
+
+    /// The number of every field this file declares, read from its own text.
+    fn declared() -> Vec<(String, u32)> {
+        let source = include_str!("wire.rs");
+        let (mut owner, mut tag, mut declared) = (String::new(), None, Vec::new());
+        for line in source.lines().map(str::trim) {
+            if line == "#[cfg(test)]" {
+                break;
+            }
+            if let Some(name) = line.strip_prefix("pub struct ") {
+                owner = name.trim_end_matches(" {").to_string();
+            } else if line.starts_with("pub enum Phase") {
+                // The alternatives of the `phase` field are fields of the evaluation.
+                owner = "InterceptorEvaluation".into();
+            } else if let Some((_, rest)) = line.split_once("tag = \"") {
+                tag = rest
+                    .split('"')
+                    .next()
+                    .and_then(|number| number.parse().ok());
+            } else if let Some(number) = tag.take() {
+                let name = line.trim_start_matches("pub ");
+                let name = name.split([':', '(']).next().unwrap();
+                declared.push((format!("{owner}.{}", snake(name)), number));
+            }
+        }
+        declared
+    }
+
+    #[test]
+    fn every_field_has_the_number_upstream_gives_it() {
+        let pinned = pinned();
+        let declared = declared();
+        assert!(declared.len() > 25, "{declared:?}");
+        for (field, number) in declared {
+            assert_eq!(pinned.get(&field), Some(&number), "{field}");
+        }
+        let phase = |name: &str| pinned[&format!("GatewayInterceptorPhase.{name}")] as i32;
+        assert_eq!(phase("GATEWAY_INTERCEPTOR_PHASE_VALIDATE"), super::VALIDATE);
+        assert_eq!(
+            phase("GATEWAY_INTERCEPTOR_PHASE_POST_COMMIT"),
+            super::POST_COMMIT
+        );
+        assert_eq!(
+            super::SERVICE,
+            "openshell.gateway_interceptor.v1.GatewayInterceptor"
+        );
+    }
 }

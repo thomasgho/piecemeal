@@ -1,0 +1,49 @@
+[[openshell.gateway.interceptors]]
+name = "piecemeal"
+grpc_endpoint = "unix:///var/lib/piecemeal/interceptor.sock"
+failure_policy = "fail_closed"
+binding_policy = "allowlist"
+timeout = "2s"
+
+[[openshell.gateway.interceptors.bindings]]
+rpc = "openshell.v1.OpenShell/CreateSandbox"
+phases = ["validate"]
+
+[[openshell.gateway.interceptors.bindings]]
+rpc = "openshell.v1.OpenShell/UpdateConfig"
+phases = ["validate"]
+
+[[openshell.gateway.interceptors.bindings]]
+rpc = "openshell.v1.OpenShell/AttachSandboxProvider"
+phases = ["validate"]
+
+[[openshell.gateway.interceptors.bindings]]
+rpc = "openshell.v1.OpenShell/ExposeService"
+phases = ["validate"]
+
+[[openshell.gateway.interceptors.bindings]]
+rpc = "openshell.v1.OpenShell/SubmitPolicyAnalysis"
+phases = ["validate"]
+
+[[openshell.gateway.interceptors.bindings]]
+rpc = "openshell.v1.OpenShell/ApproveDraftChunk"
+phases = ["validate"]
+
+[[openshell.gateway.interceptors.bindings]]
+rpc = "openshell.v1.OpenShell/ApproveAllDraftChunks"
+phases = ["validate"]
+
+[[openshell.gateway.interceptors]]
+name = "piecemeal-observer"
+grpc_endpoint = "unix:///var/lib/piecemeal/interceptor.sock"
+failure_policy = "fail_open"
+binding_policy = "allowlist"
+timeout = "2s"
+
+[[openshell.gateway.interceptors.bindings]]
+rpc = "openshell.v1.OpenShell/CreateSandbox"
+phases = ["post_commit"]
+
+[[openshell.gateway.interceptors.bindings]]
+rpc = "openshell.v1.OpenShell/DeleteSandbox"
+phases = ["post_commit"]

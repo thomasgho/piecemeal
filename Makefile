@@ -9,7 +9,7 @@ help:
 	@echo 'make check    Run all CI checks'
 
 setup:
-	@bash tools/setup.sh
+	git config --local core.hooksPath .githooks
 
 fmt:
 	cargo fmt

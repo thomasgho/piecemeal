@@ -3,13 +3,13 @@ set -euo pipefail
 
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-cp -R .githooks .gitignore tools "$tmp/"
+cp -R .githooks .gitignore Makefile "$tmp/"
 cd "$tmp"
 export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
 git init -q -b main
 git config user.name Tester
 git config user.email test@example.org
-bash tools/setup.sh >/dev/null
+make -s setup
 [[ $(git config core.hooksPath) == .githooks ]]
 
 message() {

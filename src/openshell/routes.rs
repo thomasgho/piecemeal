@@ -1,5 +1,5 @@
 //! Every operation an OpenShell v0.1.12 gateway lets an interceptor see, and what this
-//! adapter makes of it. A route upstream adds is in none of these lists, which a test
+//! adapter makes of it. What is pinned from upstream is in `integrations/openshell`. A route upstream adds is in none of these lists, which a test
 //! against upstream's own list catches.
 
 /// What an operation can do to what a sandbox reaches, as far as this adapter reads it.
@@ -112,7 +112,7 @@ mod tests {
 
     /// Upstream's own list, from `crates/openshell-gateway-interceptors/src/routes.rs`.
     const INTERCEPTABLE: &str =
-        include_str!("../../tests/fixtures/openshell/interceptable-v0.1.12.txt");
+        include_str!("../../integrations/openshell/v0.1.12/interceptable.txt");
 
     #[test]
     fn every_operation_an_interceptor_can_see_is_classified() {

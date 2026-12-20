@@ -4,7 +4,6 @@ use piecemeal::admission::Gate;
 use piecemeal::catalog::Catalog;
 use piecemeal::error::{Error, Result};
 use piecemeal::openshell::interceptor::{self, Interceptor};
-use piecemeal::openshell::routes;
 use piecemeal::openshell::{Adapter, Mode};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
@@ -23,39 +22,6 @@ fn private_file(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     let opened = options.append(true).create(true).mode(0o600).open(path);
     named(path, opened.map_err(Error::invalid))
-}
-
-/// What an operator adds to the gateway's configuration: one registration to be asked
-/// before an operation is committed, and one to be told once it is. The gateway takes one
-/// failure policy for each, and being told cannot be allowed to fail an operation.
-fn registration(socket: &Path, mode: Mode) -> String {
-    let service = |name: &str, failure_policy: &str| {
-        format!(
-            "[[openshell.gateway.interceptors]]\n\
-             name = \"{name}\"\n\
-             grpc_endpoint = \"unix://{}\"\n\
-             failure_policy = \"{failure_policy}\"\n\
-             binding_policy = \"allowlist\"\n\
-             timeout = \"2s\"\n",
-            socket.display()
-        )
-    };
-    let binding = |route: &str, phase: &str| {
-        format!(
-            "\n[[openshell.gateway.interceptors.bindings]]\n\
-             rpc = \"{route}\"\n\
-             phases = [\"{phase}\"]\n"
-        )
-    };
-    let asked: String = routes::bound()
-        .map(|route| binding(route, "validate"))
-        .collect();
-    let told: String = routes::OBSERVED
-        .map(|route| binding(route, "post_commit"))
-        .concat();
-    let asking = service("piecemeal", mode.failure_policy());
-    let observing = service("piecemeal-observer", "fail_open");
-    format!("{asking}{asked}\n{observing}{told}")
 }
 
 pub(super) fn serve(
@@ -92,7 +58,7 @@ pub(super) fn serve(
         config.display(),
         ledger.display(),
         socket.display(),
-        registration(&socket, mode)
+        interceptor::registration(&socket, mode)
     );
     let trace = trace.map(private_file).transpose()?;
     interceptor::serve(Interceptor::new(adapter, trace), &socket, || {
