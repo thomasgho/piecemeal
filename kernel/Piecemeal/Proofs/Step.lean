@@ -39,14 +39,14 @@ theorem mem_candidateEdges (fleet : Fleet) (change : Change) (edge : Edge) :
     unfold candidateEdges freshEdges
     rw [List.mem_append, List.mem_eraseDups, List.mem_filter, not_contains]
     constructor
-    · rintro (granted | ⟨added, _⟩)
-      · exact .inl granted
+    · rintro (⟨added, _⟩ | granted)
       · exact .inr added
-    · rintro (granted | added)
       · exact .inl granted
+    · rintro (granted | added)
+      · exact .inr granted
       · by_cases granted : edge ∈ fleet.edges
-        · exact .inl granted
-        · exact .inr ⟨added, granted⟩
+        · exact .inr granted
+        · exact .inl ⟨added, granted⟩
   | remove edges =>
     unfold candidateEdges
     rw [List.mem_filter, not_contains]

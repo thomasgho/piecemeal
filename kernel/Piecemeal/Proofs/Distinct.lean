@@ -20,11 +20,11 @@ theorem candidateEdges_nodup (fleet : Fleet) (change : Change) (distinct : fleet
   | add edges =>
     unfold candidateEdges freshEdges
     rw [List.nodup_append]
-    refine ⟨distinct, nodup_eraseDups _, ?_⟩
-    intro old granted new added same
+    refine ⟨nodup_eraseDups _, distinct, ?_⟩
+    intro new added old granted same
     have fresh := (List.mem_filter.mp (List.mem_eraseDups.mp added)).2
     rw [not_contains] at fresh
-    rw [same] at granted
+    rw [← same] at granted
     exact fresh granted
   | remove edges => exact List.Pairwise.filter _ distinct
 

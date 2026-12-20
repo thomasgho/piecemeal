@@ -9,7 +9,7 @@ def freshEdges (fleet : Fleet) (edges : List Edge) : List Edge :=
   (edges.filter (fun edge ↦ !fleet.edges.contains edge)).eraseDups
 
 def candidateEdges (fleet : Fleet) : Change → List Edge
-  | .add edges => fleet.edges ++ freshEdges fleet edges
+  | .add edges => freshEdges fleet edges ++ fleet.edges
   | .remove edges => fleet.edges.filter (fun edge ↦ !edges.contains edge)
 
 /-- The sink exposed first, so that the route to it passes through no other sink. Trails
