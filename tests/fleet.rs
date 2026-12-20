@@ -8,12 +8,16 @@
 //! A gateway is played beside it. It creates the sandboxes it was allowed to, whenever it
 //! likes, deletes them, and reports both late, twice or not at all. Whatever a sandbox it
 //! holds was given must still be in force, however the reports arrived.
+//!
+//! At the end the history is decided again under a catalog that differs in one thing. The
+//! model decides the same operations under that catalog from nothing, and must agree on
+//! whether the catalog is taken and on the fleet that results.
 
 use piecemeal::Kernel;
 use piecemeal::admission::{Gate, Ruling};
 use piecemeal::catalog::Catalog;
 use piecemeal::ledger::{self, Ledger};
-use piecemeal::openshell::{Adapter, Mode};
+use piecemeal::openshell::{self, Adapter, Mode};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -40,6 +44,7 @@ enum Kind {
 }
 
 /// What a fleet's catalog lists: a name, what it is and the zone its host is in.
+#[derive(Clone)]
 struct Fleet {
     listed: Vec<(String, Kind, &'static str)>,
 }
@@ -83,6 +88,21 @@ impl Fleet {
             )),
         );
         Catalog::read(text.as_bytes()).unwrap()
+    }
+
+    /// The fleet under a catalog that differs in one thing: a host nobody listed is
+    /// trusted, or holds a secret, or a store is trusted to keep nothing.
+    fn changed(&self, choice: u64) -> Self {
+        let mut other = self.clone();
+        let store = (other.listed.iter_mut()).find(|(_, kind, _)| *kind == Kind::Store);
+        match (choice % 3, store) {
+            (1, _) => other.listed.push(("open1".into(), Kind::Secret, "example")),
+            (2, Some(store)) => store.1 = Kind::Trusted,
+            _ => other
+                .listed
+                .push(("open0".into(), Kind::Trusted, "example")),
+        }
+        other
     }
 
     /// A host a policy might name, and the port it names it on.
@@ -163,6 +183,15 @@ struct Model {
     names: BTreeMap<String, Name>,
     /// The sandboxes that were taken to be deleted.
     gone: BTreeSet<String>,
+    /// What was approved, in order.
+    took_effect: Vec<Effect>,
+}
+
+/// A change that took effect: what a node was given, as the endpoints of its policy, or
+/// the end of a node's grants.
+enum Effect {
+    Granted(usize, String, Vec<(String, u16)>),
+    Ended(String),
 }
 
 enum Expected {
@@ -268,6 +297,9 @@ impl Model {
             self.recorded += 1;
             self.recorded
         });
+        if ended.is_some() {
+            self.took_effect.push(Effect::Ended(node.clone()));
+        }
         let name = self.names.get_mut(&name).unwrap();
         name.ended += usize::from(ended.is_some());
         (name.creations, name.reported) = (0, None);
@@ -436,6 +468,7 @@ struct Asked {
     node: String,
     /// The id of the sandbox that asks, where the sandbox itself does.
     asking: Option<String>,
+    endpoints: Vec<(String, u16)>,
     creates: bool,
     whole: bool,
     edges: BTreeSet<Edge>,
@@ -510,6 +543,7 @@ fn operation(
         node: sandbox,
         // Only a change is ever asked for by a sandbox.
         asking: asking.filter(|_| !creates),
+        endpoints,
         creates,
         whole,
         edges: reached.unwrap_or_default(),
@@ -540,6 +574,54 @@ fn check_route(fleet: &Fleet, model: &Model, asked: &BTreeSet<Edge>, route: &[St
             "{route:?}"
         );
     }
+}
+
+/// Decides what took effect again under another catalog, from nothing. The fleet that
+/// results, or the revision the catalog would not have approved and why.
+fn decided_again(fleet: &Fleet, took_effect: &[Effect]) -> Result<Model, (usize, &'static str)> {
+    let mut model = Model::default();
+    for effect in took_effect {
+        match effect {
+            Effect::Granted(revision, node, endpoints) => {
+                let reached = (endpoints.iter())
+                    .map(|endpoint| fleet.edges(node, endpoint))
+                    .try_fold(BTreeSet::new(), |mut all, edges| {
+                        all.extend(edges?);
+                        Some(all)
+                    });
+                let edges = reached.ok_or((*revision, "cannot be classified"))?;
+                if let Expected::Rejected(_) = model.decide(fleet, edges) {
+                    return Err((*revision, "would have been refused"));
+                }
+            }
+            Effect::Ended(node) => {
+                let held = |(from, to): &Edge| from == node || to == node;
+                if model.approved.iter().any(held) {
+                    model.approved.retain(|edge| !held(edge));
+                    model.recorded += 1;
+                }
+            }
+        }
+    }
+    Ok(model)
+}
+
+/// The grants in force and the exposed nodes of a ledger.
+fn fleet_of(kernel: &Kernel, path: &std::path::Path) -> (usize, BTreeSet<Edge>, BTreeSet<String>) {
+    let recorded = Ledger {
+        path: path.to_path_buf(),
+        head: None,
+    };
+    let (history, outcome) = ledger::verified(kernel, &recorded).unwrap();
+    let grants = outcome.grants.iter();
+    let granted = grants
+        .map(|[from, to]| (from.clone(), to.clone()))
+        .collect();
+    (
+        history.entries.len(),
+        granted,
+        outcome.exposed.into_iter().collect(),
+    )
 }
 
 /// A ruling is the one the model expected. What kind it was.
@@ -618,9 +700,14 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
                     let kind =
                         check_ruling(&fleet, &model, &before, edges, &expected, &ruling, &context);
                     *counts.entry(kind).or_insert(0) += 1;
+                    let Asked { name, node, .. } = &asked;
+                    if let Expected::Approved(revision, _) = &expected {
+                        let granted =
+                            Effect::Granted(*revision, node.clone(), asked.endpoints.clone());
+                        model.took_effect.push(granted);
+                    }
                     // The gateway goes on with what it was not told to deny.
                     let allowed = matches!(expected, Expected::Unaffected | Expected::Approved(..));
-                    let Asked { name, node, .. } = &asked;
                     match (allowed, asked.creates) {
                         (false, _) => {}
                         (true, true) => {
@@ -649,31 +736,71 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
         }
 
         // What was recorded replays, one change after another, to the model's fleet.
-        let recorded = Ledger { path, head: None };
         if model.recorded == 0 {
             continue;
         }
-        let (history, outcome) = ledger::verified(&Kernel::at(kernel.clone()), &recorded).unwrap();
-        assert_eq!(history.entries.len(), model.recorded, "seed {seed}");
-        let granted: BTreeSet<Edge> = (outcome.grants.iter())
-            .map(|[from, to]| (from.clone(), to.clone()))
-            .collect();
+        let kernel = || Kernel::at(kernel.clone());
+        let (entries, granted, exposed) = fleet_of(&kernel(), &path);
+        assert_eq!(entries, model.recorded, "seed {seed}");
         assert_eq!(granted, model.approved, "seed {seed}");
-        let exposed: BTreeSet<String> = outcome.exposed.into_iter().collect();
         assert_eq!(
             exposed,
             model.exposed(&fleet, &model.approved),
             "seed {seed}"
         );
-        assert!(
-            !exposed.iter().any(|node| Model::is_sink(&fleet, node)),
-            "seed {seed}"
-        );
+        let reached_sink = exposed.iter().any(|node| Model::is_sink(&fleet, node));
+        assert!(!reached_sink, "seed {seed}");
+
+        // Another catalog is taken exactly when it would have approved everything that
+        // took effect, and then gives the fleet that deciding it all again gives.
+        let other = fleet.changed(seed);
+        let out = path.with_extension("rebased");
+        let recorded = Ledger { path, head: None };
+        let history = ledger::verified(&kernel(), &recorded).unwrap().0;
+        let rebased = openshell::rebase(kernel(), &history, other.catalog(), &out);
+        match (decided_again(&other, &model.took_effect), rebased) {
+            (Ok(again), Ok(decided)) => {
+                assert_eq!(decided, model.took_effect.len(), "seed {seed}");
+                let found = match again.recorded {
+                    0 => (0, BTreeSet::new(), BTreeSet::new()),
+                    _ => fleet_of(&kernel(), &out),
+                };
+                assert_eq!(found.0, again.recorded, "seed {seed}");
+                assert_eq!(found.1, again.approved, "seed {seed}");
+                if again.recorded > 0 {
+                    assert_eq!(
+                        found.2,
+                        again.exposed(&other, &again.approved),
+                        "seed {seed}"
+                    );
+                }
+                *counts.entry("taken").or_insert(0) += 1;
+            }
+            (Err((revision, why)), Err(error)) => {
+                let expected = format!("revision {revision} {why}");
+                assert!(
+                    error.to_string().contains(&expected),
+                    "seed {seed}: {error}"
+                );
+                assert!(!out.exists(), "seed {seed}");
+                *counts.entry("turned down").or_insert(0) += 1;
+            }
+            (expected, found) => {
+                let expected = expected.map(|model| model.recorded);
+                panic!("seed {seed}: the model expected {expected:?}, rebase gave {found:?}");
+            }
+        }
     }
     eprintln!("{counts:?}");
     for kind in ["unaffected", "unresolved", "approved", "rejected", "ended"] {
         assert!(
             counts.get(kind).is_some_and(|count| *count > 100),
+            "{kind}: {counts:?}"
+        );
+    }
+    for kind in ["taken", "turned down"] {
+        assert!(
+            counts.get(kind).is_some_and(|count| *count > 5),
             "{kind}: {counts:?}"
         );
     }
