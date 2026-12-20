@@ -3,7 +3,6 @@
 //! A field it does not have is not passed over, since a newer gateway may mean more by it.
 
 use super::{Endpoint, Failure, Policy};
-use crate::plan::Presence;
 use serde_json::{Map, Value};
 
 /// What an operation asks for, as far as it bears on what a sandbox can reach.
@@ -14,7 +13,6 @@ pub enum Proposal {
         sandbox: String,
         /// Whether the gateway is asked to create the sandbox.
         creating: bool,
-        presence: Presence,
         policy: Policy,
     },
     /// Nothing that widens what any sandbox can reach.
@@ -201,6 +199,15 @@ fn policy(value: &Value, endpoints: &mut Vec<Endpoint>) -> Result<(), Failure> {
     }
 }
 
+/// Whether a name is one a gateway gives a workspace or a sandbox: a DNS label. It holds
+/// no `/` and no `:`, which the names of nodes use to tell workspaces and lifetimes apart.
+fn is_label(name: &str) -> bool {
+    let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let inner = name.bytes().all(|c| plain(c) || c == b'-');
+    let ends = name.bytes().next().is_some_and(plain) && name.bytes().last().is_some_and(plain);
+    name.len() <= 63 && inner && ends
+}
+
 /// A sandbox is named within its workspace.
 fn sandbox(operation: &Fields, field: &str) -> Result<String, Failure> {
     let name = text(operation, field, "the operation")?;
@@ -213,7 +220,10 @@ fn sandbox(operation: &Fields, field: &str) -> Result<String, Failure> {
     if workspace.is_empty() {
         return unresolved("the operation names no workspace");
     }
-    Ok(format!("{workspace}/{name}"))
+    match [workspace, name].into_iter().find(|name| !is_label(name)) {
+        Some(odd) => unresolved(format!("{odd:?} is not a name a gateway gives out")),
+        None => Ok(format!("{workspace}/{name}")),
+    }
 }
 
 fn create(value: &Value) -> Result<Proposal, Failure> {
@@ -241,10 +251,6 @@ fn create(value: &Value) -> Result<Proposal, Failure> {
     Ok(Proposal::Grant {
         sandbox,
         creating: true,
-        // A name the ledger holds is a sandbox that was deleted, or one whose creation the
-        // gateway refused after it was approved here. Either way it keeps what it was
-        // granted, which can only reject more.
-        presence: Presence::Any,
         policy: Policy {
             endpoints,
             unmodelled: None,
@@ -263,15 +269,9 @@ fn update(value: &Value) -> Result<Proposal, Failure> {
     }
     let sandbox = sandbox(operation, "sandbox")?;
     let mut endpoints = Vec::new();
-    // A whole policy says everything the sandbox may reach. A change to a policy says so
-    // only together with the policy it changes, which the ledger must then hold.
-    let presence = match operation.get("policy") {
-        Some(stated) => {
-            policy(stated, &mut endpoints)?;
-            Presence::Any
-        }
-        None => Presence::Known,
-    };
+    if let Some(stated) = operation.get("policy") {
+        policy(stated, &mut endpoints)?;
+    }
     for merge in list(operation, "mergeOperations", "UpdateConfig")? {
         let merge = merge.as_object().filter(|merge| merge.len() == 1);
         match merge.and_then(|merge| merge.iter().next()) {
@@ -289,7 +289,6 @@ fn update(value: &Value) -> Result<Proposal, Failure> {
     Ok(Proposal::Grant {
         sandbox,
         creating: false,
-        presence,
         policy: Policy {
             endpoints,
             unmodelled: None,

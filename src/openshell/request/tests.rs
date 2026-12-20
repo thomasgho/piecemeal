@@ -1,6 +1,5 @@
 use super::super::Failure;
 use super::{Proposal, read};
-use crate::plan::Presence;
 use serde_json::{Value, json};
 
 /// Evaluations a v0.1.12 gateway sent, as its interceptor logged them.
@@ -33,19 +32,19 @@ fn recorded(name: &str) -> (String, Value) {
 /// A host, its ports and whether `allowed_ips` is set.
 type Reached = (String, Vec<u16>, bool);
 
-fn granted(proposal: Proposal) -> (String, Presence, Vec<Reached>) {
+/// The sandbox, whether it is being created, and what its policy reaches.
+fn granted(proposal: Proposal) -> (String, bool, Vec<Reached>) {
     let Proposal::Grant {
         sandbox,
-        presence,
+        creating,
         policy,
-        ..
     } = proposal
     else {
         panic!("expected a grant");
     };
     let endpoints = policy.endpoints.into_iter();
     let reached = endpoints.map(|endpoint| (endpoint.host, endpoint.ports, endpoint.addresses));
-    (sandbox, presence, reached.collect())
+    (sandbox, creating, reached.collect())
 }
 
 fn reason(result: Result<Proposal, Failure>) -> String {
@@ -62,11 +61,7 @@ fn what_a_gateway_sent_is_read() {
     let (method, operation) = recorded("update-add-rule");
     assert_eq!(
         granted(read(&method, &operation).unwrap()),
-        (
-            "default/spike-n".into(),
-            Presence::Known,
-            vec![host("example.com")]
-        )
+        ("default/spike-n".into(), false, vec![host("example.com")])
     );
 
     let (method, operation) = recorded("update-policy");
@@ -91,26 +86,20 @@ fn what_a_gateway_sent_is_read() {
     }
 
     let (method, operation) = recorded("create-with-policy");
-    let (sandbox, presence, mut reached) = granted(read(&method, &operation).unwrap());
+    let (sandbox, creating, mut reached) = granted(read(&method, &operation).unwrap());
     reached.sort();
     let expected = [
         "customers.internal.test",
         "docs.internal.test",
         "inference.internal.test",
     ];
-    assert_eq!(
-        (sandbox.as_str(), presence),
-        ("default/writer", Presence::Any)
-    );
+    assert_eq!((sandbox.as_str(), creating), ("default/writer", true));
     assert_eq!(reached, expected.map(host));
 
     // A running sandbox sends its own policy back, with the defaults it was given.
     let (method, operation) = recorded("update-from-sandbox");
-    let (sandbox, presence, reached) = granted(read(&method, &operation).unwrap());
-    assert_eq!(
-        (sandbox.as_str(), presence),
-        ("default/reader", Presence::Any)
-    );
+    let (sandbox, creating, reached) = granted(read(&method, &operation).unwrap());
+    assert_eq!((sandbox.as_str(), creating), ("default/reader", false));
     assert_eq!(reached, [host("docs.internal.test")]);
 
     let (method, operation) = recorded("create-without-policy");
@@ -134,7 +123,7 @@ fn a_new_sandbox_is_granted_what_its_policy_reaches() {
         granted(created.unwrap()),
         (
             "team/writer".into(),
-            Presence::Any,
+            true,
             vec![("docs.internal.test".into(), vec![443, 8443], true)]
         )
     );
@@ -338,16 +327,30 @@ fn what_could_bring_reach_from_outside_the_policy_is_unresolved() {
     let global = updated(json!({"global": 1.0, "policy": policy}));
     assert!(reason(global).contains("global policy"));
 
-    // A change to a policy is decided only on top of a policy the ledger holds. A whole
-    // policy stands by itself.
-    let added = json!({"mergeOperations": [{"addRule": {"rule": {"endpoints":
-        [{"host": "a.test", "port": 443.0}]}}}]});
-    assert_eq!(granted(updated(added.clone()).unwrap()).1, Presence::Known);
-    let mut both = added;
-    both["policy"] = policy.clone();
-    assert_eq!(granted(updated(both).unwrap()).1, Presence::Any);
+    // Names are the labels a gateway gives out, so that two sandboxes are never one node.
+    let named = |workspace: &str, name: &str| {
+        let operation = json!({"sandbox": name, "workspaceScope": {"workspace": workspace},
+            "policy": policy});
+        read("UpdateConfig", &operation)
+    };
     assert_eq!(
-        granted(updated(json!({"policy": policy})).unwrap()).1,
-        Presence::Any
+        granted(named("team", "writer-2").unwrap()).0,
+        "team/writer-2"
     );
+    for (workspace, name) in [
+        ("a/b", "c"),
+        ("a", "b/c"),
+        ("a", "x:2"),
+        ("a", "Old"),
+        ("a", "-x"),
+        ("a", "x-"),
+        ("a", "x.y"),
+        ("a", &"x".repeat(64)),
+    ] {
+        let refused = reason(named(workspace, name));
+        assert!(
+            refused.contains("is not a name a gateway gives out"),
+            "{refused}"
+        );
+    }
 }

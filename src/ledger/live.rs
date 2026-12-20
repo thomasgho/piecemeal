@@ -119,16 +119,28 @@ impl Live {
         self.session.granted(edges)
     }
 
-    /// The number of entries in the file and the head of the last.
-    fn stored(transaction: &Connection) -> Result<(i64, Option<String>)> {
-        let last = "SELECT head FROM entry ORDER BY revision DESC LIMIT 1";
-        transaction
+    /// The last revision in the file and its head.
+    fn stored(connection: &Connection) -> Result<Option<(i64, String)>> {
+        connection
             .query_row(
-                &format!("SELECT count(*), ({last}) FROM entry"),
+                "SELECT revision, head FROM entry ORDER BY revision DESC LIMIT 1",
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
+            .optional()
             .map_err(Error::ledger)
+    }
+
+    /// What the file should end with, by what is held.
+    fn held(&self) -> Option<(i64, String)> {
+        let entries = self.history.entries.len() as i64;
+        (entries > 0).then(|| (entries, self.history.head.clone()))
+    }
+
+    /// Whether the file still ends where this ledger does. A file that cannot be read is
+    /// not taken to.
+    pub fn is_current(&self) -> bool {
+        Self::stored(&self.connection).is_ok_and(|stored| stored == self.held())
     }
 
     /// Decides the plan's steps after the recorded entries and records them, all or none.
@@ -137,14 +149,14 @@ impl Live {
     /// After an error, or none, the ledger no longer matches its file and must be opened
     /// again.
     pub fn record(&mut self, plan: &Plan) -> Result<Option<Admission>> {
+        let baseline = self.history.entries.len();
+        let held = self.held();
         // The write lock is held while the kernel decides, so writers queue behind one another.
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(Error::ledger)?;
-        let baseline = self.history.entries.len();
-        let last = (baseline > 0).then(|| self.history.head.clone());
-        if Self::stored(&transaction)? != (baseline as i64, last) {
+        if Self::stored(&transaction)? != held {
             return Ok(None);
         }
         self.history.admissible(plan)?;

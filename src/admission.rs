@@ -1,7 +1,7 @@
 use crate::catalog::{Catalog, PUBLIC};
 use crate::error::{self, Result};
 use crate::kernel::{Decision, Kernel};
-use crate::ledger::Live;
+use crate::ledger::{History, Live};
 use crate::plan::{Change, Edge, Origin, Plan, Presence, alike, validate_name};
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
@@ -146,6 +146,11 @@ impl Gate {
         Ok(live)
     }
 
+    /// Reads the recorded history, if the ledger was started.
+    pub fn history<T>(&self, read: impl Fn(&History) -> T) -> Result<Option<T>> {
+        self.with_ledger(|live| Ok(Some(live.as_ref().map(|live| read(live.history())))))
+    }
+
     /// Decides a grant and records the decision. Callers may ask about several at once.
     /// Each is decided after the one before it was recorded, which the lock sees to.
     ///
@@ -200,9 +205,11 @@ impl Gate {
     fn with_ledger<T>(&self, action: impl Fn(&mut Option<Live>) -> Result<Option<T>>) -> Result<T> {
         // A panic while the lock was held left the ledger as its last transaction did.
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        for _ in 0..2 {
+        for _ in 0..3 {
+            // Another process may have written to the file since. What is held would then
+            // answer from a history that is no longer the ledger's.
             let mut live = match held.live.take() {
-                Some(live) if live.is_in_place(&self.ledger) => Some(live),
+                Some(live) if live.is_in_place(&self.ledger) && live.is_current() => Some(live),
                 _ => self.reopen(&held)?,
             };
             if let Some(done) = action(&mut live)? {

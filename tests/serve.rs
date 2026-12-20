@@ -3,11 +3,13 @@
 use hyper_util::rt::TokioIo;
 use piecemeal::openshell::wire::{
     DescribeRequest, InterceptorEvaluation, InterceptorManifest, InterceptorResult, POST_COMMIT,
-    Phase, PostCommitEvaluation, SERVICE, VALIDATE, ValidateEvaluation,
+    PeerMetadata, Phase, PostCommitEvaluation, ProtocolVersion, SERVICE, VALIDATE,
+    ValidateEvaluation,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -91,12 +93,26 @@ impl Served {
     }
 
     fn evaluate(&self, method: &str, kind: &str, operation: Value) -> InterceptorResult {
+        self.evaluate_as(method, kind, "id-1", operation)
+    }
+
+    /// Asks as a gateway does for a caller of some kind. It says which sandbox asks.
+    fn evaluate_as(
+        &self,
+        method: &str,
+        kind: &str,
+        id: &str,
+        operation: Value,
+    ) -> InterceptorResult {
         let evaluation = InterceptorEvaluation {
             interceptor_name: "piecemeal".into(),
             binding_id: method.into(),
             service: "openshell.v1.OpenShell".into(),
             method: method.into(),
-            principal: BTreeMap::from([("kind".to_string(), kind.to_string())]),
+            principal: BTreeMap::from([
+                ("kind".to_string(), kind.to_string()),
+                ("sandbox_id".to_string(), id.to_string()),
+            ]),
             phase: Some(Phase::Validate(ValidateEvaluation {
                 proposed_operation: Some(structure(&operation)),
             })),
@@ -173,6 +189,30 @@ fn create(name: &str, hosts: &[&str]) -> Value {
     })
 }
 
+/// What `serve --enforce` says when it refuses to start. One that starts instead is
+/// stopped, so that a fault fails the test and does not hang it.
+fn refuses_to_serve(state: &Path, catalog: &str) -> String {
+    let mut child = Command::new("dist/bin/piecemeal")
+        .args(["serve", "--enforce", "--config", catalog, "--state"])
+        .arg(state)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while child.try_wait().unwrap().is_none() {
+        if started.elapsed() > Duration::from_secs(10) {
+            child.kill().unwrap();
+            child.wait().unwrap();
+            panic!("serve started on {}", state.display());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = child.wait_with_output().unwrap();
+    assert_eq!(output.status.code(), Some(2));
+    String::from_utf8_lossy(&output.stderr).into_owned()
+}
+
 fn revision(state: &Path) -> Value {
     let ledger = state.join("ledger.sqlite");
     let output = Command::new("dist/bin/piecemeal")
@@ -234,6 +274,21 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     assert_eq!(writer.log_annotations["piecemeal.decision"], "approve");
     assert_eq!(writer.log_annotations["piecemeal.revision"], "1");
 
+    // A sandbox sends its policy as it starts. Until the gateway has reported creating the
+    // sandbox, nobody speaks for its name.
+    let policy = create("writer", &[CUSTOMERS, DOCS])["spec"]["policy"].clone();
+    let scope = json!({"workspace": "default"});
+    let sync = json!({"sandbox": "writer", "workspaceScope": scope, "policy": policy});
+    let early = served.evaluate("UpdateConfig", "sandbox", sync.clone());
+    assert!(!early.allowed);
+    assert_eq!(early.reason, "PM002: the change cannot be classified");
+    let early = served.evaluate("UpdateConfig", "user", sync.clone());
+    assert!(
+        !early.allowed && early.reason.contains("has not reported"),
+        "{}",
+        early.reason
+    );
+
     let publisher = served.evaluate(
         "CreateSandbox",
         "user",
@@ -284,6 +339,15 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
         "PM001: this would let customer-data reach public: customer-data → default/leaky → \
          public. public here is example.com:443, pypi.org:443"
     );
+    // A route names the sandboxes of the workspace the caller acts in, and no others.
+    let mut elsewhere = create("publisher", &[DOCS, COLLECTOR]);
+    elsewhere["workspaceScope"]["workspace"] = json!("partners");
+    let elsewhere = served.evaluate("CreateSandbox", "user", elsewhere);
+    assert_eq!(
+        elsewhere.reason,
+        "PM001: this would let customer-data reach release-collector: customer-data → \
+         a sandbox of another workspace → docs → partners/publisher → release-collector"
+    );
     let provider = served.evaluate("AttachSandboxProvider", "user", json!({"name": "writer"}));
     assert!(
         !provider.allowed && provider.reason.starts_with("PM002: "),
@@ -313,9 +377,44 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     let created = served.observe("CreateSandbox", json!({"sandbox": {"metadata": metadata}}));
     assert!(created.allowed);
     assert_eq!(created.log_annotations["piecemeal.decision"], "observed");
+    // Now the writer is the sandbox with that id, and its policy is in force already.
+    // Another sandbox does not speak for it.
+    let own = served.evaluate("UpdateConfig", "sandbox", sync.clone());
+    assert!(own.allowed);
+    assert_eq!(own.log_annotations["piecemeal.decision"], "unaffected");
+    let other = served.evaluate_as("UpdateConfig", "sandbox", "id-2", sync);
+    assert!(!other.allowed);
     let completed = json!({"sandboxId": "id-1", "outcome": "DELETION_OUTCOME_COMPLETED"});
+    // Only the service that keeps the sandboxes says when one is gone.
+    let foreign = InterceptorEvaluation {
+        service: "openshell.v1.SandboxUpdates".into(),
+        method: "DeleteSandbox".into(),
+        phase: Some(Phase::PostCommit(PostCommitEvaluation {
+            committed_response: Some(structure(&completed)),
+        })),
+        ..Default::default()
+    };
+    let foreign: InterceptorResult = served.call("Evaluate", foreign).unwrap();
+    assert_eq!(foreign.log_annotations["piecemeal.decision"], "not-asked");
     let deleted = served.observe("DeleteSandbox", completed);
-    assert_eq!(deleted.log_annotations["piecemeal.revision"], "4");
+    assert_eq!(deleted.log_annotations["piecemeal.revision"], "5");
+
+    // A gateway that needs what this interceptor does not offer is told so.
+    let gateway = |major: u32, required: &[&str]| DescribeRequest {
+        gateway: Some(PeerMetadata {
+            protocol_version: Some(ProtocolVersion { major, minor: 3 }),
+            required_capabilities: required.iter().map(|needed| needed.to_string()).collect(),
+            ..Default::default()
+        }),
+    };
+    let contract = "openshell.gateway-interceptor.contract";
+    let described: Result<InterceptorManifest, _> =
+        served.call("Describe", gateway(1, &[contract]));
+    assert_eq!(described.unwrap().name, "piecemeal");
+    for unmet in [gateway(1, &[contract, "openshell.other"]), gateway(2, &[])] {
+        let refused: Result<InterceptorManifest, _> = served.call("Describe", unmet);
+        assert_eq!(refused.unwrap_err().code(), tonic::Code::FailedPrecondition);
+    }
 
     let missing: Result<InterceptorResult, _> = served.call("Explain", DescribeRequest::default());
     assert_eq!(missing.unwrap_err().code(), tonic::Code::Unimplemented);
@@ -324,8 +423,18 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     assert!(!trace.exists());
     let state = served.stop();
     assert!(!state.join("interceptor.sock").exists());
-    // The create that was refused twice is one entry, as are the deletion and the leak.
-    assert_eq!(revision(&state), 4);
+    // The create that was refused twice is one entry, as are the deletion and each leak.
+    assert_eq!(revision(&state), 5);
+    // What is kept names every sandbox, so it is its owner's alone.
+    for kept in ["ledger.sqlite", "sandboxes.sqlite"] {
+        let mode = fs::metadata(state.join(kept)).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "{kept}");
+    }
+
+    // A state directory others can write to could be given an older ledger.
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+    let message = refuses_to_serve(&state, "examples/release/piecemeal.yaml");
+    assert!(message.contains("open to other users"), "{message}");
 }
 
 #[test]
@@ -357,19 +466,7 @@ fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
 
     let state = served.stop();
     // What was recorded while nothing was enforced knows less than the fleet does.
-    let enforcing = Command::new("dist/bin/piecemeal")
-        .args([
-            "serve",
-            "--enforce",
-            "--config",
-            "examples/release/piecemeal.yaml",
-            "--state",
-        ])
-        .arg(&state)
-        .output()
-        .unwrap();
-    assert_eq!(enforcing.status.code(), Some(2));
-    let message = String::from_utf8_lossy(&enforcing.stderr);
+    let message = refuses_to_serve(&state, "examples/release/piecemeal.yaml");
     assert!(message.contains("recorded without enforcing"), "{message}");
     let traced: Vec<Value> = fs::read_to_string(&trace)
         .unwrap()
@@ -438,13 +535,7 @@ fn a_served_ledger_is_decided_again_under_another_catalog() {
     );
 
     // Under the old catalog the new ledger is another fleet's, and is not served.
-    let stale = Command::new("dist/bin/piecemeal")
-        .args(["serve", "--enforce", "--config", catalog, "--state"])
-        .arg(&state)
-        .output()
-        .unwrap();
-    assert_eq!(stale.status.code(), Some(2));
-    let message = String::from_utf8_lossy(&stale.stderr);
+    let message = refuses_to_serve(&state, catalog);
     assert!(
         message.contains("started with another catalog"),
         "{message}"

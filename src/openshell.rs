@@ -2,6 +2,7 @@
 //! fields of a policy, a rule and an endpoint are those of OpenShell v0.1.12, and another
 //! field there is an error. What lies inside a field that is not read is not checked.
 
+mod adapter;
 pub mod interceptor;
 mod normalize;
 mod rebase;
@@ -18,13 +19,9 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
 
-use crate::admission::{Gate, Grant, Ruling};
-use request::{Committed, Proposal};
-use sandboxes::Sandboxes;
 use serde_json::Value;
-use std::path::Path;
-use std::sync::{Mutex, PoisonError};
 
+pub use adapter::{Adapter, Mode};
 pub use normalize::{edges, unlisted};
 pub use rebase::rebase;
 
@@ -37,141 +34,6 @@ pub enum Failure {
     Invalid(String),
     /// The policy reaches something the catalog cannot classify. Nothing is assumed.
     Unresolved(String),
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    /// Every operation is allowed. What would have been refused is logged and recorded.
-    Advisory,
-    /// An operation that is rejected or unresolved is denied.
-    Enforcing,
-}
-
-impl Mode {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Advisory => "advisory",
-            Self::Enforcing => "enforcing",
-        }
-    }
-
-    /// What the gateway should do when this service cannot answer.
-    pub fn failure_policy(self) -> &'static str {
-        match self {
-            Self::Advisory => "fail_open",
-            Self::Enforcing => "fail_closed",
-        }
-    }
-}
-
-/// Decides a gateway's operations and follows which sandbox each name stands for.
-pub struct Adapter {
-    gate: Gate,
-    mode: Mode,
-    /// Held for the whole of a decision or an observation. A sandbox's deletion and the
-    /// creation of the next one under its name must not be taken in between each other.
-    sandboxes: Mutex<Sandboxes>,
-}
-
-impl Adapter {
-    /// `sandboxes` is the file that says which node each name stands for.
-    pub fn new(gate: Gate, mode: Mode, sandboxes: &Path) -> error::Result<Self> {
-        Ok(Self {
-            gate,
-            mode,
-            sandboxes: Mutex::new(Sandboxes::open(sandboxes, mode == Mode::Enforcing)?),
-        })
-    }
-
-    pub fn gate(&self) -> &Gate {
-        &self.gate
-    }
-
-    pub fn mode(&self) -> Mode {
-        self.mode
-    }
-
-    /// Decides one operation as a gateway hands it to an interceptor before committing it:
-    /// reads it, works out what it would grant and puts that to the gate.
-    pub fn decide(&self, method: &str, operation: &Value) -> error::Result<Ruling> {
-        let unresolved = |failure| {
-            let (Failure::Unresolved(reason) | Failure::Invalid(reason)) = failure;
-            Ok(Ruling::Unresolved(reason))
-        };
-        let (sandbox, creating, presence, policy) = match request::read(method, operation) {
-            Ok(Proposal::Unaffected) => return Ok(Ruling::Unaffected),
-            Ok(Proposal::Grant {
-                sandbox,
-                creating,
-                presence,
-                policy,
-            }) => (sandbox, creating, presence, policy),
-            Err(failure) => return unresolved(failure),
-        };
-        let sandboxes = self
-            .sandboxes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let subject = sandboxes.node(&sandbox)?;
-        let ruling = match edges(self.gate.catalog(), &subject, &policy) {
-            // The gateway keeps the sandbox's name, so it is taken exactly.
-            Ok(edges) => self.gate.decide(&Grant {
-                basis: Some(policy.basis(&subject)),
-                subject,
-                presence,
-                typed: false,
-                edges: edges.into_iter().collect(),
-            })?,
-            Err(failure) => return unresolved(failure),
-        };
-        // Only a creation the gateway is not told to deny can go ahead.
-        let denied = matches!(ruling, Ruling::Rejected { .. } | Ruling::Unresolved(_));
-        if creating && !(denied && self.mode == Mode::Enforcing) {
-            sandboxes.creating(&sandbox)?;
-        }
-        Ok(ruling)
-    }
-
-    /// What `public` stands for in a route through the sandbox an operation is about: the
-    /// sandbox's node and the destinations of the operation that the catalog does not list.
-    pub fn unlisted(&self, method: &str, operation: &Value) -> Option<(String, Vec<String>)> {
-        let Ok(Proposal::Grant {
-            sandbox, policy, ..
-        }) = request::read(method, operation)
-        else {
-            return None;
-        };
-        let sandboxes = self
-            .sandboxes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        let node = sandboxes.node(&sandbox).ok()?;
-        Some((node, unlisted(self.gate.catalog(), &policy)))
-    }
-
-    /// Takes in what a gateway reports once it has committed an operation. The revision
-    /// that ended a deleted sandbox's grants, if one did.
-    pub fn observe(&self, method: &str, response: &Value) -> error::Result<Option<usize>> {
-        let sandboxes = self
-            .sandboxes
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        match request::committed(method, response) {
-            Committed::Created { sandbox, id } => sandboxes.bind(&sandbox, &id).map(|()| None),
-            Committed::Deleted { id } => {
-                let Some(deleted) = sandboxes.deleted(&id)? else {
-                    return Ok(None);
-                };
-                // The grants are ended first. If the name is not then moved on, the next
-                // sandbox under it keeps the old node, which can only reject more.
-                let basis = serde_json::json!({"node": deleted.node, "deleted": id});
-                let revision = self.gate.retire(&deleted.node, basis)?;
-                sandboxes.retire(&deleted.name)?;
-                Ok(revision)
-            }
-            Committed::Other => Ok(None),
-        }
-    }
 }
 
 #[derive(Debug)]

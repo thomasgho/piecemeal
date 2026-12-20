@@ -81,6 +81,49 @@ impl Interceptor {
         }
     }
 
+    /// A route as the caller of an operation on one sandbox may see it. The sandboxes of
+    /// other workspaces are not the caller's to know of. The ledger names them, under the
+    /// revision the caller is given.
+    fn shown(&self, asked: &str, route: &[String]) -> Vec<String> {
+        let catalog = self.adapter.gate().catalog();
+        let mut listed = [catalog.sources(), catalog.stores(), catalog.sinks()].concat();
+        listed.push(PUBLIC.to_string());
+        let workspace = asked
+            .split_once('/')
+            .map_or(asked, |(workspace, _)| workspace);
+        let own = format!("{workspace}/");
+        let shown = |node: &String| match listed.contains(node) || node.starts_with(&own) {
+            true => node.clone(),
+            false => "a sandbox of another workspace".to_string(),
+        };
+        route.iter().map(shown).collect()
+    }
+
+    /// The manifest, for a gateway this interceptor can serve: one that speaks the first
+    /// version of the contract and needs nothing of it that is not offered.
+    pub fn describe(
+        &self,
+        request: &DescribeRequest,
+    ) -> Result<InterceptorManifest, tonic::Status> {
+        let Some(gateway) = &request.gateway else {
+            return Ok(self.manifest());
+        };
+        let major = gateway
+            .protocol_version
+            .as_ref()
+            .map_or(1, |version| version.major);
+        let unmet = (gateway.required_capabilities.iter()).find(|needed| *needed != CONTRACT);
+        match (major, unmet) {
+            (1, None) => Ok(self.manifest()),
+            (1, Some(needed)) => Err(tonic::Status::failed_precondition(format!(
+                "the gateway requires {needed}, which this interceptor does not offer"
+            ))),
+            _ => Err(tonic::Status::failed_precondition(format!(
+                "the gateway speaks version {major} of the contract and this interceptor version 1"
+            ))),
+        }
+    }
+
     pub fn manifest(&self) -> InterceptorManifest {
         let failure_policy = self.adapter.mode().failure_policy().to_string();
         // The gateway takes one binding for each operation. Its own configuration says
@@ -137,16 +180,21 @@ impl Interceptor {
             // Nothing else is bound, and no other phase can refuse a grant.
             _ => return Ok(self.answer("not-asked", None, None)),
         };
+        // A sandbox that asks is known by the id the gateway gave it.
+        let principal = &evaluation.principal;
+        let by_sandbox = principal.get("kind").map(String::as_str) == Some("sandbox");
+        let id = principal.get("sandbox_id").map_or("", String::as_str);
+        let asking = by_sandbox.then_some(id);
         let ruling = match routes::unresolved(service, method) {
             Some(reason) => Ruling::Unresolved(reason.to_string()),
             None if service == DECIDED => {
                 let operation = asked.proposed_operation.clone().unwrap_or_default();
-                self.adapter.decide(method, &json(&operation))?
+                self.adapter.decide(method, &json(&operation), asking)?
             }
             None => Ruling::Unresolved(format!("{service} is not a service this version decides")),
         };
         // A sandbox asking about itself learns that it was refused, not what else exists.
-        let detailed = evaluation.principal.get("kind").map(String::as_str) != Some("sandbox");
+        let detailed = !by_sandbox;
         Ok(match ruling {
             Ruling::Unaffected => self.answer("unaffected", None, None),
             Ruling::Approved { revision, .. } => self.answer("approve", Some(revision), None),
@@ -156,13 +204,14 @@ impl Interceptor {
                         // Where the sandbox asked about is the one that reaches public,
                         // the caller is told which of its destinations nobody listed.
                         let operation = asked.proposed_operation.clone().unwrap_or_default();
-                        let public = match self.adapter.unlisted(method, &json(&operation)) {
-                            Some((node, hosts)) if sink == PUBLIC && node == *last => {
-                                format!(". {PUBLIC} here is {}", hosts.join(", "))
-                            }
-                            _ => String::new(),
+                        let (asked, hosts) = (self.adapter)
+                            .unlisted(method, &json(&operation))
+                            .unwrap_or_default();
+                        let public = match sink == PUBLIC && asked == *last {
+                            true => format!(". {PUBLIC} here is {}", hosts.join(", ")),
+                            false => String::new(),
                         };
-                        let route = route.join(" → ");
+                        let route = self.shown(&asked, &route).join(" → ");
                         format!(
                             "{UNSAFE_FLOW}: this would let {source} reach {sink}: {route}{public}"
                         )
@@ -226,9 +275,9 @@ impl UnaryService<DescribeRequest> for Describe {
     type Response = InterceptorManifest;
     type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
 
-    fn call(&mut self, _request: tonic::Request<DescribeRequest>) -> Self::Future {
-        let manifest = self.0.manifest();
-        Box::pin(async move { Ok(tonic::Response::new(manifest)) })
+    fn call(&mut self, request: tonic::Request<DescribeRequest>) -> Self::Future {
+        let described = self.0.describe(request.get_ref());
+        Box::pin(async move { described.map(tonic::Response::new) })
     }
 }
 

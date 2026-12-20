@@ -1,8 +1,8 @@
-use piecemeal::Kernel;
-use piecemeal::admission::{Gate, Ruling};
+use piecemeal::admission::{Gate, Grant, Ruling};
 use piecemeal::catalog::Catalog;
 use piecemeal::ledger::{self, Ledger};
 use piecemeal::openshell::{self, Adapter, Mode};
+use piecemeal::{Kernel, Presence};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -29,7 +29,9 @@ fn gate(ledger: &Path) -> Adapter {
 
 fn with_catalog(ledger: &Path, catalog: Catalog) -> Adapter {
     let gate = Gate::new(kernel(), catalog, ledger.to_path_buf());
-    Adapter::new(gate, Mode::Enforcing, &ledger.with_extension("sandboxes")).unwrap()
+    Adapter::open(gate, Mode::Enforcing, &ledger.with_extension("sandboxes"))
+        .unwrap()
+        .0
 }
 
 fn policy(hosts: &[&str]) -> Value {
@@ -67,7 +69,7 @@ const COLLECTOR: &str = "collector.public.test";
 fn a_gateway_s_operations_are_decided_against_those_before_them() {
     let ledger = scratch("gate");
     let gate = gate(&ledger);
-    let decide = |method: &str, operation: Value| gate.decide(method, &operation).unwrap();
+    let decide = |method: &str, operation: Value| gate.decide(method, &operation, None).unwrap();
 
     // Nothing is recorded, and no ledger started, until an operation grants something.
     let idle = decide("CreateSandbox", create("idle", &[]));
@@ -113,8 +115,18 @@ fn a_gateway_s_operations_are_decided_against_those_before_them() {
             newly_exposed: names(&["default/publisher"]),
         }
     );
+    // A sandbox can be changed once the gateway reports that it created it. Until then the
+    // name may be of a sandbox that was there before, with grants nobody decided.
     let added = json!({"mergeOperations": [{"addRule": {"ruleName": "out", "rule":
         {"name": "out", "endpoints": [{"host": "example.com", "port": 443.0}]}}}]});
+    let early = decide("UpdateConfig", update("publisher", added.clone()));
+    assert!(matches!(early, Ruling::Unresolved(reason) if reason.contains("has not reported")));
+    for (name, id) in [("writer", "w-1"), ("publisher", "p-1")] {
+        assert_eq!(
+            gate.observe("CreateSandbox", &created(name, id)).unwrap(),
+            None
+        );
+    }
     let widened = decide("UpdateConfig", update("publisher", added));
     let route = [
         "customer-data",
@@ -158,27 +170,31 @@ fn a_gateway_s_operations_are_decided_against_those_before_them() {
     );
 
     // A create that is sent again, as after a timeout, is the same grant and is allowed.
-    // The gateway's names are taken exactly, so one like another is another sandbox.
     let again = decide("CreateSandbox", create("writer", &[CUSTOMERS, DOCS]));
     assert_eq!(again, Ruling::Unaffected);
-    let other = decide("CreateSandbox", create("Writer", &[]));
-    assert_eq!(other, Ruling::Unaffected);
 
     let added = |host: &str| {
         json!({"mergeOperations": [{"addRule": {"ruleName": "more", "rule":
             {"name": "more", "endpoints": [{"host": host, "port": 443.0}]}}}]})
     };
     for (method, operation, reason) in [
-        // A change to a policy the ledger never saw says nothing of what the sandbox has.
+        // A change to a sandbox that was there before says nothing of what it has, and
+        // neither does its whole policy: it may have a provider or a template.
         (
             "UpdateConfig",
             update("legacy", added(COLLECTOR)),
-            "default/legacy is not in the ledger",
+            "has not reported creating default/legacy",
         ),
         (
             "UpdateConfig",
-            update("Writer", added(COLLECTOR)),
-            "default/Writer is not in the ledger",
+            update("legacy", json!({"policy": policy(&[DOCS])})),
+            "has not reported creating default/legacy",
+        ),
+        // The gateway's names are taken exactly, and only names it gives out are taken.
+        (
+            "CreateSandbox",
+            create("Writer", &[]),
+            "\"Writer\" is not a name a gateway gives out",
         ),
         (
             "UpdateConfig",
@@ -187,7 +203,7 @@ fn a_gateway_s_operations_are_decided_against_those_before_them() {
         ),
         ("AttachSandboxProvider", json!({}), "not an operation"),
     ] {
-        match gate.decide(method, &operation).unwrap() {
+        match gate.decide(method, &operation, None).unwrap() {
             Ruling::Unresolved(found) => assert!(found.contains(reason), "{found}"),
             other => panic!("{reason}: {other:?}"),
         }
@@ -203,11 +219,11 @@ fn a_gateway_s_operations_are_decided_against_those_before_them() {
 
     // Another catalog would give the recorded names another meaning.
     let other = CATALOG.replace("  docs:", "  wiki:");
-    let other = with_catalog(&ledger, Catalog::read(other.as_bytes()).unwrap());
-    let stale = other
-        .decide("CreateSandbox", &create("late", &[DOCS]))
-        .unwrap();
-    assert!(matches!(stale, Ruling::Unresolved(reason) if reason.contains("another catalog")));
+    let other = Catalog::read(other.as_bytes()).unwrap();
+    let gate = Gate::new(kernel(), other, ledger.clone());
+    let stale = Adapter::open(gate, Mode::Enforcing, &ledger.with_extension("sandboxes"));
+    let stale = stale.err().unwrap().to_string();
+    assert!(stale.contains("started with another catalog"), "{stale}");
 }
 
 #[test]
@@ -225,7 +241,7 @@ fn operations_that_arrive_together_are_decided_one_after_another() {
         .into_iter()
         .map(|operation| {
             let gate = Arc::clone(&gate);
-            thread::spawn(move || gate.decide("CreateSandbox", &operation).unwrap())
+            thread::spawn(move || gate.decide("CreateSandbox", &operation, None).unwrap())
         })
         .collect();
     let rulings: Vec<_> = deciding
@@ -277,7 +293,7 @@ fn a_decision_stays_quick_as_the_ledger_grows() {
         let started = std::time::Instant::now();
         for index in range.clone() {
             let name = format!("reader-{index}");
-            let ruling = gate.decide("CreateSandbox", &create(&name, &[DOCS]));
+            let ruling = gate.decide("CreateSandbox", &create(&name, &[DOCS]), None);
             assert!(matches!(ruling, Ok(Ruling::Approved { .. })), "{name}");
         }
         started.elapsed() / range.len() as u32
@@ -303,7 +319,8 @@ fn a_decision_stays_quick_as_the_ledger_grows() {
 fn a_ledger_that_is_removed_or_replaced_is_not_recorded_to() {
     let ledger = scratch("removed");
     let gate = gate(&ledger);
-    let decide = |name: &str, hosts: &[&str]| gate.decide("CreateSandbox", &create(name, hosts));
+    let decide =
+        |name: &str, hosts: &[&str]| gate.decide("CreateSandbox", &create(name, hosts), None);
     assert!(matches!(
         decide("writer", &[CUSTOMERS, DOCS]),
         Ok(Ruling::Approved { .. })
@@ -344,7 +361,8 @@ fn two_gates_on_one_ledger_follow_each_other() {
     let ledger = scratch("shared");
     let (first, second) = (gate(&ledger), gate(&ledger));
     let create = |gate: &Adapter, name: &str, hosts: &[&str]| {
-        gate.decide("CreateSandbox", &create(name, hosts)).unwrap()
+        gate.decide("CreateSandbox", &create(name, hosts), None)
+            .unwrap()
     };
     assert!(matches!(
         create(&first, "writer", &[CUSTOMERS, DOCS]),
@@ -408,8 +426,10 @@ fn deleted(id: &str, outcome: &str) -> Value {
 fn a_deleted_sandbox_loses_its_grants_and_frees_its_name() {
     let ledger = scratch("deleted");
     let gate = gate(&ledger);
-    let create =
-        |name: &str, hosts: &[&str]| gate.decide("CreateSandbox", &create(name, hosts)).unwrap();
+    let create = |name: &str, hosts: &[&str]| {
+        gate.decide("CreateSandbox", &create(name, hosts), None)
+            .unwrap()
+    };
     let observe = |method: &str, response: Value| gate.observe(method, &response).unwrap();
     let grants = || {
         let recorded = Ledger {
@@ -492,8 +512,10 @@ fn a_deleted_sandbox_loses_its_grants_and_frees_its_name() {
 fn a_deletion_ends_grants_and_nothing_else() {
     let ledger = scratch("ended");
     let gate = gate(&ledger);
-    let create =
-        |name: &str, hosts: &[&str]| gate.decide("CreateSandbox", &create(name, hosts)).unwrap();
+    let create = |name: &str, hosts: &[&str]| {
+        gate.decide("CreateSandbox", &create(name, hosts), None)
+            .unwrap()
+    };
     let observe = |method: &str, response: Value| gate.observe(method, &response).unwrap();
 
     assert!(matches!(
@@ -540,14 +562,269 @@ fn a_deletion_ends_grants_and_nothing_else() {
     ));
 }
 
+/// The gateway is asked about two sandboxes under one name before it reports either. It
+/// may commit the second after the first is deleted, so the first one's deletion ends no
+/// grants: the second sandbox lives on them.
+#[test]
+fn a_deletion_ends_no_grants_a_sandbox_still_to_come_was_given() {
+    let ledger = scratch("pending");
+    let gate = gate(&ledger);
+    let create = |name: &str, hosts: &[&str]| {
+        gate.decide("CreateSandbox", &create(name, hosts), None)
+            .unwrap()
+    };
+    let observe = |method: &str, response: Value| gate.observe(method, &response).unwrap();
+    let gone = |id: &str| deleted(id, "DELETION_OUTCOME_COMPLETED");
+
+    assert!(matches!(
+        create("a", &[COLLECTOR]),
+        Ruling::Approved { revision: 1, .. }
+    ));
+    assert!(matches!(
+        create("a", &[DOCS, COLLECTOR]),
+        Ruling::Approved { revision: 2, .. }
+    ));
+    // The first is created and deleted. The second is then created.
+    assert_eq!(observe("CreateSandbox", created("a", "id-1")), None);
+    assert_eq!(observe("DeleteSandbox", gone("id-1")), None);
+    let writer = create("writer", &[CUSTOMERS, DOCS]);
+    let route = [
+        "customer-data",
+        "default/writer",
+        "docs",
+        "default/a",
+        "release-collector",
+    ];
+    assert!(matches!(writer, Ruling::Rejected { route: found, .. } if found == route));
+
+    // Which of the two the name stands for is not known again, so it keeps its node.
+    assert_eq!(observe("CreateSandbox", created("a", "id-2")), None);
+    assert_eq!(observe("DeleteSandbox", gone("id-2")), None);
+    assert!(matches!(create("a", &[CUSTOMERS]), Ruling::Rejected { .. }));
+
+    // A report of an older sandbox that arrives late does not end a newer one's grants.
+    assert!(matches!(
+        create("b", &[DOCS, COLLECTOR]),
+        Ruling::Approved { .. }
+    ));
+    assert_eq!(observe("CreateSandbox", created("b", "id-3")), None);
+    assert!(observe("DeleteSandbox", gone("id-3")).is_some());
+    assert!(matches!(
+        create("b", &[DOCS, COLLECTOR]),
+        Ruling::Approved { .. }
+    ));
+    assert_eq!(observe("DeleteSandbox", gone("id-3")), None);
+    let writer = create("writer", &[CUSTOMERS, DOCS]);
+    let route = [
+        "customer-data",
+        "default/writer",
+        "docs",
+        "default/b:2",
+        "release-collector",
+    ];
+    assert!(matches!(writer, Ruling::Rejected { route: found, .. } if found == route));
+}
+
+/// A change is decided for the sandbox the gateway reported creating under the name, asked
+/// for by that sandbox or by someone who is not a sandbox. A sandbox sends its policy as
+/// it starts, and sends it again if that comes before the report.
+#[test]
+fn a_sandbox_is_changed_once_the_gateway_reports_it() {
+    let ledger = scratch("reported");
+    let gate = gate(&ledger);
+    let ask = |operation: &Value, asking: Option<&str>| {
+        gate.decide("UpdateConfig", operation, asking).unwrap()
+    };
+    let unreported = |ruling: Ruling| match ruling {
+        Ruling::Unresolved(reason) => assert!(reason.contains("has not reported"), "{reason}"),
+        other => panic!("{other:?}"),
+    };
+    let whole = |name: &str, hosts: &[&str]| update(name, json!({"policy": policy(hosts)}));
+
+    let created_reader = gate.decide("CreateSandbox", &create("reader", &[DOCS]), None);
+    assert!(matches!(
+        created_reader,
+        Ok(Ruling::Approved { revision: 1, .. })
+    ));
+    // Before the report nobody is known to speak for the name, even for what is in force.
+    unreported(ask(&whole("reader", &[DOCS]), Some("id-1")));
+    unreported(ask(&whole("reader", &[DOCS]), None));
+    unreported(ask(&whole("legacy", &[DOCS]), Some("id-0")));
+    // What grants nothing changes nothing.
+    assert_eq!(ask(&whole("reader", &[]), Some("id-1")), Ruling::Unaffected);
+
+    gate.observe("CreateSandbox", &created("reader", "id-1"))
+        .unwrap();
+    assert_eq!(
+        ask(&whole("reader", &[DOCS]), Some("id-1")),
+        Ruling::Unaffected
+    );
+    let wider = ask(&whole("reader", &[DOCS, "example.com"]), Some("id-1"));
+    assert!(
+        matches!(wider, Ruling::Approved { revision: 2, .. }),
+        "{wider:?}"
+    );
+    // Another sandbox is not the one the name stands for.
+    unreported(ask(&whole("reader", &[DOCS]), Some("id-2")));
+    let widest = ask(&whole("reader", &[DOCS, COLLECTOR]), None);
+    assert!(
+        matches!(widest, Ruling::Approved { revision: 3, .. }),
+        "{widest:?}"
+    );
+}
+
+/// While nothing is enforced the gateway goes on with what was refused, so a refused
+/// creation is one more sandbox the name may stand for.
+#[test]
+fn an_advisory_adapter_counts_the_creations_it_would_have_denied() {
+    let ledger = scratch("advisory");
+    let catalog = Catalog::read(CATALOG.as_bytes()).unwrap();
+    let gate = Gate::new(kernel(), catalog, ledger.clone());
+    let names = ledger.with_extension("sandboxes");
+    let gate = Adapter::open(gate, Mode::Advisory, &names).unwrap().0;
+    let create = |hosts: &[&str]| {
+        gate.decide("CreateSandbox", &create("a", hosts), None)
+            .unwrap()
+    };
+
+    assert!(matches!(create(&[DOCS]), Ruling::Approved { .. }));
+    assert!(matches!(
+        create(&[CUSTOMERS, COLLECTOR]),
+        Ruling::Rejected { .. }
+    ));
+    gate.observe("CreateSandbox", &created("a", "id-1"))
+        .unwrap();
+    let gone = deleted("id-1", "DELETION_OUTCOME_COMPLETED");
+    assert_eq!(gate.observe("DeleteSandbox", &gone).unwrap(), None);
+}
+
+/// Which node a name stands for is in the ledger, as the deletions recorded there. An
+/// interceptor that starts without its record of names, or with an older one, does not
+/// give a living sandbox the node of a dead one.
+#[test]
+fn a_lost_record_of_names_is_brought_up_to_the_ledger() {
+    let gone = |id: &str| deleted(id, "DELETION_OUTCOME_COMPLETED");
+    let added = json!({"mergeOperations": [{"addRule": {"ruleName": "out", "rule":
+        {"name": "out", "endpoints": [{"host": COLLECTOR, "port": 443.0}]}}}]});
+    for lost in [true, false] {
+        let ledger = scratch(&format!("names-{lost}"));
+        let names = ledger.with_extension("sandboxes");
+        let older = names.with_extension("older");
+        {
+            let gate = gate(&ledger);
+            let create = |hosts: &[&str]| {
+                gate.decide("CreateSandbox", &create("a", hosts), None)
+                    .unwrap()
+            };
+            assert!(matches!(
+                create(&[CUSTOMERS]),
+                Ruling::Approved { revision: 1, .. }
+            ));
+            gate.observe("CreateSandbox", &created("a", "id-1"))
+                .unwrap();
+            fs::copy(&names, &older).unwrap();
+            assert_eq!(
+                gate.observe("DeleteSandbox", &gone("id-1")).unwrap(),
+                Some(2)
+            );
+            assert!(matches!(
+                create(&[DOCS]),
+                Ruling::Approved { revision: 3, .. }
+            ));
+            gate.observe("CreateSandbox", &created("a", "id-2"))
+                .unwrap();
+        }
+        match lost {
+            true => fs::remove_file(&names).unwrap(),
+            false => _ = fs::copy(&older, &names).unwrap(),
+        }
+        let gate = gate(&ledger);
+        let decide =
+            |method: &str, operation: Value| gate.decide(method, &operation, None).unwrap();
+        // The living sandbox is the second under its name. What the gateway said of it is
+        // gone, so a change to it is not decided, and the old id ends nothing.
+        let widened = decide("UpdateConfig", update("a", added.clone()));
+        let reason = "has not reported";
+        assert!(matches!(widened, Ruling::Unresolved(found) if found.contains(reason)));
+        assert_eq!(gate.observe("DeleteSandbox", &gone("id-1")).unwrap(), None);
+        // Its node still holds what it was given.
+        let writer = decide("CreateSandbox", create("writer", &[CUSTOMERS, DOCS]));
+        assert!(matches!(writer, Ruling::Approved { .. }), "{writer:?}");
+        let sender = decide("CreateSandbox", create("a", &[DOCS, COLLECTOR]));
+        let route = [
+            "customer-data",
+            "default/writer",
+            "docs",
+            "default/a:2",
+            "release-collector",
+        ];
+        assert!(matches!(sender, Ruling::Rejected { route: found, .. } if found == route));
+        // The ledger also says which sandboxes are gone. A report of the first that comes
+        // again is not taken for the sandbox that is created under the name next.
+        let next = decide("CreateSandbox", create("a", &[DOCS]));
+        assert_eq!(next, Ruling::Unaffected);
+        gate.observe("CreateSandbox", &created("a", "id-1"))
+            .unwrap();
+        assert_eq!(gate.observe("DeleteSandbox", &gone("id-1")).unwrap(), None);
+    }
+}
+
+/// A gate answers from the ledger as the file holds it now, also where it would not have
+/// to ask the kernel.
+#[test]
+fn a_gate_does_not_answer_from_a_history_another_gate_moved_on() {
+    let ledger = scratch("moved");
+    let catalog = || Catalog::read(CATALOG.as_bytes()).unwrap();
+    let first = Gate::new(kernel(), catalog(), ledger.clone());
+    let second = Gate::new(kernel(), catalog(), ledger.clone());
+    let grant = |subject: &str, edges: &[[&str; 2]]| Grant {
+        subject: subject.into(),
+        presence: Presence::Any,
+        typed: false,
+        edges: edges.iter().map(|edge| edge.map(String::from)).collect(),
+        basis: None,
+    };
+    let sender = grant(
+        "default/a",
+        &[["docs", "default/a"], ["default/a", "release-collector"]],
+    );
+    assert!(matches!(
+        first.decide(&sender).unwrap(),
+        Ruling::Approved { revision: 1, .. }
+    ));
+    assert_eq!(second.retire("default/a", json!({})).unwrap(), Some(2));
+    // The grant is no longer in force, so it is decided again and not waved through.
+    assert!(matches!(
+        first.decide(&sender).unwrap(),
+        Ruling::Approved { revision: 3, .. }
+    ));
+
+    // A refusal stands only while nothing was approved since, by anyone.
+    let writer = grant(
+        "default/w",
+        &[["customer-data", "default/w"], ["default/w", "docs"]],
+    );
+    assert!(matches!(
+        first.decide(&writer).unwrap(),
+        Ruling::Rejected { revision: 4, .. }
+    ));
+    assert_eq!(second.retire("default/a", json!({})).unwrap(), Some(5));
+    assert!(matches!(
+        first.decide(&writer).unwrap(),
+        Ruling::Approved { revision: 6, .. }
+    ));
+}
+
 /// A catalog says what every recorded edge meant, so it is put to the whole history: what
 /// was approved must be approved again from the endpoints it was decided from.
 #[test]
 fn a_history_is_decided_again_under_another_catalog() {
     let ledger = scratch("rebase");
     let gate = gate(&ledger);
-    let create =
-        |name: &str, hosts: &[&str]| gate.decide("CreateSandbox", &create(name, hosts)).unwrap();
+    let create = |name: &str, hosts: &[&str]| {
+        gate.decide("CreateSandbox", &create(name, hosts), None)
+            .unwrap()
+    };
     let approved =
         |ruling: Ruling| assert!(matches!(ruling, Ruling::Approved { .. }), "{ruling:?}");
 
@@ -582,16 +859,13 @@ fn a_history_is_decided_again_under_another_catalog() {
         4
     );
     let rebased = with_catalog(&out, trusting());
-    let both = json!({"policy": policy(&["pypi.org", CUSTOMERS])});
-    approved(
-        rebased
-            .decide("UpdateConfig", &update("agent", both))
-            .unwrap(),
-    );
+    let both = self::create("agent", &["pypi.org", CUSTOMERS]);
+    approved(rebased.decide("CreateSandbox", &both, None).unwrap());
     // What the deleted writer left in the store is still there.
     let publisher = rebased.decide(
         "CreateSandbox",
         &self::create("publisher", &[DOCS, COLLECTOR]),
+        None,
     );
     assert!(matches!(publisher, Ok(Ruling::Rejected { .. })));
     // The old ledger is as it was, and still refuses what it refused.

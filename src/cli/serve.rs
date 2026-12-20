@@ -6,15 +6,24 @@ use piecemeal::error::{Error, Result};
 use piecemeal::openshell::interceptor::{self, Interceptor};
 use piecemeal::openshell::{Adapter, Mode};
 use std::fs::{DirBuilder, File, OpenOptions};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-/// The directory that holds the ledger and the socket, open to its owner only.
+/// The directory that holds the ledger and the socket, open to its owner only. One that
+/// is there already and open to others is refused: they could put back an older ledger.
 fn private_directory(state: &Path) -> Result<PathBuf> {
     let made = DirBuilder::new().recursive(true).mode(0o700).create(state);
     let found = made.and_then(|()| state.canonicalize());
-    named(state, found.map_err(Error::invalid))
+    let directory = named(state, found.map_err(Error::invalid))?;
+    let mode = std::fs::metadata(&directory).map(|found| found.permissions().mode());
+    match named(state, mode.map_err(Error::invalid))? & 0o077 {
+        0 => Ok(directory),
+        _ => named(
+            state,
+            piecemeal::error::invalid("it is open to other users. Make it 0700"),
+        ),
+    }
 }
 
 /// A trace holds every policy the gateway was asked to apply.
@@ -39,11 +48,11 @@ pub(super) fn serve(
     let ledger = state.join(LEDGER);
     let socket = state.join(SOCKET);
     let gate = Gate::new(kernel, catalog, ledger.clone());
-    let sandboxes = state.join("sandboxes.sqlite");
-    let adapter = named(&state, Adapter::new(gate, mode, &sandboxes))?;
     // The recorded history is decided again now, so that a ledger that no longer replays
     // stops the interceptor before a gateway relies on it.
-    let recorded = match named(&ledger, adapter.gate().open())? {
+    let sandboxes = state.join("sandboxes.sqlite");
+    let (adapter, entries) = named(&state, Adapter::open(gate, mode, &sandboxes))?;
+    let recorded = match entries {
         Some(entries) => format!("revision {entries}"),
         None => "not started".into(),
     };

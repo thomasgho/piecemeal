@@ -79,6 +79,14 @@ await_revision() { # the gateway asks the interceptor before the create returns
   exit 1
 }
 
+await_created() { # count: the gateway reports a sandbox once it has created it
+  for _ in $(seq 300); do
+    [[ $(grep -c 'CreateSandbox observed' "$run/interceptor.log") -ge $1 ]] && return
+    sleep 0.2
+  done
+  echo "the gateway did not report $1 sandboxes created" >&2
+  exit 1
+}
 denied() { # code command...
   local code=$1 output; shift
   if output=$("$@" 2>&1 < /dev/null); then
@@ -95,8 +103,14 @@ create() { # name policy
 }
 
 scenario() {
-  local reader=$run/reader.yaml
+  local reader=$run/reader.yaml name
   sed '/^  collector:/,$d' "$example/publisher.yaml" > "$reader"
+
+  # Sandboxes a run that was cut short left behind were not created through this
+  # interceptor, and their names would be taken.
+  for name in $(openshell sandbox list --names 2> /dev/null); do
+    openshell sandbox delete "$name" > /dev/null 2>&1 || true
+  done
 
   create writer "$example/writer.yaml"
   await_revision 1
@@ -105,6 +119,8 @@ scenario() {
   await_revision 2
   create reader "$reader"
   await_revision 3
+  # A sandbox can be changed once the gateway has reported creating it.
+  await_created 2
   denied PM001 openshell policy update reader --add-endpoint example.com:443 \
     --binary /usr/bin/curl
   await_revision 4

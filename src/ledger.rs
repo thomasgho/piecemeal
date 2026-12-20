@@ -222,16 +222,20 @@ impl History {
             self.distinct([subject.as_str()].into_iter())?;
         }
         // A change that was rejected was never made, so it began nothing.
-        let held = self.entries.iter().any(|entry| {
-            let (Change::Add(edges) | Change::Remove(edges)) = &entry.change;
-            matches!(entry.decision, Decision::Approve(_))
-                && edges.iter().flatten().any(|name| name == subject)
-        });
-        match (origin.presence, held) {
-            (Presence::New, true) => error::invalid(format!(
+        let held = || {
+            self.entries.iter().any(|entry| {
+                let (Change::Add(edges) | Change::Remove(edges)) = &entry.change;
+                matches!(entry.decision, Decision::Approve(_))
+                    && edges.iter().flatten().any(|name| name == subject)
+            })
+        };
+        // The history is read only where it matters, so that a subject that may be either
+        // costs nothing as the ledger grows.
+        match origin.presence {
+            Presence::New if held() => error::invalid(format!(
                 "{subject} is already in the ledger, so it is not new"
             )),
-            (Presence::Known, false) => {
+            Presence::Known if !held() => {
                 error::invalid(format!("{subject} is not in the ledger, so it is new"))
             }
             _ => Ok(()),
@@ -252,8 +256,6 @@ impl History {
         Ok(())
     }
 
-    /// Decides `steps` after the recorded entries. The whole history goes through the kernel
-    /// again, so a recorded decision the kernel would not make now is reported.
     /// Why the history cannot be replayed at all, if so: a format this version does not
     /// read, or entries that do not chain to the head it states.
     fn unreadable(&self) -> Result<Option<String>> {
@@ -350,7 +352,6 @@ fn connect(path: &Path, flags: OpenFlags) -> Result<Connection> {
     Ok(connection)
 }
 
-/// Reads the history, or nothing from a database that has not been set up.
 /// Whether the file holds a ledger. A file that holds something else is refused.
 fn is_ledger(connection: &Connection) -> Result<bool> {
     let pragma = |name: &str| {
