@@ -25,8 +25,13 @@ impl Live {
         if !path.exists() {
             return Ok(None);
         }
-        let connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        match load(&connection)? {
+        let mut connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        // One snapshot for the whole read. Another process may be starting the ledger, and
+        // a read that straddled its commit would see half of what makes a file a ledger.
+        let snapshot = connection.transaction().map_err(Error::ledger)?;
+        let history = load(&snapshot)?;
+        drop(snapshot);
+        match history {
             Some(history) => Self::follow(kernel, connection, history).map(Some),
             None => Ok(None),
         }

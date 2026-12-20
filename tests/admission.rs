@@ -283,16 +283,18 @@ fn a_decision_stays_quick_as_the_ledger_grows() {
         started.elapsed() / range.len() as u32
     };
     let early = timed(0..50);
-    timed(50..950);
-    let late = timed(950..1000);
-    eprintln!("a decision took {early:?} after 0 entries and {late:?} after 950");
-    assert!(late < std::time::Duration::from_millis(100), "{late:?}");
+    timed(50..1950);
+    let late = timed(1950..2000);
+    eprintln!("a decision took {early:?} after 0 entries and {late:?} after 1,950");
+    assert!(late < std::time::Duration::from_millis(50), "{late:?}");
 
     // Opening it again decides the whole history once.
     let started = std::time::Instant::now();
     let reopened = self::gate(&ledger).gate().open().unwrap();
-    eprintln!("opening 1,000 entries took {:?}", started.elapsed());
-    assert_eq!(reopened, Some(1000));
+    let opening = started.elapsed();
+    eprintln!("opening 2,000 entries took {opening:?}");
+    assert!(opening < std::time::Duration::from_secs(10), "{opening:?}");
+    assert_eq!(reopened, Some(2000));
 }
 
 /// A ledger that goes missing or is put back as it once was has forgotten grants. The gate
@@ -363,7 +365,7 @@ fn two_gates_on_one_ledger_follow_each_other() {
     assert_eq!(create(&first, "sender", &[COLLECTOR]), Ruling::Unaffected);
 
     // Both starting it at once still leaves one ledger that holds both grants.
-    for round in 0..10 {
+    for round in 0..40 {
         let ledger = scratch(&format!("shared-{round}"));
         let gates = [gate(&ledger), gate(&ledger)];
         let rulings: Vec<_> = thread::scope(|scope| {
