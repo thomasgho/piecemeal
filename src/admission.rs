@@ -16,6 +16,8 @@ pub struct Grant {
     /// Whether a person typed the subject's name, as opposed to a system that keeps it.
     pub typed: bool,
     pub edges: Vec<Edge>,
+    /// What the edges were worked out from, which is recorded with the decision.
+    pub basis: Option<serde_json::Value>,
 }
 
 impl Grant {
@@ -45,6 +47,7 @@ impl Grant {
             subject: subject.clone(),
             presence: self.presence,
             typed: self.typed,
+            basis: self.basis.clone(),
         };
         if self.edges.is_empty() {
             return Ok((origin, None));
@@ -119,6 +122,12 @@ impl Gate {
     pub fn open(&self) -> Result<Option<usize>> {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let live = self.reopen(&held)?;
+        // A ledger of another catalog would refuse every grant. Better to say so now.
+        if let Some(live) = &live {
+            if live.history().catalog() != Some(self.catalog.digest()) {
+                return error::invalid("the ledger was started with another catalog");
+            }
+        }
         let entries = live.as_ref().map(|live| live.history().entries.len());
         held.keep(live);
         Ok(entries)
@@ -156,7 +165,7 @@ impl Gate {
     /// it, or none if no edge of the subject was in force.
     ///
     /// What the subject could have learned, and passed on, stays as it was.
-    pub fn retire(&self, subject: &str) -> Result<Option<usize>> {
+    pub fn retire(&self, subject: &str, basis: serde_json::Value) -> Result<Option<usize>> {
         self.with_ledger(|live| {
             let Some(live) = live else {
                 return Ok(Some(None));
@@ -171,6 +180,7 @@ impl Gate {
                 subject: subject.to_string(),
                 presence: Presence::Known,
                 typed: false,
+                basis: Some(basis.clone()),
             };
             let mut sinks = self.catalog.sinks();
             sinks.push(PUBLIC.to_string());

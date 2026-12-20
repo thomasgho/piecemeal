@@ -31,6 +31,7 @@ const SCHEMA: [&str; 6] = [
   revision INTEGER PRIMARY KEY,
   change TEXT NOT NULL,
   decision TEXT NOT NULL,
+  basis TEXT,
   head TEXT NOT NULL
 ) STRICT",
     "CREATE TRIGGER fleet_update BEFORE UPDATE ON fleet
@@ -48,6 +49,11 @@ const SCHEMA: [&str; 6] = [
 pub struct Entry {
     pub change: Change,
     pub decision: Decision,
+    /// What an adapter decided the change from, such as the endpoints of a policy. It is
+    /// chained with the entry and not read here, so that a history can be decided again
+    /// from what it was decided from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub basis: Option<serde_json::Value>,
 }
 
 /// A fleet and every decision made about it. Also the audit bundle format.
@@ -177,6 +183,11 @@ impl History {
         Ok(())
     }
 
+    /// What identifies the catalog the history was decided with, if it was decided with one.
+    pub fn catalog(&self) -> Option<&str> {
+        self.catalog.as_deref()
+    }
+
     /// The rejection of this very change that still stands: one recorded after the last
     /// approved entry, since when nothing in force has changed.
     pub fn rejection(&self, change: &Change) -> Option<(usize, &[String])> {
@@ -228,7 +239,11 @@ impl History {
     }
 
     fn next(head: &str, entry: &Entry) -> Result<String> {
-        Ok(link(head, [&json(&entry.change)?, &json(&entry.decision)?]))
+        let decided = link(head, [&json(&entry.change)?, &json(&entry.decision)?]);
+        Ok(match &entry.basis {
+            None => decided,
+            Some(basis) => link(&decided, ["basis", &json(basis)?]),
+        })
     }
 
     fn push(&mut self, entry: Entry) -> Result<()> {
@@ -412,7 +427,7 @@ fn load(connection: &Connection) -> Result<Option<History>> {
     check_schema(connection)?;
     let mut history = fleet(connection)?;
     let mut statement = connection
-        .prepare("SELECT revision, change, decision, head FROM entry ORDER BY revision")
+        .prepare("SELECT revision, change, decision, basis, head FROM entry ORDER BY revision")
         .map_err(Error::ledger)?;
     let rows = statement
         .query_map([], |row| {
@@ -420,15 +435,18 @@ fn load(connection: &Connection) -> Result<Option<History>> {
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
-                row.get::<_, String>(3)?,
+                row.get::<_, Option<String>>(3)?,
+                row.get::<_, String>(4)?,
             ))
         })
         .map_err(Error::ledger)?;
     for row in rows {
-        let (revision, change, decision, head) = row.map_err(Error::ledger)?;
+        let (revision, change, decision, basis, head) = row.map_err(Error::ledger)?;
+        let read = |text: &String| serde_json::from_str(text).map_err(Error::ledger);
         history.push(Entry {
             change: serde_json::from_str(&change).map_err(Error::ledger)?,
             decision: serde_json::from_str(&decision).map_err(Error::ledger)?,
+            basis: basis.as_ref().map(read).transpose()?,
         })?;
         if revision != history.entries.len() as i64 || head != history.head {
             return error::ledger(format!(
@@ -524,12 +542,14 @@ pub fn record(kernel: &Kernel, ledger: &Ledger, plan: &Plan, create: bool) -> Re
 /// Adds an entry to the history and to the ledger's file, with the head it chains to.
 fn store(transaction: &Connection, history: &mut History, entry: Entry) -> Result<()> {
     let (change, decision) = (json(&entry.change)?, json(&entry.decision)?);
+    let basis = entry.basis.as_ref().map(json).transpose()?;
     history.push(entry)?;
     let revision = history.entries.len() as i64;
     let inserted = transaction
         .execute(
-            "INSERT INTO entry (revision, change, decision, head) VALUES (?1, ?2, ?3, ?4)",
-            (revision, change, decision, &history.head),
+            "INSERT INTO entry (revision, change, decision, basis, head)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (revision, change, decision, basis, &history.head),
         )
         .map_err(Error::ledger)?;
     match inserted {
@@ -557,6 +577,7 @@ fn append(kernel: &Kernel, ledger: &Ledger, plan: &Plan, create: bool) -> Result
         let entry = Entry {
             change: change.clone(),
             decision: decision.clone(),
+            basis: plan.basis(),
         };
         store(&transaction, &mut history, entry)?;
     }

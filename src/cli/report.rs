@@ -99,17 +99,41 @@ pub(super) fn status_json(history: &History, outcome: &Outcome) -> String {
     .to_string()
 }
 
+/// What an entry was decided from, as an adapter recorded it.
+fn basis_text(basis: &Value) -> String {
+    if let Some(id) = basis["deleted"].as_str() {
+        return format!("the deletion of sandbox {id}");
+    }
+    let Some(endpoints) = basis["endpoints"].as_array() else {
+        return basis.to_string();
+    };
+    let place = |endpoint: &Value| {
+        let ports = endpoint["ports"].as_array().into_iter().flatten();
+        let ports: Vec<String> = ports.map(Value::to_string).collect();
+        format!(
+            "{}:{}",
+            endpoint["host"].as_str().unwrap_or("?"),
+            ports.join(",")
+        )
+    };
+    let places: Vec<String> = endpoints.iter().map(place).collect();
+    places.join(", ")
+}
+
 pub(super) fn entry_text(revision: usize, file: &Path, entry: &Entry) -> String {
     let (verb, changed) = match &entry.change {
         Change::Add(changed) => ("add", changed),
         Change::Remove(changed) => ("remove", changed),
     };
-    [
+    let mut lines = vec![
         format!("Revision {revision} of {}", file.display()),
         format!("Change   {verb} {}", edges(changed).join(", ")),
-        decision_text(revision, &entry.decision),
-    ]
-    .join("\n")
+    ];
+    if let Some(basis) = &entry.basis {
+        lines.push(format!("From     {}", basis_text(basis)));
+    }
+    lines.push(decision_text(revision, &entry.decision));
+    lines.join("\n")
 }
 
 pub(super) fn entry_json(revision: usize, entry: &Entry) -> String {
@@ -117,5 +141,8 @@ pub(super) fn entry_json(revision: usize, entry: &Entry) -> String {
     report["version"] = json!(1);
     report["revision"] = json!(revision);
     report["change"] = json!(entry.change);
+    if let Some(basis) = &entry.basis {
+        report["basis"] = basis.clone();
+    }
     report.to_string()
 }

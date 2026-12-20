@@ -738,6 +738,50 @@ fn a_policy_is_decided_against_what_earlier_policies_were_granted() {
     assert!(replay(&exported).status.success());
     let bundle: Value = serde_json::from_slice(&fs::read(&exported).unwrap()).unwrap();
     assert!(bundle["catalog"].is_string());
+    // The history can be decided again under another catalog, into a ledger of its own.
+    let rebased = scratch.file("rebased.sqlite");
+    let rebase = |ledger: &Path, catalog: &str, out: &Path| {
+        let out = out.to_str().unwrap();
+        cli(&["rebase", "--catalog", catalog, "--out", out], ledger, "")
+    };
+    let again = rebase(&ledger, &catalog, &rebased);
+    let said = String::from_utf8_lossy(&again.stdout);
+    assert!(again.status.success());
+    assert!(said.contains("Decided 1 entries again"), "{said}");
+    assert!(
+        said.contains("1 that were rejected never took effect"),
+        "{said}"
+    );
+    assert_eq!(status(&rebased)["revision"], 1);
+    refused(
+        &rebase(&ledger, &catalog, &rebased),
+        "there is a file here already",
+    );
+    refused(
+        &rebase(&plain, &catalog, &scratch.file("never.sqlite")),
+        "revision 1 was not decided from a policy",
+    );
+    assert!(!scratch.file("never.sqlite").exists());
+
+    // So is what each entry was decided from.
+    let basis = &bundle["entries"][0]["basis"];
+    assert_eq!(basis["node"], "writer");
+    assert_eq!(basis["endpoints"][0]["host"], "customers.internal.test");
+    let mut forged = bundle.clone();
+    forged["entries"][0]["basis"]["endpoints"][0]["host"] = json!("example.com");
+    let mut dropped = bundle.clone();
+    dropped["entries"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("basis");
+    for other in [forged, dropped] {
+        let altered = scratch.file("altered.pma");
+        fs::write(&altered, other.to_string()).unwrap();
+        let output = replay(&altered);
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{message}");
+        assert!(message.contains("the entries chain to head"), "{message}");
+    }
     for change in [json!("0".repeat(64)), Value::Null] {
         let mut other = bundle.clone();
         other["catalog"] = change;

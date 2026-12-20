@@ -1,4 +1,4 @@
-use super::{named, print};
+use super::{LEDGER, SOCKET, named, print};
 use piecemeal::Kernel;
 use piecemeal::admission::Gate;
 use piecemeal::catalog::Catalog;
@@ -36,8 +36,8 @@ pub(super) fn serve(
     let kernel = Kernel::bundled()?;
     kernel.probe()?;
     let state = private_directory(state)?;
-    let ledger = state.join("ledger.sqlite");
-    let socket = state.join("interceptor.sock");
+    let ledger = state.join(LEDGER);
+    let socket = state.join(SOCKET);
     let gate = Gate::new(kernel, catalog, ledger.clone());
     let sandboxes = state.join("sandboxes.sqlite");
     let adapter = named(&state, Adapter::new(gate, mode, &sandboxes))?;

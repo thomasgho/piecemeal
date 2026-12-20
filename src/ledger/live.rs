@@ -154,6 +154,7 @@ impl Live {
             let entry = Entry {
                 change: change.clone(),
                 decision: decision.clone(),
+                basis: plan.basis(),
             };
             store(&transaction, &mut self.history, entry)?;
             decisions.push(decision);

@@ -1,0 +1,83 @@
+//! Deciding a history again under another catalog.
+//!
+//! A catalog says what every recorded edge meant, so it cannot be swapped under a ledger.
+//! It can be put to the whole history: every grant that was approved is worked out again
+//! from the endpoints it was decided from, in order, and must be approved again.
+
+use super::{Failure, Policy, edges};
+use crate::admission::{Gate, Grant, Ruling};
+use crate::catalog::Catalog;
+use crate::error::{self, Result};
+use crate::kernel::{Decision, Kernel};
+use crate::ledger::{Entry, History};
+use crate::plan::Presence;
+use std::fs;
+use std::path::Path;
+
+/// Decides one approved entry again, at the gate of the new ledger.
+fn again(gate: &Gate, revision: usize, entry: &Entry) -> Result<()> {
+    let Some(basis) = &entry.basis else {
+        return error::invalid(format!(
+            "revision {revision} was not decided from a policy, so it cannot be decided again"
+        ));
+    };
+    let node = basis["node"].as_str().unwrap_or_default();
+    if basis.get("deleted").is_some() {
+        return gate.retire(node, basis.clone()).map(drop);
+    }
+    let unresolved = |reason: String| {
+        error::invalid(format!(
+            "under this catalog revision {revision} cannot be classified: {reason}"
+        ))
+    };
+    let Some(policy) = Policy::from_basis(basis) else {
+        return unresolved("its basis is not one this version wrote".into());
+    };
+    let edges = match edges(gate.catalog(), node, &policy) {
+        Ok(edges) => edges.into_iter().collect(),
+        Err(Failure::Unresolved(reason) | Failure::Invalid(reason)) => return unresolved(reason),
+    };
+    let grant = Grant {
+        subject: node.to_string(),
+        presence: Presence::Any,
+        typed: false,
+        edges,
+        basis: Some(basis.clone()),
+    };
+    match gate.decide(&grant)? {
+        Ruling::Approved { .. } | Ruling::Unaffected => Ok(()),
+        Ruling::Unresolved(reason) => unresolved(reason),
+        Ruling::Rejected { route, .. } => error::invalid(format!(
+            "under this catalog revision {revision} would have been refused: {}",
+            route.join(" → ")
+        )),
+    }
+}
+
+/// Decides a history again under a catalog and writes the result as a new ledger. An entry
+/// that was rejected never took effect and is left out. The number of entries decided
+/// again.
+///
+/// It stops at the first entry that the catalog would not have approved, and leaves no
+/// ledger: something that is in force would have been refused.
+pub fn rebase(kernel: Kernel, history: &History, catalog: Catalog, out: &Path) -> Result<usize> {
+    if out.exists() {
+        return error::invalid("there is a file here already");
+    }
+    let gate = Gate::new(kernel, catalog, out.to_path_buf());
+    let approved = history
+        .entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| matches!(entry.decision, Decision::Approve(_)));
+    let mut decided = 0;
+    for (index, entry) in approved {
+        if let Err(error) = again(&gate, index + 1, entry) {
+            drop(gate);
+            let _ = fs::remove_file(out);
+            return Err(error);
+        }
+        decided += 1;
+    }
+    Ok(decided)
+}

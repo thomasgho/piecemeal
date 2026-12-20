@@ -1,4 +1,4 @@
-use super::{DEFAULT_CATALOG, DEFAULT_PLAN};
+use super::{DEFAULT_CATALOG, DEFAULT_PLAN, LEDGER};
 use piecemeal::Presence;
 use piecemeal::error::{self, Error, Result};
 use piecemeal::ledger::Ledger;
@@ -23,6 +23,8 @@ pub(super) const HELP: &str = "Piecemeal · Offline information-flow checks
                                     Write the recorded history and print its head
   audit replay FILE --expected-head HEAD
                                     Verify an exported history against that head
+  rebase --ledger FILE --catalog FILE --out FILE
+  rebase --state DIR --catalog FILE Decide a ledger's history again under another catalog
   serve --state DIR [--config FILE] [--enforce] [--trace FILE]
                                     Decide an OpenShell gateway's operations as it asks
 
@@ -37,6 +39,10 @@ the catalog it was started with.
 Rejected steps change nothing. No live permissions are modified.
 A ledger is replayed through the kernel every time it is opened. With
 --expected-head HEAD a command stops unless the ledger still has that head.
+rebase writes a new ledger if the catalog would have approved everything that
+was approved, and says which revision it would have refused if not. With --state
+it replaces the ledger serve keeps there, while serve is stopped, and keeps the
+old one beside it.
 serve answers a gateway as an interceptor, on a socket in DIR, and keeps its
 ledger there. It reads the catalog, piecemeal.yaml by default. Without --enforce
 it allows every operation and logs what it would have refused. What it records
@@ -93,6 +99,13 @@ pub(super) enum Command {
     Replay {
         bundle: PathBuf,
         head: String,
+    },
+    Rebase {
+        ledger: Ledger,
+        catalog: PathBuf,
+        out: PathBuf,
+        /// The state directory whose ledger the new one replaces, if any.
+        state: Option<PathBuf>,
     },
     Serve {
         config: PathBuf,
@@ -315,6 +328,23 @@ impl Command {
                 },
                 _ => return error::invalid(UNKNOWN),
             },
+            Some("rebase") => match given.option("--state").map(PathBuf::from) {
+                Some(state) => Self::Rebase {
+                    ledger: Ledger {
+                        path: state.join(LEDGER),
+                        head: given.head()?,
+                    },
+                    catalog: given.required("--catalog")?,
+                    out: state.join(format!("{LEDGER}.rebased")),
+                    state: Some(state),
+                },
+                None => Self::Rebase {
+                    ledger: given.required_ledger()?,
+                    catalog: given.required("--catalog")?,
+                    out: given.required("--out")?,
+                    state: None,
+                },
+            },
             Some("serve") => Self::Serve {
                 config: given
                     .option("--config")
@@ -411,6 +441,27 @@ mod tests {
                 },
             ),
             (
+                "rebase --out n --ledger f --catalog c.yaml",
+                Command::Rebase {
+                    ledger: target(None),
+                    catalog: "c.yaml".into(),
+                    out: "n".into(),
+                    state: None,
+                },
+            ),
+            (
+                "rebase --catalog c.yaml --state s",
+                Command::Rebase {
+                    ledger: Ledger {
+                        path: "s/ledger.sqlite".into(),
+                        head: None,
+                    },
+                    catalog: "c.yaml".into(),
+                    out: "s/ledger.sqlite.rebased".into(),
+                    state: Some("s".into()),
+                },
+            ),
+            (
                 "serve --state s",
                 Command::Serve {
                     config: "piecemeal.yaml".into(),
@@ -477,6 +528,10 @@ mod tests {
             "unknown",
             "check --sandbox writer",
             "serve",
+            "rebase --ledger f --out n",
+            "rebase --ledger f --catalog c.yaml",
+            "rebase --state s --catalog c.yaml --out n",
+            "rebase --state s --catalog c.yaml --ledger f",
             "serve --state s --json",
             "serve --state s --ledger f",
             "check --enforce",

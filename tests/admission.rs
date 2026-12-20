@@ -2,7 +2,7 @@ use piecemeal::Kernel;
 use piecemeal::admission::{Gate, Ruling};
 use piecemeal::catalog::Catalog;
 use piecemeal::ledger::{self, Ledger};
-use piecemeal::openshell::{Adapter, Mode};
+use piecemeal::openshell::{self, Adapter, Mode};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -538,4 +538,86 @@ fn a_deletion_ends_grants_and_nothing_else() {
         create("reader", &[COLLECTOR]),
         Ruling::Rejected { .. }
     ));
+}
+
+/// A catalog says what every recorded edge meant, so it is put to the whole history: what
+/// was approved must be approved again from the endpoints it was decided from.
+#[test]
+fn a_history_is_decided_again_under_another_catalog() {
+    let ledger = scratch("rebase");
+    let gate = gate(&ledger);
+    let create =
+        |name: &str, hosts: &[&str]| gate.decide("CreateSandbox", &create(name, hosts)).unwrap();
+    let approved =
+        |ruling: Ruling| assert!(matches!(ruling, Ruling::Approved { .. }), "{ruling:?}");
+
+    // An agent that uses a package index cannot be given the secret.
+    approved(create("agent", &["pypi.org"]));
+    let secret = create("agent", &["pypi.org", CUSTOMERS]);
+    assert!(matches!(secret, Ruling::Rejected { .. }));
+    // A writer leaves the secret in the store and is deleted.
+    approved(create("writer", &[CUSTOMERS, DOCS]));
+    gate.observe("CreateSandbox", &created("writer", "id-1"))
+        .unwrap();
+    gate.observe(
+        "DeleteSandbox",
+        &deleted("id-1", "DELETION_OUTCOME_COMPLETED"),
+    )
+    .unwrap();
+    approved(create("sender", &["x.example", COLLECTOR]));
+    let recorded = Ledger {
+        path: ledger.clone(),
+        head: None,
+    };
+    let history = ledger::verified(&kernel(), &recorded).unwrap().0;
+    assert_eq!(history.entries.len(), 5);
+
+    // The operator trusts the package index. The agent then reaches nothing public, under
+    // every revision, and may be given the secret.
+    let trusting = CATALOG.replace("trusted:", "trusted:\n  - https://pypi.org");
+    let trusting = || Catalog::read(trusting.as_bytes()).unwrap();
+    let out = ledger.with_file_name("trusting.sqlite");
+    assert_eq!(
+        openshell::rebase(kernel(), &history, trusting(), &out).unwrap(),
+        4
+    );
+    let rebased = with_catalog(&out, trusting());
+    let both = json!({"policy": policy(&["pypi.org", CUSTOMERS])});
+    approved(
+        rebased
+            .decide("UpdateConfig", &update("agent", both))
+            .unwrap(),
+    );
+    // What the deleted writer left in the store is still there.
+    let publisher = rebased.decide(
+        "CreateSandbox",
+        &self::create("publisher", &[DOCS, COLLECTOR]),
+    );
+    assert!(matches!(publisher, Ok(Ruling::Rejected { .. })));
+    // The old ledger is as it was, and still refuses what it refused.
+    assert!(matches!(
+        create("agent", &["pypi.org", CUSTOMERS]),
+        Ruling::Rejected { .. }
+    ));
+
+    // A catalog that lists a secret where a sandbox already goes would have refused that
+    // sandbox. It is turned down, with the revision and the route, and leaves no ledger.
+    let listing = CATALOG.replace(
+        "secret:",
+        "secret:\n  more:\n    endpoint: https://x.example",
+    );
+    let listing = Catalog::read(listing.as_bytes()).unwrap();
+    let refused = ledger.with_file_name("listing.sqlite");
+    let error = openshell::rebase(kernel(), &history, listing, &refused).unwrap_err();
+    let expected =
+        "under this catalog revision 5 would have been refused: more → default/sender → ";
+    assert!(error.to_string().contains(expected), "{error}");
+    assert_eq!(error.kind(), piecemeal::Kind::Invalid);
+    assert!(!refused.exists());
+
+    let taken = openshell::rebase(kernel(), &history, trusting(), &out).unwrap_err();
+    assert!(
+        taken.to_string().contains("there is a file here already"),
+        "{taken}"
+    );
 }

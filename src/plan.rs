@@ -27,6 +27,8 @@ pub struct Origin {
     /// Whether a person typed the subject's name. One that could be mistaken for a recorded
     /// name is then refused. A name another system keeps is taken exactly.
     pub typed: bool,
+    /// What the grant was decided from, which is recorded with its entry.
+    pub basis: Option<serde_json::Value>,
 }
 
 /// What the ledger must already hold of a grant's subject.
@@ -88,6 +90,11 @@ impl Plan {
             Change::Remove(_) => None,
         });
         added.flatten().cloned().collect()
+    }
+
+    /// What the plan was decided from, if it was made from a grant.
+    pub(crate) fn basis(&self) -> Option<serde_json::Value> {
+        self.origin.as_ref().and_then(|origin| origin.basis.clone())
     }
 
     pub fn origin(&self) -> Option<&Origin> {

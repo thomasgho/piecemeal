@@ -30,13 +30,15 @@ impl Served {
     fn start(name: &str, flags: &[&str]) -> Self {
         let state = std::env::temp_dir().join(format!("piecemeal-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&state);
+        let mut args = vec!["--config", "examples/release/piecemeal.yaml"];
+        args.extend(flags);
+        Self::resume(state, &args)
+    }
+
+    /// Serves a state directory as it is.
+    fn resume(state: PathBuf, flags: &[&str]) -> Self {
         let child = Command::new(fs::canonicalize("dist/bin/piecemeal").unwrap())
-            .args([
-                "serve",
-                "--config",
-                "examples/release/piecemeal.yaml",
-                "--state",
-            ])
+            .args(["serve", "--state"])
             .arg(&state)
             .args(flags)
             .stdout(Stdio::null())
@@ -382,4 +384,76 @@ fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
         std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&trace).unwrap().permissions());
     assert_eq!(mode & 0o777, 0o600);
     let _ = fs::remove_file(&trace);
+}
+
+/// An operator who trusts a host that a sandbox uses stops the interceptor, puts the new
+/// catalog to the history, and starts it again on the ledger that results.
+#[test]
+fn a_served_ledger_is_decided_again_under_another_catalog() {
+    let catalog = "examples/release/piecemeal.yaml";
+    let served = Served::start("rebased", &["--enforce"]);
+    let agent = |served: &Served, hosts: &[&str]| {
+        served.evaluate("CreateSandbox", "user", create("agent", hosts))
+    };
+    assert!(agent(&served, &["pypi.org"]).allowed);
+    assert!(!agent(&served, &["pypi.org", CUSTOMERS]).allowed);
+    let reader = served.evaluate("CreateSandbox", "user", create("reader", &[DOCS]));
+    assert!(reader.allowed);
+
+    let trusting = served.state.join("trusting.yaml");
+    let listed = fs::read_to_string(catalog).unwrap();
+    fs::write(
+        &trusting,
+        listed.replace("trusted:", "trusted:\n  - https://pypi.org"),
+    )
+    .unwrap();
+    let rebase = |state: &Path| {
+        Command::new("dist/bin/piecemeal")
+            .args(["rebase", "--catalog", trusting.to_str().unwrap(), "--state"])
+            .arg(state)
+            .output()
+            .unwrap()
+    };
+    let serving = rebase(&served.state);
+    assert_eq!(serving.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&serving.stderr).contains("Stop it first"));
+
+    let state = served.stop();
+    let decided = rebase(&state);
+    let said = String::from_utf8_lossy(&decided.stdout);
+    assert!(
+        decided.status.success(),
+        "{}",
+        String::from_utf8_lossy(&decided.stderr)
+    );
+    assert!(said.contains("Decided 2 entries again"), "{said}");
+    let kept = fs::read_dir(&state).unwrap().filter_map(|entry| entry.ok());
+    let kept: Vec<_> = kept
+        .map(|entry| entry.file_name().into_string().unwrap())
+        .collect();
+    assert!(
+        kept.iter()
+            .any(|name| name.starts_with("ledger.sqlite.") && name.len() == 26),
+        "{kept:?}"
+    );
+
+    // Under the old catalog the new ledger is another fleet's, and is not served.
+    let stale = Command::new("dist/bin/piecemeal")
+        .args(["serve", "--enforce", "--config", catalog, "--state"])
+        .arg(&state)
+        .output()
+        .unwrap();
+    assert_eq!(stale.status.code(), Some(2));
+    let message = String::from_utf8_lossy(&stale.stderr);
+    assert!(
+        message.contains("started with another catalog"),
+        "{message}"
+    );
+
+    let again = Served::resume(
+        state,
+        &["--enforce", "--config", trusting.to_str().unwrap()],
+    );
+    assert!(agent(&again, &["pypi.org", CUSTOMERS]).allowed);
+    again.stop();
 }

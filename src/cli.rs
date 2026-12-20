@@ -13,11 +13,15 @@ use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::process::ExitCode;
 
 const DEFAULT_PLAN: &str = "plan.yaml";
 const DEFAULT_CATALOG: &str = "piecemeal.yaml";
+/// The ledger and the socket that `serve` keeps in its state directory.
+const LEDGER: &str = "ledger.sqlite";
+const SOCKET: &str = "interceptor.sock";
 
 pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     match Command::parse(args)? {
@@ -40,6 +44,12 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
         } => explain(revision, &ledger, format),
         Command::Export { ledger, out } => export(&ledger, &out),
         Command::Replay { bundle, head } => replay(&bundle, &head),
+        Command::Rebase {
+            ledger,
+            catalog,
+            out,
+            state,
+        } => rebase(&ledger, &catalog, &out, state.as_deref()),
         Command::Serve {
             config,
             state,
@@ -170,6 +180,7 @@ fn load(input: &Input) -> Result<Loaded> {
             presence,
             typed: true,
             edges: edges.into_iter().collect(),
+            basis: Some(document.basis(sandbox)),
         },
         Err(Failure::Invalid(error)) => return named(policy, error::invalid(error)),
         Err(Failure::Unresolved(reason)) => {
@@ -310,6 +321,47 @@ fn record(input: &Input, ledger: &Ledger, create: bool, format: Format) -> Resul
     })
     .map_err(|error| Error::invalid(format!("the steps were recorded, but {error}")))?;
     Ok(verdict(&decisions))
+}
+
+fn rebase(ledger: &Ledger, catalog: &Path, out: &Path, state: Option<&Path>) -> Result<ExitCode> {
+    // An interceptor that is serving holds the ledger open and would go on recording to
+    // the old one.
+    if state.is_some_and(|state| UnixStream::connect(state.join(SOCKET)).is_ok()) {
+        return error::invalid("an interceptor is serving this state. Stop it first");
+    }
+    let (history, _) = verified(ledger)?;
+    let opened = File::open(catalog).map_err(Error::invalid);
+    let classified = named(catalog, opened.and_then(Catalog::read))?;
+    let decided = named(
+        out,
+        openshell::rebase(Kernel::bundled()?, &history, classified, out),
+    )?;
+    // Under the new catalog the history may grant nothing, and then there is no ledger.
+    let granted = out.exists();
+    let mut written = out.to_path_buf();
+    if state.is_some() {
+        // The old ledger is kept under the start of its head, and the new one takes its place.
+        let kept = ledger
+            .path
+            .with_extension(format!("sqlite.{}", &history.head[..12]));
+        let mut moved = std::fs::rename(&ledger.path, &kept);
+        if granted {
+            moved = moved.and_then(|()| std::fs::rename(out, &ledger.path));
+        }
+        named(&ledger.path, moved.map_err(Error::ledger))?;
+        written = ledger.path.clone();
+        println!("The ledger before is kept as {}", kept.display());
+    }
+    let left = history.entries.len() - decided;
+    let result = match granted {
+        true => written.display().to_string(),
+        false => "nothing is granted, so there is no ledger".into(),
+    };
+    print(format!(
+        "Decided {decided} entries again under {} · {result}\n\
+         {left} that were rejected never took effect and are left out.",
+        catalog.display()
+    ))
 }
 
 fn status(ledger: &Ledger, format: Format) -> Result<ExitCode> {
