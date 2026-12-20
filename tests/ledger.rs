@@ -247,13 +247,18 @@ fn nothing_is_recorded_unless_every_step_is_decided() {
     let broken = scratch.file("broken");
     fs::create_dir_all(broken.join("bin")).unwrap();
     fs::create_dir_all(broken.join("libexec/piecemeal")).unwrap();
-    fs::copy(installed(), broken.join("bin/piecemeal")).unwrap();
-    let kernel = broken.join("libexec/piecemeal/kernel");
-    fs::write(&kernel, "#!/bin/sh\nexit 1\n").unwrap();
-    let mut permissions = fs::metadata(&kernel).unwrap().permissions();
-    std::os::unix::fs::PermissionsExt::set_mode(&mut permissions, 0o755);
-    fs::set_permissions(&kernel, permissions).unwrap();
+    // Other commands write the two programs. Written from here, a file could still be
+    // open for writing in a child another test starts just then, and could not be run.
     let binary = broken.join("bin/piecemeal");
+    let kernel = broken.join("libexec/piecemeal/kernel");
+    let copied = Command::new("cp").arg(installed()).arg(&binary).status();
+    assert!(copied.unwrap().success());
+    let script = "printf '#!/bin/sh\\nexit 1\\n' > \"$1\" && chmod 755 \"$1\"";
+    let written = Command::new("sh")
+        .args(["-c", script, "sh"])
+        .arg(&kernel)
+        .status();
+    assert!(written.unwrap().success());
     refused(
         &piecemeal(&binary, &["record", "-"], &ledger, NEXT),
         "is not the kernel this command was built with",

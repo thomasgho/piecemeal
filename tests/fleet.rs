@@ -7,7 +7,8 @@
 //!
 //! A gateway is played beside it. It creates the sandboxes it was allowed to, whenever it
 //! likes, deletes them, and reports both late, twice or not at all. Whatever a sandbox it
-//! holds was given must still be in force, however the reports arrived.
+//! holds was given must still be in force, however the reports arrived. The interceptor
+//! starts again now and then, with nothing but its ledger.
 //!
 //! At the end the history is decided again under a catalog that differs in one thing. The
 //! model decides the same operations under that catalog from nothing, and must agree on
@@ -162,7 +163,7 @@ impl Fleet {
 /// What the model knows of a sandbox's name.
 #[derive(Default)]
 struct Name {
-    /// How many sandboxes under it were deleted with grants to end.
+    /// How many sandboxes under it were deleted when it stood for no other.
     ended: usize,
     /// How many creations were let through since the name was last given out.
     creations: usize,
@@ -191,11 +192,14 @@ struct Model {
     noted: BTreeSet<Policy>,
 }
 
-/// A change that took effect: what a node was given, as the endpoints of its policy, or
-/// the end of a node's grants.
+/// An entry that took effect: what a node was given, as the endpoints of its policy, the
+/// end of a node's grants, or what the gateway reported.
 enum Effect {
-    Granted(usize, String, Vec<(String, u16)>),
+    /// The revision, the node, its endpoints, and whether it is recorded each time.
+    Granted(usize, String, Vec<(String, u16)>, bool),
     Ended(String),
+    /// A report that ended nothing.
+    Noted,
 }
 
 enum Expected {
@@ -253,17 +257,22 @@ impl Model {
     }
 
     /// Decides what the endpoints of a policy give a node. A policy that is let through is
-    /// recorded once for where it leads, also where it gives nothing new.
-    fn decide(&mut self, fleet: &Fleet, granted: BTreeSet<Edge>, policy: &Policy) -> Expected {
+    /// recorded the first time the node is given it, also where it gives nothing new, and
+    /// `always` where it is a creation that counts.
+    fn decide(
+        &mut self,
+        fleet: &Fleet,
+        granted: BTreeSet<Edge>,
+        policy: &Policy,
+        always: bool,
+    ) -> Expected {
         let noted = policy.1.is_empty() || self.noted.contains(policy);
-        if granted.is_subset(&self.approved) && noted {
+        if granted.is_subset(&self.approved) && noted && !always {
             return Expected::Unaffected;
         }
         if granted.is_subset(&self.approved) {
-            self.recorded += 1;
-            self.standing.clear();
             self.noted.insert(policy.clone());
-            return Expected::Approved(self.recorded, BTreeSet::new());
+            return Expected::Approved(self.note(), BTreeSet::new());
         }
         if let Some(revision) = self.standing.get(&granted) {
             return Expected::Rejected(*revision);
@@ -285,43 +294,58 @@ impl Model {
         Expected::Approved(self.recorded, newly)
     }
 
+    /// Records something that grants nothing: a report, or a creation that counts.
+    fn note(&mut self) -> usize {
+        self.recorded += 1;
+        self.standing.clear();
+        self.recorded
+    }
+
     /// Takes in a report. The revision that ended a sandbox's grants, if one did: only a
     /// name with one creation let through can stand for no sandbox but the one reported.
+    /// A report that tells something is recorded, whether or not it ends anything.
     fn observe(&mut self, report: &Report) -> Option<usize> {
         let id = match report {
             Report::Created(name, id) => {
                 // A report counts under a name a creation was let through for, and not
-                // for a sandbox that is known to be gone.
-                let awaited = self.names.get_mut(name).filter(|name| name.creations > 0);
-                if let Some(name) = awaited.filter(|_| !self.gone.contains(id)) {
-                    name.reported = Some(id.clone());
+                // for a sandbox that is known to be gone or was reported already.
+                let awaited = self.names.get(name).filter(|name| name.creations > 0);
+                let news = awaited.filter(|name| name.reported.as_ref() != Some(id));
+                if news.is_some() && !self.gone.contains(id) {
+                    self.names.get_mut(name).unwrap().reported = Some(id.clone());
+                    self.note();
+                    self.took_effect.push(Effect::Noted);
                 }
                 return None;
             }
             Report::Deleted(_, false) => return None,
             Report::Deleted(id, true) => id,
         };
-        self.gone.insert(id.clone());
-        let stands = |name: &&Name| name.reported.as_ref() == Some(id) && name.creations == 1;
+        let reported = |name: &&Name| name.reported.as_ref() == Some(id);
         let name = (self.names.iter())
-            .find(|(_, name)| stands(name))?
+            .find(|(_, name)| reported(name))?
             .0
             .clone();
+        self.gone.insert(id.clone());
+        if self.names[&name].creations != 1 {
+            // The name may stand for another sandbox, so it keeps its node.
+            self.names.get_mut(&name).unwrap().reported = None;
+            self.note();
+            self.took_effect.push(Effect::Noted);
+            return None;
+        }
         let node = self.node(&name);
         let held = |(from, to): &Edge| *from == node || *to == node;
-        let ended = self.approved.iter().any(held).then(|| {
-            self.approved.retain(|edge| !held(edge));
-            self.standing.clear();
-            self.recorded += 1;
-            self.recorded
-        });
-        if ended.is_some() {
-            self.took_effect.push(Effect::Ended(node.clone()));
-        }
+        let ended = self.approved.iter().any(held);
+        self.approved.retain(|edge| !held(edge));
+        let revision = self.note();
+        self.took_effect.push(Effect::Ended(node));
         let name = self.names.get_mut(&name).unwrap();
-        name.ended += usize::from(ended.is_some());
-        (name.creations, name.reported) = (0, None);
-        ended
+        *name = Name {
+            ended: name.ended + 1,
+            ..Name::default()
+        };
+        ended.then_some(revision)
     }
 }
 
@@ -482,6 +506,8 @@ impl Gateway {
 /// states its whole policy, and the edges that policy gives the node the name stands for.
 struct Asked {
     name: String,
+    /// Whether a creation under the name is recorded each time.
+    counts: bool,
     node: String,
     /// The id of the sandbox that asks, where the sandbox itself does.
     asking: Option<String>,
@@ -515,8 +541,10 @@ fn operation(
             Some(all)
         });
     let given = (sandbox.clone(), endpoints.clone());
-    let decided = |model: &mut Model| match reached.clone() {
-        Some(edges) => model.decide(fleet, edges, &given),
+    // A creation counts each time, until the name may stand for two sandboxes.
+    let counts = model.names.get(&name).is_none_or(|name| name.creations < 2);
+    let decided = |model: &mut Model, always: bool| match reached.clone() {
+        Some(edges) => model.decide(fleet, edges, &given, always),
         None => Expected::Unresolved,
     };
     // A sandbox syncs its own policy, and anyone may change it.
@@ -530,12 +558,12 @@ fn operation(
         Some(_) if !endpoints.is_empty() && !model.speaks_for(&name, asking.as_deref()) => {
             Expected::Unresolved
         }
-        _ => decided(model),
+        _ => decided(model, false),
     };
     let (method, operation, expected, creates, whole) = match random.below(10) {
         0..=2 => {
             let create = json!({"name": name, "workspaceScope": scope, "spec": {"policy": policy}});
-            ("CreateSandbox", create, decided(model), true, true)
+            ("CreateSandbox", create, decided(model, counts), true, true)
         }
         3..=5 => {
             let update = json!({"sandbox": name, "workspaceScope": scope, "policy": policy});
@@ -559,6 +587,7 @@ fn operation(
     };
     let asked = Asked {
         name,
+        counts,
         node: sandbox,
         // Only a change is ever asked for by a sandbox.
         asking: asking.filter(|_| !creates),
@@ -601,7 +630,7 @@ fn decided_again(fleet: &Fleet, took_effect: &[Effect]) -> Result<Model, (usize,
     let mut model = Model::default();
     for effect in took_effect {
         match effect {
-            Effect::Granted(revision, node, endpoints) => {
+            Effect::Granted(revision, node, endpoints, always) => {
                 let reached = (endpoints.iter())
                     .map(|endpoint| fleet.edges(node, endpoint))
                     .try_fold(BTreeSet::new(), |mut all, edges| {
@@ -610,17 +639,17 @@ fn decided_again(fleet: &Fleet, took_effect: &[Effect]) -> Result<Model, (usize,
                     });
                 let edges = reached.ok_or((*revision, "cannot be classified"))?;
                 let policy = (node.clone(), endpoints.clone());
-                if let Expected::Rejected(_) = model.decide(fleet, edges, &policy) {
+                if let Expected::Rejected(_) = model.decide(fleet, edges, &policy, *always) {
                     return Err((*revision, "would have been refused"));
                 }
             }
             Effect::Ended(node) => {
-                let held = |(from, to): &Edge| from == node || to == node;
-                if model.approved.iter().any(held) {
-                    model.approved.retain(|edge| !held(edge));
-                    model.recorded += 1;
-                }
+                model
+                    .approved
+                    .retain(|(from, to)| from != node && to != node);
+                model.note();
             }
+            Effect::Noted => _ = model.note(),
         }
     }
     Ok(model)
@@ -726,10 +755,11 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
         let mut random = Random(seed);
         let fleet = Fleet::generate(&mut random);
         let path = scratch.join(format!("{seed}.sqlite"));
-        let gate = Gate::new(Kernel::at(kernel.clone()), fleet.catalog(), path.clone());
-        let gate = Adapter::open(gate, Mode::Enforcing, &path.with_extension("sandboxes"))
-            .unwrap()
-            .0;
+        let open = || {
+            let gate = Gate::new(Kernel::at(kernel.clone()), fleet.catalog(), path.clone());
+            Adapter::open(gate, Mode::Enforcing).unwrap().0
+        };
+        let mut gate = open();
         let mut model = Model::default();
         let mut gateway = Gateway::default();
         if seed % 2 == 0 {
@@ -737,6 +767,11 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
             gateway.live.insert("box5".into(), Sandbox { id, granted });
         }
         for step in 0..200 {
+            // Now and then the interceptor starts again. All it knows is in the ledger.
+            if random.below(25) == 0 {
+                gate = open();
+                *counts.entry("restarted").or_insert(0) += 1;
+            }
             let report = match random.below(16) {
                 0..=7 => {
                     let before: BTreeSet<Edge> = model.approved.clone();
@@ -752,16 +787,20 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
                     *counts.entry(kind).or_insert(0) += 1;
                     let Asked { name, node, .. } = &asked;
                     if let Expected::Approved(revision, _) = &expected {
-                        let granted =
-                            Effect::Granted(*revision, node.clone(), asked.endpoints.clone());
+                        let endpoints = asked.endpoints.clone();
+                        let always = asked.counts && asked.creates;
+                        let granted = Effect::Granted(*revision, node.clone(), endpoints, always);
                         model.took_effect.push(granted);
+                        // A creation that was recorded is one the name may stand for.
+                        if asked.creates {
+                            model.names.entry(name.clone()).or_default().creations += 1;
+                        }
                     }
                     // The gateway goes on with what it was not told to deny.
                     let allowed = matches!(expected, Expected::Unaffected | Expected::Approved(..));
                     match (allowed, asked.creates) {
                         (false, _) => {}
                         (true, true) => {
-                            model.names.entry(name.clone()).or_default().creations += 1;
                             (gateway.pending).push((name.clone(), node.clone(), edges.clone()));
                         }
                         (true, false) => gateway.update(name, node, asked.whole, edges, &context),
@@ -843,7 +882,14 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
         }
     }
     eprintln!("{counts:?}");
-    for kind in ["unaffected", "unresolved", "approved", "rejected", "ended"] {
+    for kind in [
+        "unaffected",
+        "unresolved",
+        "approved",
+        "rejected",
+        "ended",
+        "restarted",
+    ] {
         assert!(
             counts.get(kind).is_some_and(|count| *count > 100),
             "{kind}: {counts:?}"

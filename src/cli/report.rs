@@ -1,4 +1,5 @@
 use piecemeal::ledger::History;
+use piecemeal::openshell::Record;
 use piecemeal::{Change, Decision, Edge, Outcome, PROTOCOL};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -99,25 +100,12 @@ pub(super) fn status_json(history: &History, outcome: &Outcome) -> String {
     .to_string()
 }
 
-/// What an entry was decided from, as an adapter recorded it.
+/// What an entry was decided from, in the words of the adapter that recorded it.
 fn basis_text(basis: &Value) -> String {
-    if let Some(id) = basis["deleted"].as_str() {
-        return format!("the deletion of sandbox {id}");
+    match Record::read(basis) {
+        Some(record) => record.to_string(),
+        None => basis.to_string(),
     }
-    let Some(endpoints) = basis["endpoints"].as_array() else {
-        return basis.to_string();
-    };
-    let place = |endpoint: &Value| {
-        let ports = endpoint["ports"].as_array().into_iter().flatten();
-        let ports: Vec<String> = ports.map(Value::to_string).collect();
-        format!(
-            "{}:{}",
-            endpoint["host"].as_str().unwrap_or("?"),
-            ports.join(",")
-        )
-    };
-    let places: Vec<String> = endpoints.iter().map(place).collect();
-    places.join(", ")
 }
 
 /// Where each edge of a rejected revision's route came from.

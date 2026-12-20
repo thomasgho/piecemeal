@@ -57,8 +57,28 @@ def check_worker(steps, labels):
     )
     understood, answer = result.stdout.split("\n\n")
     assert understood + "\n" == request
-    decided = [line.split(" ") for line in answer.splitlines()[: len(steps)]]
+    answered = answer.splitlines()
+    check_session(lines, answered)
+    decided = [line.split(" ") for line in answered[: len(steps)]]
     return [{verdict: nodes} for verdict, *nodes in decided]
+
+
+def check_session(lines, answered):
+    """The kernel answers the same when the changes arrive one at a time."""
+    result = subprocess.run(
+        ["dist/libexec/piecemeal/kernel", "follow"],
+        input="\n".join([*lines, "state"]) + "\n",
+        capture_output=True,
+        text=True,
+        timeout=5,
+        check=True,
+    )
+    said = result.stdout.splitlines()
+    header, changes = lines[:3], lines[3:]
+    assert said[:3] == header, said[:3]
+    echoed, decided, state = said[3:-2:2], said[4:-2:2], said[-2:]
+    assert echoed == changes, echoed
+    assert decided + state == answered, (decided + state, answered)
 
 
 def check_cli(steps, decisions, labels):

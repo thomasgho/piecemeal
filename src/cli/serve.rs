@@ -1,4 +1,4 @@
-use super::{LEDGER, NAMES, REBASED, SOCKET, named, print};
+use super::{LEDGER, REBASED, SOCKET, named, print};
 use piecemeal::Kernel;
 use piecemeal::admission::Gate;
 use piecemeal::catalog::Catalog;
@@ -59,19 +59,11 @@ pub(super) fn serve(
             ),
         );
     }
-    let sandboxes = state.join(NAMES);
-    let (adapter, entries) = named(&state, Adapter::open(gate, mode, &sandboxes))?;
+    let (adapter, entries) = named(&state, Adapter::open(gate, mode))?;
     let recorded = match entries {
         Some(entries) => format!("revision {entries}"),
         None => "not started".into(),
     };
-    if !named(&state, adapter.ends_grants())? {
-        eprintln!(
-            "piecemeal: the record of names in {} does not follow the ledger beside it. \
-             Deletions will end no grants from this state",
-            state.display()
-        );
-    }
     let banner = format!(
         "Piecemeal interceptor · {} · fleet {}\n\
          Catalog  {}\n\

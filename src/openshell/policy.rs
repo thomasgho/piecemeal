@@ -6,7 +6,6 @@ use crate::error;
 use crate::yaml::{self, Text, counted, counted_map};
 use serde::Deserialize;
 use serde::de::{Deserializer, Error, IgnoredAny, MapAccess, Visitor};
-use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
@@ -150,46 +149,6 @@ impl<'de> Deserialize<'de> for Endpoint {
 }
 
 impl Policy {
-    /// The policy a basis was written from, as far as it says where the policy leads.
-    pub fn from_basis(basis: &Value) -> Option<Self> {
-        let endpoint = |endpoint: &Value| {
-            let ports = endpoint["ports"].as_array()?.iter();
-            let ports: Option<Vec<u16>> = ports
-                .map(|port| u16::try_from(port.as_u64()?).ok())
-                .collect();
-            Some(Endpoint {
-                host: endpoint["host"].as_str()?.to_string(),
-                ports: ports?,
-                addresses: endpoint["allowed_ips"].as_bool()?,
-            })
-        };
-        let endpoints: Option<Vec<Endpoint>> = basis["endpoints"]
-            .as_array()?
-            .iter()
-            .map(endpoint)
-            .collect();
-        Some(Self {
-            endpoints: endpoints?,
-            unmodelled: basis["unmodelled"].as_str().map(String::from),
-        })
-    }
-
-    /// What a grant to a node was decided from: the node and where the policy leads. None
-    /// for a policy that leads nowhere, under any catalog.
-    pub fn basis(&self, node: &str) -> Option<Value> {
-        if self.endpoints.is_empty() && self.unmodelled.is_none() {
-            return None;
-        }
-        let endpoint = |endpoint: &Endpoint| {
-            let allowed_ips = endpoint.addresses;
-            serde_json::json!({"host": endpoint.host, "ports": endpoint.ports, "allowed_ips": allowed_ips})
-        };
-        let endpoints: Vec<Value> = self.endpoints.iter().map(endpoint).collect();
-        Some(
-            serde_json::json!({"node": node, "endpoints": endpoints, "unmodelled": self.unmodelled}),
-        )
-    }
-
     pub fn read(input: impl Read) -> error::Result<Self> {
         let document: Document = yaml::read(input, MAX_INPUT)?;
         if document.version != 1 {

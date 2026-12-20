@@ -4,7 +4,9 @@
 //! It can be put to the whole history: every grant that was approved is worked out again
 //! from the endpoints it was decided from, in order, and must be approved again.
 
-use super::{Failure, Policy, edges};
+use super::adapter::{note, retire};
+use super::record::{Event, Record};
+use super::{Failure, edges};
 use crate::admission::{Gate, Grant, Ruling};
 use crate::catalog::Catalog;
 use crate::error::{self, Result};
@@ -16,7 +18,7 @@ use std::path::Path;
 
 /// Decides one approved entry again, at the gate of the new ledger.
 fn again(gate: &Gate, revision: usize, entry: &Entry) -> Result<()> {
-    let Some(basis) = &entry.basis else {
+    let Some(record) = entry.basis.as_ref().and_then(Record::read) else {
         return error::invalid(format!(
             "revision {revision} was not decided from a policy, so it cannot be decided again"
         ));
@@ -26,25 +28,24 @@ fn again(gate: &Gate, revision: usize, entry: &Entry) -> Result<()> {
             "under this catalog revision {revision} cannot be classified: {reason}"
         ))
     };
-    let Some(node) = basis["node"].as_str() else {
-        return unresolved("its basis names no node".into());
+    let (policy, creating) = match (&record.event, record.policy()) {
+        (Event::Granted { creating, .. }, Some(policy)) => (policy, *creating),
+        // What the gateway reported is true under any catalog.
+        (Event::Deleted { .. }, _) => return retire(gate, &record).map(drop),
+        _ => return note(gate, &record).map(drop),
     };
-    if basis.get("deleted").is_some() {
-        return gate.retire(node, basis.clone()).map(drop);
-    }
-    let Some(policy) = Policy::from_basis(basis) else {
-        return unresolved("its basis is not one this version wrote".into());
-    };
-    let edges = match edges(gate.catalog(), node, &policy) {
+    let edges = match edges(gate.catalog(), &record.node, &policy) {
         Ok(edges) => edges.into_iter().collect(),
         Err(Failure::Unresolved(reason) | Failure::Invalid(reason)) => return unresolved(reason),
     };
     let grant = Grant {
-        subject: node.to_string(),
+        subject: record.node.clone(),
         presence: Presence::Any,
         typed: false,
         edges,
-        basis: Some(basis.clone()),
+        basis: Some(record.basis()),
+        // The ledger that results holds every creation the old one held.
+        always: creating,
     };
     match gate.decide(&grant)? {
         Ruling::Approved { .. } | Ruling::Unaffected => Ok(()),

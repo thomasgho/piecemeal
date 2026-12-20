@@ -112,23 +112,25 @@ scenario() {
     openshell sandbox delete "$name" > /dev/null 2>&1 || true
   done
 
+  # Every creation the gateway is allowed and every sandbox it reports is an entry, so
+  # each step waits for the report of the one before it.
   create writer "$example/writer.yaml"
-  await_revision 1
+  await_created 1
+  await_revision 2
   denied PM001 openshell sandbox create --name publisher --policy "$example/publisher.yaml" \
     --from "$image" -- sleep 600
-  await_revision 2
-  create reader "$reader"
   await_revision 3
-  # A sandbox can be changed once the gateway has reported creating it.
+  create reader "$reader"
   await_created 2
+  await_revision 5
   denied PM001 openshell policy update reader --add-endpoint example.com:443 \
     --binary /usr/bin/curl
-  await_revision 4
+  await_revision 6
   denied PM002 openshell sandbox create --name bare --from "$image" -- sleep 600
-  [[ $(revision) == 4 ]]
+  [[ $(revision) == 6 ]]
 
   "$piecemeal" status --ledger "$ledger"
-  "$piecemeal" explain 2 --ledger "$ledger"
+  "$piecemeal" explain 3 --ledger "$ledger"
   echo 'The gateway refused what the interceptor refused.'
 
   # A sandbox the gateway reports deleted loses its grants. The gateway reports the
@@ -139,7 +141,7 @@ scenario() {
   done
   sleep 5
   "$piecemeal" status --ledger "$ledger"
-  echo "$(($(revision) - 4)) of 2 deletions were reported complete and ended grants."
+  echo "$(($(revision) - 6)) of 2 deletions were reported complete and ended grants."
 }
 
 case ${1:-run} in

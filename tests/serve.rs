@@ -397,7 +397,7 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     let foreign: InterceptorResult = served.call("Evaluate", foreign).unwrap();
     assert_eq!(foreign.log_annotations["piecemeal.decision"], "not-asked");
     let deleted = served.observe("DeleteSandbox", completed);
-    assert_eq!(deleted.log_annotations["piecemeal.revision"], "5");
+    assert_eq!(deleted.log_annotations["piecemeal.revision"], "6");
 
     // A gateway that needs what this interceptor does not offer is told so.
     let gateway = |major: u32, required: &[&str]| DescribeRequest {
@@ -423,13 +423,15 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     assert!(!trace.exists());
     let state = served.stop();
     assert!(!state.join("interceptor.sock").exists());
-    // The create that was refused twice is one entry, as are the deletion and each leak.
-    assert_eq!(revision(&state), 5);
+    // The create that was refused twice is one entry, as are each leak, the gateway's
+    // report of the writer and its deletion.
+    assert_eq!(revision(&state), 6);
     // What is kept names every sandbox, so it is its owner's alone.
-    for kept in ["ledger.sqlite", "sandboxes.sqlite"] {
-        let mode = fs::metadata(state.join(kept)).unwrap().permissions().mode();
-        assert_eq!(mode & 0o777, 0o600, "{kept}");
-    }
+    let mode = fs::metadata(state.join("ledger.sqlite"))
+        .unwrap()
+        .permissions()
+        .mode();
+    assert_eq!(mode & 0o777, 0o600);
 
     // A state directory others can write to could be given an older ledger.
     fs::set_permissions(&state, fs::Permissions::from_mode(0o750)).unwrap();
@@ -466,10 +468,6 @@ fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
 
     let state = served.stop();
     // What was recorded while nothing was enforced knows less than the fleet does.
-    let message = refuses_to_serve(&state, "examples/release/piecemeal.yaml");
-    assert!(message.contains("recorded without enforcing"), "{message}");
-    // The ledger says so itself, with or without the record of names beside it.
-    fs::remove_file(state.join("sandboxes.sqlite")).unwrap();
     let message = refuses_to_serve(&state, "examples/release/piecemeal.yaml");
     assert!(message.contains("recorded without enforcing"), "{message}");
     let traced: Vec<Value> = fs::read_to_string(&trace)
@@ -534,7 +532,7 @@ fn a_served_ledger_is_decided_again_under_another_catalog() {
         "{}",
         String::from_utf8_lossy(&decided.stderr)
     );
-    assert!(said.contains("Decided 2 entries again"), "{said}");
+    assert!(said.contains("Decided 3 entries again"), "{said}");
     let kept = fs::read_dir(&state).unwrap().filter_map(|entry| entry.ok());
     let kept: Vec<_> = kept
         .map(|entry| entry.file_name().into_string().unwrap())

@@ -21,6 +21,9 @@ pub struct Grant {
     /// history can be decided again in full under another reading of what it was
     /// worked out from.
     pub basis: Option<serde_json::Value>,
+    /// Whether the grant is recorded each time it is let through, and not only the first
+    /// time the ledger sees what it was decided from. So is what an adapter counts.
+    pub always: bool,
 }
 
 impl Grant {
@@ -167,7 +170,7 @@ impl Gate {
             Ok(planned) => planned,
             Err(reason) => return Ok(Ruling::Unresolved(reason.to_string())),
         };
-        self.with_ledger(|live| self.put(live, &origin, plan.as_ref()))
+        self.with_ledger(|live| self.put(live, &origin, plan.as_ref(), grant.always))
     }
 
     /// Records that a subject is gone: every edge to or from it is out of force. For whoever
@@ -232,6 +235,7 @@ impl Gate {
         live: &mut Option<Live>,
         origin: &Origin,
         plan: Option<&Plan>,
+        always: bool,
     ) -> Result<Option<Ruling>> {
         // A ledger that was not started holds nothing.
         let accepted = match live.as_ref() {
@@ -255,7 +259,7 @@ impl Gate {
         // The same grant is often asked for again. What is already in force, from what the
         // ledger already holds, needs no decision and no entry.
         let noted = (origin.basis.as_ref()).is_none_or(|basis| live.notes(basis));
-        if noted && live.granted(&plan.added())? {
+        if noted && !always && live.granted(&plan.added())? {
             return Ok(Some(Ruling::Unaffected));
         }
         // A caller that is refused tends to ask again. The refusal stands while nothing has
