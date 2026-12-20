@@ -83,6 +83,13 @@ pub const ROUTES: [(&str, Coverage); 30] = [
     ),
 ];
 
+/// The operations whose outcome the gateway must report once it has committed them. They
+/// say which sandbox a name stands for.
+pub const OBSERVED: [&str; 2] = [
+    "openshell.v1.OpenShell/CreateSandbox",
+    "openshell.v1.OpenShell/DeleteSandbox",
+];
+
 /// The operations the gateway must ask about: those decided and those never approved.
 pub fn bound() -> impl Iterator<Item = &'static str> {
     let asked = |(_, coverage): &&(&str, Coverage)| !matches!(coverage, Unaffected(_));

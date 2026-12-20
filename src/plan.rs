@@ -104,17 +104,24 @@ impl Plan {
         yaml::read::<Document>(input, MAX_INPUT)?.validate()
     }
 
-    /// A plan the command builds for itself, held to the rules of one that was read.
-    pub(crate) fn adding(
+    /// A plan of one change that the command builds for itself, held to the rules of one
+    /// that was read.
+    pub(crate) fn changing(
         sources: Vec<String>,
         sinks: Vec<String>,
         nodes: Vec<String>,
-        edges: Vec<Edge>,
+        change: Change,
         origin: Origin,
     ) -> Result<Self, String> {
-        let step = Step {
-            add: edges,
-            remove: Vec::new(),
+        let step = match change {
+            Change::Add(add) => Step {
+                add,
+                remove: Vec::new(),
+            },
+            Change::Remove(remove) => Step {
+                add: Vec::new(),
+                remove,
+            },
         };
         let document = Document {
             version: 1,

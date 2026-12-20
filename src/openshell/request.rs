@@ -10,7 +10,10 @@ use serde_json::{Map, Value};
 #[derive(Debug)]
 pub enum Proposal {
     Grant {
+        /// The sandbox by workspace and name. A gateway gives a name out again.
         sandbox: String,
+        /// Whether the gateway is asked to create the sandbox.
+        creating: bool,
         presence: Presence,
         policy: Policy,
     },
@@ -237,6 +240,7 @@ fn create(value: &Value) -> Result<Proposal, Failure> {
     policy(stated, &mut endpoints)?;
     Ok(Proposal::Grant {
         sandbox,
+        creating: true,
         // A name the ledger holds is a sandbox that was deleted, or one whose creation the
         // gateway refused after it was approved here. Either way it keeps what it was
         // granted, which can only reject more.
@@ -284,6 +288,7 @@ fn update(value: &Value) -> Result<Proposal, Failure> {
     }
     Ok(Proposal::Grant {
         sandbox,
+        creating: false,
         presence,
         policy: Policy {
             endpoints,
@@ -302,3 +307,42 @@ pub fn read(method: &str, operation: &Value) -> Result<Proposal, Failure> {
 
 #[cfg(test)]
 mod tests;
+
+/// What a gateway reports once it has committed an operation, as far as it says which
+/// sandbox a name stands for.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Committed {
+    /// A sandbox was created under a name and given an id.
+    Created { sandbox: String, id: String },
+    /// The sandbox with this id is gone.
+    Deleted { id: String },
+    /// Nothing that changes which sandbox a name stands for.
+    Other,
+}
+
+/// Reads the response to an operation. A deletion counts only once the gateway says it is
+/// complete. One that is accepted with cleanup still pending may leave the sandbox running.
+pub fn committed(method: &str, response: &Value) -> Committed {
+    let field =
+        |value: &Value, name: &str| value.get(name).and_then(Value::as_str).map(String::from);
+    match method {
+        "CreateSandbox" => {
+            let metadata = &response["sandbox"]["metadata"];
+            let named = (field(metadata, "workspace"), field(metadata, "name"));
+            match (named, field(metadata, "id")) {
+                ((Some(workspace), Some(name)), Some(id)) => Committed::Created {
+                    sandbox: format!("{workspace}/{name}"),
+                    id,
+                },
+                _ => Committed::Other,
+            }
+        }
+        "DeleteSandbox" if response["outcome"] == "DELETION_OUTCOME_COMPLETED" => {
+            match field(response, "sandboxId") {
+                Some(id) => Committed::Deleted { id },
+                None => Committed::Other,
+            }
+        }
+        _ => Committed::Other,
+    }
+}

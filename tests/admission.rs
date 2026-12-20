@@ -2,7 +2,7 @@ use piecemeal::Kernel;
 use piecemeal::admission::{Gate, Ruling};
 use piecemeal::catalog::Catalog;
 use piecemeal::ledger::{self, Ledger};
-use piecemeal::openshell;
+use piecemeal::openshell::{Adapter, Mode};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -22,9 +22,14 @@ fn scratch(name: &str) -> PathBuf {
     path.join("fleet.sqlite")
 }
 
-fn gate(ledger: &Path) -> Gate {
+fn gate(ledger: &Path) -> Adapter {
     let catalog = Catalog::read(CATALOG.as_bytes()).unwrap();
-    Gate::new(kernel(), catalog, ledger.to_path_buf())
+    with_catalog(ledger, catalog)
+}
+
+fn with_catalog(ledger: &Path, catalog: Catalog) -> Adapter {
+    let gate = Gate::new(kernel(), catalog, ledger.to_path_buf());
+    Adapter::new(gate, Mode::Enforcing, &ledger.with_extension("sandboxes")).unwrap()
 }
 
 fn policy(hosts: &[&str]) -> Value {
@@ -62,8 +67,7 @@ const COLLECTOR: &str = "collector.public.test";
 fn a_gateway_s_operations_are_decided_against_those_before_them() {
     let ledger = scratch("gate");
     let gate = gate(&ledger);
-    let decide =
-        |method: &str, operation: Value| openshell::decide(&gate, method, &operation).unwrap();
+    let decide = |method: &str, operation: Value| gate.decide(method, &operation).unwrap();
 
     // Nothing is recorded, and no ledger started, until an operation grants something.
     let idle = decide("CreateSandbox", create("idle", &[]));
@@ -183,7 +187,7 @@ fn a_gateway_s_operations_are_decided_against_those_before_them() {
         ),
         ("AttachSandboxProvider", json!({}), "not an operation"),
     ] {
-        match openshell::decide(&gate, method, &operation).unwrap() {
+        match gate.decide(method, &operation).unwrap() {
             Ruling::Unresolved(found) => assert!(found.contains(reason), "{found}"),
             other => panic!("{reason}: {other:?}"),
         }
@@ -199,8 +203,10 @@ fn a_gateway_s_operations_are_decided_against_those_before_them() {
 
     // Another catalog would give the recorded names another meaning.
     let other = CATALOG.replace("  docs:", "  wiki:");
-    let other = Gate::new(kernel(), Catalog::read(other.as_bytes()).unwrap(), ledger);
-    let stale = openshell::decide(&other, "CreateSandbox", &create("late", &[DOCS])).unwrap();
+    let other = with_catalog(&ledger, Catalog::read(other.as_bytes()).unwrap());
+    let stale = other
+        .decide("CreateSandbox", &create("late", &[DOCS]))
+        .unwrap();
     assert!(matches!(stale, Ruling::Unresolved(reason) if reason.contains("another catalog")));
 }
 
@@ -219,7 +225,7 @@ fn operations_that_arrive_together_are_decided_one_after_another() {
         .into_iter()
         .map(|operation| {
             let gate = Arc::clone(&gate);
-            thread::spawn(move || openshell::decide(&gate, "CreateSandbox", &operation).unwrap())
+            thread::spawn(move || gate.decide("CreateSandbox", &operation).unwrap())
         })
         .collect();
     let rulings: Vec<_> = deciding
@@ -271,7 +277,7 @@ fn a_decision_stays_quick_as_the_ledger_grows() {
         let started = std::time::Instant::now();
         for index in range.clone() {
             let name = format!("reader-{index}");
-            let ruling = openshell::decide(&gate, "CreateSandbox", &create(&name, &[DOCS]));
+            let ruling = gate.decide("CreateSandbox", &create(&name, &[DOCS]));
             assert!(matches!(ruling, Ok(Ruling::Approved { .. })), "{name}");
         }
         started.elapsed() / range.len() as u32
@@ -284,7 +290,7 @@ fn a_decision_stays_quick_as_the_ledger_grows() {
 
     // Opening it again decides the whole history once.
     let started = std::time::Instant::now();
-    let reopened = self::gate(&ledger).open().unwrap();
+    let reopened = self::gate(&ledger).gate().open().unwrap();
     eprintln!("opening 1,000 entries took {:?}", started.elapsed());
     assert_eq!(reopened, Some(1000));
 }
@@ -295,9 +301,7 @@ fn a_decision_stays_quick_as_the_ledger_grows() {
 fn a_ledger_that_is_removed_or_replaced_is_not_recorded_to() {
     let ledger = scratch("removed");
     let gate = gate(&ledger);
-    let decide = |name: &str, hosts: &[&str]| {
-        openshell::decide(&gate, "CreateSandbox", &create(name, hosts))
-    };
+    let decide = |name: &str, hosts: &[&str]| gate.decide("CreateSandbox", &create(name, hosts));
     assert!(matches!(
         decide("writer", &[CUSTOMERS, DOCS]),
         Ok(Ruling::Approved { .. })
@@ -330,8 +334,8 @@ fn a_ledger_that_is_removed_or_replaced_is_not_recorded_to() {
 fn two_gates_on_one_ledger_follow_each_other() {
     let ledger = scratch("shared");
     let (first, second) = (gate(&ledger), gate(&ledger));
-    let create = |gate: &Gate, name: &str, hosts: &[&str]| {
-        openshell::decide(gate, "CreateSandbox", &create(name, hosts)).unwrap()
+    let create = |gate: &Adapter, name: &str, hosts: &[&str]| {
+        gate.decide("CreateSandbox", &create(name, hosts)).unwrap()
     };
     assert!(matches!(
         create(&first, "writer", &[CUSTOMERS, DOCS]),
@@ -379,4 +383,150 @@ fn two_gates_on_one_ledger_follow_each_other() {
         revisions.sort();
         assert_eq!(revisions, [1, 2], "round {round}");
     }
+}
+
+fn created(name: &str, id: &str) -> Value {
+    json!({"sandbox": {"metadata": {"id": id, "name": name, "workspace": "default"}}})
+}
+
+fn deleted(id: &str, outcome: &str) -> Value {
+    json!({"sandboxId": id, "outcome": outcome})
+}
+
+/// A sandbox that the gateway reports deleted loses its grants, and the next sandbox under
+/// its name does not inherit what it could have learned.
+#[test]
+fn a_deleted_sandbox_loses_its_grants_and_frees_its_name() {
+    let ledger = scratch("deleted");
+    let gate = gate(&ledger);
+    let create =
+        |name: &str, hosts: &[&str]| gate.decide("CreateSandbox", &create(name, hosts)).unwrap();
+    let observe = |method: &str, response: Value| gate.observe(method, &response).unwrap();
+    let grants = || {
+        let recorded = Ledger {
+            path: ledger.clone(),
+            head: None,
+        };
+        ledger::verified(&kernel(), &recorded).unwrap().1.grants
+    };
+
+    assert!(matches!(
+        create("reader", &[CUSTOMERS]),
+        Ruling::Approved { revision: 1, .. }
+    ));
+    assert_eq!(observe("CreateSandbox", created("reader", "id-1")), None);
+    // While it lives, the name is the sandbox that could have read the secret.
+    assert!(matches!(
+        create("reader", &[CUSTOMERS, COLLECTOR]),
+        Ruling::Rejected { revision: 2, .. }
+    ));
+
+    // A deletion that is only accepted may leave the sandbox running. So may one whose id
+    // was never reported.
+    assert_eq!(
+        observe(
+            "DeleteSandbox",
+            deleted("id-1", "DELETION_OUTCOME_ACCEPTED")
+        ),
+        None
+    );
+    assert_eq!(
+        observe(
+            "DeleteSandbox",
+            deleted("id-9", "DELETION_OUTCOME_COMPLETED")
+        ),
+        None
+    );
+    assert_eq!(grants().len(), 1);
+
+    assert_eq!(
+        observe(
+            "DeleteSandbox",
+            deleted("id-1", "DELETION_OUTCOME_COMPLETED")
+        ),
+        Some(3)
+    );
+    assert!(grants().is_empty());
+    assert_eq!(
+        observe(
+            "DeleteSandbox",
+            deleted("id-1", "DELETION_OUTCOME_COMPLETED")
+        ),
+        None
+    );
+
+    // The name now stands for a sandbox that has read nothing.
+    assert_eq!(
+        create("reader", &[COLLECTOR]),
+        Ruling::Approved {
+            revision: 4,
+            newly_exposed: vec![],
+        }
+    );
+    assert_eq!(
+        grants(),
+        [[
+            "default/reader:2".to_string(),
+            "release-collector".to_string()
+        ]]
+    );
+    assert_eq!(observe("CreateSandbox", created("reader", "id-2")), None);
+    assert!(matches!(
+        create("reader", &[COLLECTOR, CUSTOMERS]),
+        Ruling::Rejected { revision: 5, .. }
+    ));
+}
+
+/// What the old sandbox wrote stays exposed, and a sandbox that is created under the name
+/// before the gateway reports the old one gone keeps the old node.
+#[test]
+fn a_deletion_ends_grants_and_nothing_else() {
+    let ledger = scratch("ended");
+    let gate = gate(&ledger);
+    let create =
+        |name: &str, hosts: &[&str]| gate.decide("CreateSandbox", &create(name, hosts)).unwrap();
+    let observe = |method: &str, response: Value| gate.observe(method, &response).unwrap();
+
+    assert!(matches!(
+        create("writer", &[CUSTOMERS, DOCS]),
+        Ruling::Approved { .. }
+    ));
+    observe("CreateSandbox", created("writer", "id-1"));
+    assert_eq!(
+        observe(
+            "DeleteSandbox",
+            deleted("id-1", "DELETION_OUTCOME_COMPLETED")
+        ),
+        Some(2)
+    );
+    // The store it wrote to could still hold the secret.
+    let publisher = create("publisher", &[DOCS, COLLECTOR]);
+    let route = [
+        "customer-data",
+        "default/writer",
+        "docs",
+        "default/publisher",
+        "release-collector",
+    ];
+    assert!(matches!(publisher, Ruling::Rejected { route: found, .. } if found == route));
+
+    assert!(matches!(
+        create("reader", &[CUSTOMERS]),
+        Ruling::Approved { .. }
+    ));
+    observe("CreateSandbox", created("reader", "id-2"));
+    // The gateway is asked about the next sandbox under the name before it reports the
+    // first one gone. The grants of both went to one node, so none are ended.
+    assert!(matches!(create("reader", &[DOCS]), Ruling::Approved { .. }));
+    assert_eq!(
+        observe(
+            "DeleteSandbox",
+            deleted("id-2", "DELETION_OUTCOME_COMPLETED")
+        ),
+        None
+    );
+    assert!(matches!(
+        create("reader", &[COLLECTOR]),
+        Ruling::Rejected { .. }
+    ));
 }

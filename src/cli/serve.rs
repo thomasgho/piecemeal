@@ -2,8 +2,9 @@ use super::{named, print};
 use piecemeal::Kernel;
 use piecemeal::admission::Gate;
 use piecemeal::catalog::Catalog;
-use piecemeal::openshell::interceptor::{self, Interceptor, Mode};
+use piecemeal::openshell::interceptor::{self, Interceptor};
 use piecemeal::openshell::routes;
+use piecemeal::openshell::{Adapter, Mode};
 use std::fs::{DirBuilder, File, OpenOptions};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -23,26 +24,37 @@ fn private_file(path: &Path) -> Result<File, String> {
     named(path, opened.map_err(|e| e.to_string()))
 }
 
-/// What an operator adds to the gateway's configuration to have it ask this interceptor.
+/// What an operator adds to the gateway's configuration: one registration to be asked
+/// before an operation is committed, and one to be told once it is. The gateway takes one
+/// failure policy for each, and being told cannot be allowed to fail an operation.
 fn registration(socket: &Path, mode: Mode) -> String {
-    let mut text = format!(
-        "[[openshell.gateway.interceptors]]\n\
-         name = \"piecemeal\"\n\
-         grpc_endpoint = \"unix://{}\"\n\
-         failure_policy = \"{}\"\n\
-         binding_policy = \"exact\"\n\
-         timeout = \"2s\"\n",
-        socket.display(),
-        mode.failure_policy()
-    );
-    for route in routes::bound() {
-        text += &format!(
+    let service = |name: &str, failure_policy: &str| {
+        format!(
+            "[[openshell.gateway.interceptors]]\n\
+             name = \"{name}\"\n\
+             grpc_endpoint = \"unix://{}\"\n\
+             failure_policy = \"{failure_policy}\"\n\
+             binding_policy = \"allowlist\"\n\
+             timeout = \"2s\"\n",
+            socket.display()
+        )
+    };
+    let binding = |route: &str, phase: &str| {
+        format!(
             "\n[[openshell.gateway.interceptors.bindings]]\n\
              rpc = \"{route}\"\n\
-             phases = [\"validate\"]\n"
-        );
-    }
-    text
+             phases = [\"{phase}\"]\n"
+        )
+    };
+    let asked: String = routes::bound()
+        .map(|route| binding(route, "validate"))
+        .collect();
+    let told: String = routes::OBSERVED
+        .map(|route| binding(route, "post_commit"))
+        .concat();
+    let asking = service("piecemeal", mode.failure_policy());
+    let observing = service("piecemeal-observer", "fail_open");
+    format!("{asking}{asked}\n{observing}{told}")
 }
 
 pub(super) fn serve(
@@ -60,9 +72,10 @@ pub(super) fn serve(
     let ledger = state.join("ledger.sqlite");
     let socket = state.join("interceptor.sock");
     let gate = Gate::new(kernel, catalog, ledger.clone());
+    let adapter = Adapter::new(gate, mode, &state.join("sandboxes.sqlite"))?;
     // The recorded history is decided again now, so that a ledger that no longer replays
     // stops the interceptor before a gateway relies on it.
-    let recorded = match named(&ledger, gate.open())? {
+    let recorded = match named(&ledger, adapter.gate().open())? {
         Some(entries) => format!("revision {entries}"),
         None => "not started".into(),
     };
@@ -73,14 +86,14 @@ pub(super) fn serve(
          Socket   {}\n\n\
          Add this to the gateway's configuration and restart the gateway:\n\n{}",
         mode.name(),
-        gate.catalog().fleet(),
+        adapter.gate().catalog().fleet(),
         config.display(),
         ledger.display(),
         socket.display(),
         registration(&socket, mode)
     );
     let trace = trace.map(private_file).transpose()?;
-    interceptor::serve(Interceptor::new(gate, mode, trace), &socket, || {
+    interceptor::serve(Interceptor::new(adapter, trace), &socket, || {
         let _ = print(banner);
     })?;
     Ok(ExitCode::SUCCESS)

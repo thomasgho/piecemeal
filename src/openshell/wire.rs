@@ -9,6 +9,8 @@ use std::collections::BTreeMap;
 pub const SERVICE: &str = "openshell.gateway_interceptor.v1.GatewayInterceptor";
 /// `GATEWAY_INTERCEPTOR_PHASE_VALIDATE`.
 pub const VALIDATE: i32 = 3;
+/// `GATEWAY_INTERCEPTOR_PHASE_POST_COMMIT`.
+pub const POST_COMMIT: i32 = 4;
 
 #[derive(Clone, PartialEq, prost::Message)]
 pub struct ProtocolVersion {

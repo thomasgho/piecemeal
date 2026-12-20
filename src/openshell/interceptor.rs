@@ -3,10 +3,11 @@
 use super::routes;
 use super::wire::{
     DescribeRequest, InterceptorBinding, InterceptorEvaluation, InterceptorManifest,
-    InterceptorResult, InterceptorSelector, PeerMetadata, Phase, ProtocolVersion, SERVICE,
-    VALIDATE, json,
+    InterceptorResult, InterceptorSelector, POST_COMMIT, PeerMetadata, Phase, ProtocolVersion,
+    SERVICE, VALIDATE, json,
 };
-use crate::admission::{Gate, Ruling};
+use super::{Adapter, Mode};
+use crate::admission::Ruling;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
@@ -27,43 +28,16 @@ const CONTRACT: &str = "openshell.gateway-interceptor.contract";
 const UNSAFE_FLOW: &str = "PM001";
 const UNRESOLVED: &str = "PM002";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Mode {
-    /// Every operation is allowed. What would have been refused is logged and recorded.
-    Advisory,
-    /// An operation that is rejected or unresolved is denied.
-    Enforcing,
-}
-
-impl Mode {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Advisory => "advisory",
-            Self::Enforcing => "enforcing",
-        }
-    }
-
-    /// What the gateway should do when this service cannot answer.
-    pub fn failure_policy(self) -> &'static str {
-        match self {
-            Self::Advisory => "fail_open",
-            Self::Enforcing => "fail_closed",
-        }
-    }
-}
-
 pub struct Interceptor {
-    gate: Gate,
-    mode: Mode,
+    adapter: Adapter,
     trace: Option<Mutex<File>>,
 }
 
 impl Interceptor {
     /// With a trace, every evaluation and its answer is appended to it as a line of JSON.
-    pub fn new(gate: Gate, mode: Mode, trace: Option<File>) -> Self {
+    pub fn new(adapter: Adapter, trace: Option<File>) -> Self {
         Self {
-            gate,
-            mode,
+            adapter,
             trace: trace.map(Mutex::new),
         }
     }
@@ -106,18 +80,36 @@ impl Interceptor {
     }
 
     pub fn manifest(&self) -> InterceptorManifest {
-        let failure_policy = self.mode.failure_policy().to_string();
-        let binding = |route: &str| InterceptorBinding {
-            id: route.rsplit('/').next().unwrap_or(route).to_string(),
-            selector: Some(InterceptorSelector {
-                rpc: route.to_string(),
-            }),
-            phases: vec![VALIDATE],
-            failure_policy: failure_policy.clone(),
+        let failure_policy = self.adapter.mode().failure_policy().to_string();
+        // The gateway takes one binding for each operation. Its own configuration says
+        // which of the phases named here each of its two registrations uses.
+        let bound: Vec<&str> = routes::bound().collect();
+        let mut named = bound.clone();
+        for route in routes::OBSERVED {
+            if !named.contains(&route) {
+                named.push(route);
+            }
+        }
+        let binding = |route: &&str| {
+            let asked = bound.contains(route).then_some(VALIDATE);
+            let told = routes::OBSERVED.contains(route).then_some(POST_COMMIT);
+            InterceptorBinding {
+                id: route.rsplit('/').next().unwrap_or(route).to_string(),
+                selector: Some(InterceptorSelector {
+                    rpc: route.to_string(),
+                }),
+                phases: asked.into_iter().chain(told).collect(),
+                // An observation alone cannot refuse what is already committed.
+                failure_policy: match asked {
+                    Some(_) => failure_policy.clone(),
+                    None => "fail_open".into(),
+                },
+            }
         };
+        let bindings = named.iter().map(binding).collect();
         InterceptorManifest {
             name: "piecemeal".into(),
-            bindings: routes::bound().map(binding).collect(),
+            bindings,
             failure_policy: failure_policy.clone(),
             extension: Some(PeerMetadata {
                 protocol_version: Some(ProtocolVersion { major: 1, minor: 0 }),
@@ -135,16 +127,22 @@ impl Interceptor {
         &self,
         evaluation: &InterceptorEvaluation,
     ) -> Result<InterceptorResult, String> {
-        let Some(Phase::Validate(asked)) = &evaluation.phase else {
-            // Only validation is bound. The other phases cannot refuse a grant.
-            return Ok(self.answer("not-asked", None, None));
-        };
         let (service, method) = (evaluation.service.as_str(), evaluation.method.as_str());
+        let asked = match &evaluation.phase {
+            Some(Phase::Validate(asked)) => asked,
+            Some(Phase::PostCommit(seen)) if service == DECIDED => {
+                let response = seen.committed_response.clone().unwrap_or_default();
+                let revision = self.adapter.observe(method, &json(&response))?;
+                return Ok(self.answer("observed", revision, None));
+            }
+            // Nothing else is bound, and no other phase can refuse a grant.
+            _ => return Ok(self.answer("not-asked", None, None)),
+        };
         let ruling = match routes::unresolved(service, method) {
             Some(reason) => Ruling::Unresolved(reason.to_string()),
             None if service == DECIDED => {
                 let operation = asked.proposed_operation.clone().unwrap_or_default();
-                super::decide(&self.gate, method, &json(&operation))?
+                self.adapter.decide(method, &json(&operation))?
             }
             None => Ruling::Unresolved(format!("{service} is not a service this version decides")),
         };
@@ -185,13 +183,16 @@ impl Interceptor {
     ) -> InterceptorResult {
         let mut log_annotations = BTreeMap::from([
             ("piecemeal.decision".to_string(), decision.to_string()),
-            ("piecemeal.mode".to_string(), self.mode.name().to_string()),
+            (
+                "piecemeal.mode".to_string(),
+                self.adapter.mode().name().to_string(),
+            ),
         ]);
         if let Some(revision) = revision {
             log_annotations.insert("piecemeal.revision".into(), revision.to_string());
         }
         let (status_code, reason) = refusal.unwrap_or_default();
-        let allowed = reason.is_empty() || self.mode == Mode::Advisory;
+        let allowed = reason.is_empty() || self.adapter.mode() == Mode::Advisory;
         if !reason.is_empty() {
             log_annotations.insert("piecemeal.reason".into(), reason.clone());
         }

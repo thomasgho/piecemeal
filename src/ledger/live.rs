@@ -103,6 +103,11 @@ impl Live {
         Ok(stored.as_deref() == Some(head))
     }
 
+    /// The edges in force.
+    pub fn grants(&mut self) -> Result<Vec<Edge>, String> {
+        Ok(self.session.state()?.0)
+    }
+
     /// Whether every one of the edges is already in force.
     pub fn granted(&mut self, edges: &[Edge]) -> Result<bool, String> {
         self.session.granted(edges)

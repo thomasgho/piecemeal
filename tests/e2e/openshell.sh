@@ -113,10 +113,17 @@ scenario() {
 
   "$piecemeal" status --ledger "$ledger"
   "$piecemeal" explain 2 --ledger "$ledger"
+  echo 'The gateway refused what the interceptor refused.'
+
+  # A sandbox the gateway reports deleted loses its grants. The gateway reports the
+  # deletion of a running sandbox as accepted with cleanup pending, and says nothing when
+  # the cleanup is done, so such a sandbox keeps its grants here.
   for name in writer reader; do
     openshell sandbox delete "$name" > /dev/null 2>&1 || true
   done
-  echo 'The gateway refused what the interceptor refused.'
+  sleep 5
+  "$piecemeal" status --ledger "$ledger"
+  echo "$(($(revision) - 4)) of 2 deletions were reported complete and ended grants."
 }
 
 case ${1:-run} in
@@ -125,8 +132,8 @@ case ${1:-run} in
   down) down ;;
   scenario) scenario ;;
   run)
-    up
     trap down EXIT
+    up
     scenario
     ;;
   *)

@@ -9,7 +9,7 @@ use piecemeal::Kernel;
 use piecemeal::admission::{Gate, Ruling};
 use piecemeal::catalog::Catalog;
 use piecemeal::ledger::{self, Ledger};
-use piecemeal::openshell;
+use piecemeal::openshell::{Adapter, Mode};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -295,11 +295,12 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
         let fleet = Fleet::generate(&mut random);
         let path = scratch.join(format!("{seed}.sqlite"));
         let gate = Gate::new(Kernel::at(kernel.clone()), fleet.catalog(), path.clone());
+        let gate = Adapter::new(gate, Mode::Enforcing, &path.with_extension("sandboxes")).unwrap();
         let mut model = Model::default();
         for step in 0..80 {
             let before: BTreeSet<Edge> = model.approved.clone();
             let (method, sent, expected, asked) = operation(&mut random, &fleet, &mut model);
-            let ruling = openshell::decide(&gate, method, &sent).unwrap();
+            let ruling = gate.decide(method, &sent).unwrap();
             let context = format!("seed {seed} step {step}: {method} {sent}\n{ruling:?}");
             let kind = match (&expected, &ruling) {
                 (Expected::Unaffected, Ruling::Unaffected) => "unaffected",

@@ -2,8 +2,8 @@
 
 use hyper_util::rt::TokioIo;
 use piecemeal::openshell::wire::{
-    DescribeRequest, InterceptorEvaluation, InterceptorManifest, InterceptorResult, Phase, SERVICE,
-    VALIDATE, ValidateEvaluation,
+    DescribeRequest, InterceptorEvaluation, InterceptorManifest, InterceptorResult, POST_COMMIT,
+    Phase, PostCommitEvaluation, SERVICE, VALIDATE, ValidateEvaluation,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -102,6 +102,19 @@ impl Served {
         self.call("Evaluate", evaluation).unwrap()
     }
 
+    /// What the gateway reports once it has committed an operation.
+    fn observe(&self, method: &str, response: Value) -> InterceptorResult {
+        let evaluation = InterceptorEvaluation {
+            service: "openshell.v1.OpenShell".into(),
+            method: method.into(),
+            phase: Some(Phase::PostCommit(PostCommitEvaluation {
+                committed_response: Some(structure(&response)),
+            })),
+            ..Default::default()
+        };
+        self.call("Evaluate", evaluation).unwrap()
+    }
+
     fn stop(mut self) -> PathBuf {
         let pid = self.child.id().to_string();
         assert!(
@@ -184,12 +197,25 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
         .collect();
     assert!(bound.contains(&"openshell.v1.OpenShell/CreateSandbox"));
     assert!(bound.contains(&"openshell.v1.OpenShell/UpdateConfig"));
-    assert!(
-        manifest
-            .bindings
-            .iter()
-            .all(|binding| binding.phases == [VALIDATE])
+    let phases = |method: &str| {
+        let named =
+            |binding: &&piecemeal::openshell::wire::InterceptorBinding| binding.id == method;
+        let binding = manifest.bindings.iter().find(named).unwrap();
+        (binding.phases.clone(), binding.failure_policy.clone())
+    };
+    assert_eq!(
+        phases("CreateSandbox"),
+        (vec![VALIDATE, POST_COMMIT], "fail_closed".into())
     );
+    assert_eq!(
+        phases("UpdateConfig"),
+        (vec![VALIDATE], "fail_closed".into())
+    );
+    assert_eq!(
+        phases("DeleteSandbox"),
+        (vec![POST_COMMIT], "fail_open".into())
+    );
+    assert_eq!(manifest.bindings.len(), 8);
     let extension = manifest.extension.unwrap();
     assert_eq!(extension.protocol_version.unwrap().major, 1);
     assert_eq!(
@@ -268,6 +294,15 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     assert!(unasked.allowed);
     assert_eq!(unasked.log_annotations["piecemeal.decision"], "not-asked");
 
+    // The gateway reports the writer created and then deleted, which ends its grants.
+    let metadata = json!({"id": "id-1", "name": "writer", "workspace": "default"});
+    let created = served.observe("CreateSandbox", json!({"sandbox": {"metadata": metadata}}));
+    assert!(created.allowed);
+    assert_eq!(created.log_annotations["piecemeal.decision"], "observed");
+    let completed = json!({"sandboxId": "id-1", "outcome": "DELETION_OUTCOME_COMPLETED"});
+    let deleted = served.observe("DeleteSandbox", completed);
+    assert_eq!(deleted.log_annotations["piecemeal.revision"], "3");
+
     let missing: Result<InterceptorResult, _> = served.call("Explain", DescribeRequest::default());
     assert_eq!(missing.unwrap_err().code(), tonic::Code::Unimplemented);
 
@@ -275,8 +310,8 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     assert!(!trace.exists());
     let state = served.stop();
     assert!(!state.join("interceptor.sock").exists());
-    // The create that was refused twice is one entry.
-    assert_eq!(revision(&state), 2);
+    // The create that was refused twice is one entry, and the deletion is one.
+    assert_eq!(revision(&state), 3);
 }
 
 #[test]

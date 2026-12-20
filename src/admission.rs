@@ -1,7 +1,7 @@
 use crate::catalog::{Catalog, PUBLIC};
 use crate::kernel::{Decision, Kernel};
 use crate::ledger::Live;
-use crate::plan::{Edge, Origin, Plan, Presence, alike, validate_name};
+use crate::plan::{Change, Edge, Origin, Plan, Presence, alike, validate_name};
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
@@ -48,7 +48,8 @@ impl Grant {
         if self.edges.is_empty() {
             return Ok((origin, None));
         }
-        let plan = Plan::adding(sources, sinks, nodes, self.edges.clone(), origin.clone())?;
+        let change = Change::Add(self.edges.clone());
+        let plan = Plan::changing(sources, sinks, nodes, change, origin.clone())?;
         Ok((origin, Some(plan)))
     }
 }
@@ -146,18 +147,59 @@ impl Gate {
             Ok(planned) => planned,
             Err(reason) => return Ok(Ruling::Unresolved(reason)),
         };
+        self.with_ledger(|live| self.put(live, &origin, plan.as_ref()))
+    }
+
+    /// Records that a subject is gone: every edge to or from it is out of force. For whoever
+    /// has that confirmed by the system that enforces the grants. The revision that records
+    /// it, or none if no edge of the subject was in force.
+    ///
+    /// What the subject could have learned, and passed on, stays as it was.
+    pub fn retire(&self, subject: &str) -> Result<Option<usize>, String> {
+        self.with_ledger(|live| {
+            let Some(live) = live else {
+                return Ok(Some(None));
+            };
+            let mut edges = live.grants()?;
+            edges.retain(|edge| edge.iter().any(|node| node == subject));
+            if edges.is_empty() {
+                return Ok(Some(None));
+            }
+            let origin = Origin {
+                catalog: self.catalog.digest().to_string(),
+                subject: subject.to_string(),
+                presence: Presence::Known,
+                typed: false,
+            };
+            let mut sinks = self.catalog.sinks();
+            sinks.push(PUBLIC.to_string());
+            let mut nodes = self.catalog.stores();
+            nodes.push(subject.to_string());
+            let sources = self.catalog.sources();
+            let plan = Plan::changing(sources, sinks, nodes, Change::Remove(edges), origin)?;
+            let recorded = live.record(&plan)?;
+            Ok(recorded.map(|admission| Some(admission.baseline + 1)))
+        })
+    }
+
+    /// Does something to the ledger while holding it, which makes callers take turns. What
+    /// is held is dropped on an error and when someone else wrote to the file, since it may
+    /// then no longer match the file, and the ledger is opened again from the file. The
+    /// action answers none to ask for that.
+    fn with_ledger<T>(
+        &self,
+        action: impl Fn(&mut Option<Live>) -> Result<Option<T>, String>,
+    ) -> Result<T, String> {
         // A panic while the lock was held left the ledger as its last transaction did.
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        // What is held is dropped on an error and when someone else wrote to the file, since
-        // it may then no longer match the file. The ledger is opened again from the file.
         for _ in 0..2 {
             let mut live = match held.live.take() {
                 Some(live) if live.is_in_place(&self.ledger) => Some(live),
                 _ => self.reopen(&held)?,
             };
-            if let Some(ruling) = self.put(&mut live, &origin, plan.as_ref())? {
+            if let Some(done) = action(&mut live)? {
                 held.keep(live);
-                return Ok(ruling);
+                return Ok(done);
             }
         }
         Err("the ledger is being written to by someone else".into())

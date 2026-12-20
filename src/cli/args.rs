@@ -1,7 +1,7 @@
 use super::{DEFAULT_CATALOG, DEFAULT_PLAN};
 use piecemeal::Presence;
 use piecemeal::ledger::Ledger;
-use piecemeal::openshell::interceptor::Mode;
+use piecemeal::openshell::Mode;
 use std::ffi::OsString;
 use std::path::PathBuf;
 

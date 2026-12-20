@@ -38,6 +38,7 @@ fn granted(proposal: Proposal) -> (String, Presence, Vec<Reached>) {
         sandbox,
         presence,
         policy,
+        ..
     } = proposal
     else {
         panic!("expected a grant");
