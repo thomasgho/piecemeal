@@ -1,3 +1,4 @@
+use crate::error::{self, Error, Result};
 use crate::plan::{alike, validate_name};
 use crate::yaml::{self, Text, counted, counted_map};
 use serde::Deserialize;
@@ -92,19 +93,21 @@ pub fn is_plain_address(host: &str) -> bool {
 }
 
 impl Document {
-    fn check(&self) -> Result<(), String> {
+    fn check(&self) -> Result<()> {
         if self.version != 1 {
-            return Err(format!("unsupported catalog version {}", self.version));
+            return error::invalid(format!("unsupported catalog version {}", self.version));
         }
         if self.default.0 != PUBLIC {
-            return Err(format!("default must be {PUBLIC}"));
+            return error::invalid(format!("default must be {PUBLIC}"));
         }
         validate_name(&self.fleet.0)?;
         if self.secret.is_empty() {
-            return Err("the catalog names no secret".into());
+            return error::invalid("the catalog names no secret");
         }
         match self.stores.iter().find(|(_, store)| store.kind.0 != "git") {
-            Some((name, store)) => Err(format!("{name} has the unknown kind {}", store.kind.0)),
+            Some((name, store)) => {
+                error::invalid(format!("{name} has the unknown kind {}", store.kind.0))
+            }
             None => Ok(()),
         }
     }
@@ -123,11 +126,11 @@ impl Document {
 }
 
 /// Takes a node's name, refusing one that could be mistaken for a name already taken.
-fn claim(names: &mut BTreeMap<String, String>, name: &str) -> Result<(), String> {
+fn claim(names: &mut BTreeMap<String, String>, name: &str) -> Result<()> {
     validate_name(name)?;
     match names.insert(alike(name), name.to_string()) {
-        Some(other) if other == name => Err(format!("{name} is listed twice")),
-        Some(other) => Err(format!(
+        Some(other) if other == name => error::invalid(format!("{name} is listed twice")),
+        Some(other) => error::invalid(format!(
             "{other} and {name} differ only in case or punctuation"
         )),
         None => Ok(()),
@@ -144,25 +147,29 @@ fn digest(fleet: &str, places: &BTreeMap<(String, u16), Class>) -> String {
     crate::hex(&digest.finalize())
 }
 
-fn origin(url: &str) -> Result<(String, u16), String> {
+fn origin(url: &str) -> Result<(String, u16)> {
     let (rest, default) = if let Some(rest) = url.strip_prefix("https://") {
         (rest, 443)
     } else if let Some(rest) = url.strip_prefix("http://") {
         (rest, 80)
     } else {
-        return Err(format!("{url} must begin with https:// or http://"));
+        return error::invalid(format!("{url} must begin with https:// or http://"));
     };
     let (host, port) = match rest.rsplit_once(':') {
         None => (rest, default),
         Some((host, port)) => {
             let plain = !port.starts_with('0') && port.bytes().all(|c| c.is_ascii_digit());
             let port = port.parse().ok().filter(|_| plain);
-            (host, port.ok_or(format!("{url} has no valid port"))?)
+            (
+                host,
+                port.ok_or_else(|| Error::invalid(format!("{url} has no valid port")))?,
+            )
         }
     };
-    let host = hostname(host, false).ok_or(format!("{url} must name one host and no path"))?;
+    let host = hostname(host, false)
+        .ok_or_else(|| Error::invalid(format!("{url} must name one host and no path")))?;
     if is_address(&host) && !is_plain_address(&host) {
-        return Err(format!(
+        return error::invalid(format!(
             "{url} must give an address as four decimal numbers"
         ));
     }
@@ -170,7 +177,7 @@ fn origin(url: &str) -> Result<(String, u16), String> {
 }
 
 impl Catalog {
-    pub fn read(input: impl Read) -> Result<Self, String> {
+    pub fn read(input: impl Read) -> Result<Self> {
         let document: Document = yaml::read(input, MAX_INPUT)?;
         document.check()?;
         let fleet = document.fleet.0.clone();
@@ -182,7 +189,7 @@ impl Catalog {
             }
             let (host, port) = origin(&url)?;
             if places.insert((host.clone(), port), class).is_some() {
-                return Err(format!("{host}:{port} is listed twice"));
+                return error::invalid(format!("{host}:{port} is listed twice"));
             }
         }
         let digest = digest(&fleet, &places);
@@ -356,11 +363,11 @@ mod tests {
         ] {
             assert!(RELEASE.contains(old), "{old}");
             let error = Catalog::read(RELEASE.replacen(old, new, 1).as_bytes()).unwrap_err();
-            assert!(error.contains(reason), "{new}: {error}");
+            assert!(error.to_string().contains(reason), "{new}: {error}");
         }
         let empty = "version: 1\nfleet: f\nsecret: {}\ndefault: public\n";
         let error = Catalog::read(empty.as_bytes()).unwrap_err();
-        assert!(error.contains("no secret"), "{error}");
+        assert!(error.to_string().contains("no secret"), "{error}");
         let address = RELEASE.replacen(docs, "https://10.0.5.20", 1);
         let catalog = Catalog::read(address.as_bytes()).unwrap();
         assert_eq!(

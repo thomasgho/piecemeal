@@ -9,6 +9,7 @@ pub mod routes;
 mod sandboxes;
 pub mod wire;
 
+use crate::error;
 use crate::yaml::{self, Text, counted, counted_map};
 use serde::Deserialize;
 use serde::de::{Deserializer, Error, IgnoredAny, MapAccess, Visitor};
@@ -72,7 +73,7 @@ pub struct Adapter {
 
 impl Adapter {
     /// `sandboxes` is the file that says which node each name stands for.
-    pub fn new(gate: Gate, mode: Mode, sandboxes: &Path) -> Result<Self, String> {
+    pub fn new(gate: Gate, mode: Mode, sandboxes: &Path) -> error::Result<Self> {
         Ok(Self {
             gate,
             mode,
@@ -90,7 +91,7 @@ impl Adapter {
 
     /// Decides one operation as a gateway hands it to an interceptor before committing it:
     /// reads it, works out what it would grant and puts that to the gate.
-    pub fn decide(&self, method: &str, operation: &Value) -> Result<Ruling, String> {
+    pub fn decide(&self, method: &str, operation: &Value) -> error::Result<Ruling> {
         let unresolved = |failure| {
             let (Failure::Unresolved(reason) | Failure::Invalid(reason)) = failure;
             Ok(Ruling::Unresolved(reason))
@@ -147,7 +148,7 @@ impl Adapter {
 
     /// Takes in what a gateway reports once it has committed an operation. The revision
     /// that ended a deleted sandbox's grants, if one did.
-    pub fn observe(&self, method: &str, response: &Value) -> Result<Option<usize>, String> {
+    pub fn observe(&self, method: &str, response: &Value) -> error::Result<Option<usize>> {
         let sandboxes = self
             .sandboxes
             .lock()
@@ -297,13 +298,13 @@ impl<'de> Deserialize<'de> for Endpoint {
 }
 
 impl Policy {
-    pub fn read(input: impl Read) -> Result<Self, String> {
+    pub fn read(input: impl Read) -> error::Result<Self> {
         let document: Document = yaml::read(input, MAX_INPUT)?;
         if document.version != 1 {
-            return Err(format!("unsupported policy version {}", document.version));
+            return error::invalid(format!("unsupported policy version {}", document.version));
         }
         if !document.endpoint_settings.is_empty() {
-            return Err("endpoint_settings belongs in a middleware file".into());
+            return error::invalid("endpoint_settings belongs in a middleware file");
         }
         let rules = document.network_policies.into_values();
         Ok(Self {

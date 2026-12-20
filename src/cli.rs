@@ -5,6 +5,7 @@ mod serve;
 use args::{Command, Format, Input, Template};
 use piecemeal::admission::Grant;
 use piecemeal::catalog::{Catalog, PUBLIC};
+use piecemeal::error::{self, Error, Result};
 use piecemeal::ledger::{self, History, Ledger, Replay};
 use piecemeal::openshell::{self, Failure, Policy};
 use piecemeal::{Decision, Kernel, Origin, Outcome, PROTOCOL, Plan, Presence};
@@ -18,7 +19,7 @@ use std::process::ExitCode;
 const DEFAULT_PLAN: &str = "plan.yaml";
 const DEFAULT_CATALOG: &str = "piecemeal.yaml";
 
-pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
+pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     match Command::parse(args)? {
         Command::Check {
             input,
@@ -52,13 +53,13 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
     }
 }
 
-fn print(text: impl AsRef<str>) -> Result<ExitCode, String> {
+fn print(text: impl AsRef<str>) -> Result<ExitCode> {
     writeln!(io::stdout().lock(), "{}", text.as_ref())
-        .map_err(|error| format!("cannot write the result: {error}"))?;
+        .map_err(|error| Error::invalid(format!("cannot write the result: {error}")))?;
     Ok(ExitCode::SUCCESS)
 }
 
-fn doctor() -> Result<ExitCode, String> {
+fn doctor() -> Result<ExitCode> {
     let kernel = Kernel::bundled()?;
     match kernel.probe() {
         Ok(path) => {
@@ -76,7 +77,7 @@ fn doctor() -> Result<ExitCode, String> {
     }
 }
 
-fn init(template: Template) -> Result<ExitCode, String> {
+fn init(template: Template) -> Result<ExitCode> {
     let starter = [(DEFAULT_PLAN, include_str!("../examples/starter.yaml"))];
     let release = [
         (DEFAULT_PLAN, include_str!("../examples/release/plan.yaml")),
@@ -99,12 +100,13 @@ fn init(template: Template) -> Result<ExitCode, String> {
     };
     let present = |name: &str| Path::new(name).symlink_metadata().is_ok();
     if let Some((name, _)) = files.iter().find(|(name, _)| present(name)) {
-        return Err(format!("{name} already exists"));
+        return error::invalid(format!("{name} already exists"));
     }
     for (name, contents) in files {
-        let mut file = File::create_new(name).map_err(|e| format!("{name}: {e}"))?;
+        let mut file =
+            File::create_new(name).map_err(|e| Error::invalid(format!("{name}: {e}")))?;
         file.write_all(contents.as_bytes())
-            .map_err(|e| format!("{name}: {e}"))?;
+            .map_err(|e| Error::invalid(format!("{name}: {e}")))?;
     }
     let names: Vec<_> = files.iter().map(|(name, _)| *name).collect();
     let mut message = format!("Created {}. Run piecemeal check.", names.join(", "));
@@ -117,20 +119,20 @@ fn init(template: Template) -> Result<ExitCode, String> {
     print(message)
 }
 
-fn named<T>(path: &Path, result: Result<T, String>) -> Result<T, String> {
-    result.map_err(|error| format!("{}: {error}", path.display()))
+fn named<T>(path: &Path, result: Result<T>) -> Result<T> {
+    result.map_err(|error| error.within(path.display()))
 }
 
-fn verified(ledger: &Ledger) -> Result<(History, Outcome), String> {
+fn verified(ledger: &Ledger) -> Result<(History, Outcome)> {
     named(&ledger.path, ledger::verified(&Kernel::bundled()?, ledger))
 }
 
-fn read(path: &Path) -> Result<Plan, String> {
+fn read(path: &Path) -> Result<Plan> {
     let plan = if path == Path::new("-") {
         Plan::read(io::stdin().lock())
     } else {
         File::open(path)
-            .map_err(|e| e.to_string())
+            .map_err(Error::invalid)
             .and_then(Plan::read)
     };
     named(path, plan)
@@ -145,7 +147,7 @@ enum Loaded {
     Unresolved,
 }
 
-fn load(input: &Input) -> Result<Loaded, String> {
+fn load(input: &Input) -> Result<Loaded> {
     let (sandbox, presence, policy, catalog) = match input {
         Input::Plan(path) => {
             let name = path.display().to_string();
@@ -158,7 +160,7 @@ fn load(input: &Input) -> Result<Loaded, String> {
             catalog,
         } => (sandbox, *presence, policy, catalog),
     };
-    let open = |path: &Path| File::open(path).map_err(|e| e.to_string());
+    let open = |path: &Path| File::open(path).map_err(Error::invalid);
     let classified = named(catalog, open(catalog).and_then(Catalog::read))?;
     let document = named(policy, open(policy).and_then(Policy::read))?;
     let title = format!("{} as {sandbox}", policy.display());
@@ -169,7 +171,7 @@ fn load(input: &Input) -> Result<Loaded, String> {
             typed: true,
             edges: edges.into_iter().collect(),
         },
-        Err(Failure::Invalid(error)) => return named(policy, Err(error)),
+        Err(Failure::Invalid(error)) => return named(policy, error::invalid(error)),
         Err(Failure::Unresolved(reason)) => {
             eprintln!("piecemeal: {}: unresolved: {reason}", policy.display());
             return Ok(Loaded::Unresolved);
@@ -198,10 +200,10 @@ fn nothing(
     title: &str,
     ledger: Option<&Ledger>,
     format: Format,
-) -> Result<ExitCode, String> {
+) -> Result<ExitCode> {
     let recorded = match ledger {
         None if origin.presence == Presence::New => None,
-        None => return Err(unknown(&origin.subject)),
+        None => return error::invalid(unknown(&origin.subject)),
         Some(ledger) => {
             let (history, _) = verified(ledger)?;
             named(&ledger.path, history.accepts(Some(origin)))?;
@@ -238,7 +240,7 @@ fn verdict(decisions: &[Decision]) -> ExitCode {
     }
 }
 
-fn check(input: &Input, ledger: Option<&Ledger>, format: Format) -> Result<ExitCode, String> {
+fn check(input: &Input, ledger: Option<&Ledger>, format: Format) -> Result<ExitCode> {
     let (plan, name, unlisted) = match load(input)? {
         Loaded::Plan(plan, name, unlisted) => (plan, name, unlisted),
         Loaded::Nothing(origin, title) => return nothing(&origin, &title, ledger, format),
@@ -251,13 +253,13 @@ fn check(input: &Input, ledger: Option<&Ledger>, format: Format) -> Result<ExitC
             // catalog lists more than one policy reaches.
             if let (Input::Plan(path), Some(name)) = (input, plan.unused_endpoint()) {
                 let unused = format!("{name} is a source or sink that no step uses");
-                return named(path, Err(unused));
+                return named(path, error::invalid(unused));
             }
             if let Some(origin) = plan
                 .origin()
                 .filter(|origin| origin.presence != Presence::New)
             {
-                return Err(unknown(&origin.subject));
+                return error::invalid(unknown(&origin.subject));
             }
             (None, kernel.check(&plan)?.decisions)
         }
@@ -284,16 +286,11 @@ fn check(input: &Input, ledger: Option<&Ledger>, format: Format) -> Result<ExitC
     Ok(verdict(&decisions))
 }
 
-fn record(
-    input: &Input,
-    ledger: &Ledger,
-    create: bool,
-    format: Format,
-) -> Result<ExitCode, String> {
+fn record(input: &Input, ledger: &Ledger, create: bool, format: Format) -> Result<ExitCode> {
     let (plan, name, unlisted) = match load(input)? {
         Loaded::Plan(plan, name, unlisted) => (plan, name, unlisted),
         Loaded::Nothing(_, title) if create => {
-            return Err(format!("{title} reaches nothing, so no ledger is started"));
+            return error::invalid(format!("{title} reaches nothing, so no ledger is started"));
         }
         Loaded::Nothing(origin, title) => return nothing(&origin, &title, Some(ledger), format),
         Loaded::Unresolved => return Ok(ExitCode::from(UNRESOLVED)),
@@ -311,11 +308,11 @@ fn record(
                 + &format!("\nHead  {head}")
         }
     })
-    .map_err(|error| format!("the steps were recorded, but {error}"))?;
+    .map_err(|error| Error::invalid(format!("the steps were recorded, but {error}")))?;
     Ok(verdict(&decisions))
 }
 
-fn status(ledger: &Ledger, format: Format) -> Result<ExitCode, String> {
+fn status(ledger: &Ledger, format: Format) -> Result<ExitCode> {
     let (history, outcome) = verified(ledger)?;
     print(match format {
         Format::Json => report::status_json(&history, &outcome),
@@ -323,32 +320,32 @@ fn status(ledger: &Ledger, format: Format) -> Result<ExitCode, String> {
     })
 }
 
-fn explain(revision: usize, ledger: &Ledger, format: Format) -> Result<ExitCode, String> {
+fn explain(revision: usize, ledger: &Ledger, format: Format) -> Result<ExitCode> {
     let (history, _) = verified(ledger)?;
     let file = &ledger.path;
-    let entry = history.entries.get(revision - 1).ok_or(format!(
-        "{}: no revision {revision}, the last is {}",
-        file.display(),
-        history.entries.len()
-    ))?;
+    let missing = || {
+        let last = history.entries.len();
+        Error::invalid(format!("no revision {revision}, the last is {last}")).within(file.display())
+    };
+    let entry = history.entries.get(revision - 1).ok_or_else(missing)?;
     print(match format {
         Format::Json => report::entry_json(revision, entry),
         Format::Text => report::entry_text(revision, file, entry),
     })
 }
 
-fn export(ledger: &Ledger, out: &Path) -> Result<ExitCode, String> {
+fn export(ledger: &Ledger, out: &Path) -> Result<ExitCode> {
     let (history, _) = verified(ledger)?;
     let created = OpenOptions::new()
         .write(true)
         .create_new(true)
         .mode(0o600)
         .open(out);
-    let bundle = named(out, created.map_err(|e| e.to_string()))?;
+    let bundle = named(out, created.map_err(Error::invalid))?;
     let mut writer = BufWriter::new(bundle);
     let written = serde_json::to_writer(&mut writer, &history)
-        .map_err(|e| e.to_string())
-        .and_then(|()| writer.flush().map_err(|e| e.to_string()));
+        .map_err(Error::invalid)
+        .and_then(|()| writer.flush().map_err(Error::invalid));
     if written.is_err() {
         let _ = std::fs::remove_file(out);
     }
@@ -359,11 +356,11 @@ fn export(ledger: &Ledger, out: &Path) -> Result<ExitCode, String> {
         out.display(),
         history.head
     ))
-    .map_err(|error| format!("the bundle was written, but {error}"))
+    .map_err(|error| Error::invalid(format!("the bundle was written, but {error}")))
 }
 
-fn replay(bundle: &Path, head: &str) -> Result<ExitCode, String> {
-    let file = named(bundle, File::open(bundle).map_err(|e| e.to_string()))?;
+fn replay(bundle: &Path, head: &str) -> Result<ExitCode> {
+    let file = named(bundle, File::open(bundle).map_err(Error::invalid))?;
     let history = named(bundle, History::read(file))?;
     let mismatch = if history.head != head {
         Some(format!("the bundle has head {}", history.head))

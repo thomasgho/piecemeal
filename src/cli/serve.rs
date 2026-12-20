@@ -2,6 +2,7 @@ use super::{named, print};
 use piecemeal::Kernel;
 use piecemeal::admission::Gate;
 use piecemeal::catalog::Catalog;
+use piecemeal::error::{Error, Result};
 use piecemeal::openshell::interceptor::{self, Interceptor};
 use piecemeal::openshell::routes;
 use piecemeal::openshell::{Adapter, Mode};
@@ -11,17 +12,17 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 /// The directory that holds the ledger and the socket, open to its owner only.
-fn private_directory(state: &Path) -> Result<PathBuf, String> {
+fn private_directory(state: &Path) -> Result<PathBuf> {
     let made = DirBuilder::new().recursive(true).mode(0o700).create(state);
     let found = made.and_then(|()| state.canonicalize());
-    named(state, found.map_err(|e| e.to_string()))
+    named(state, found.map_err(Error::invalid))
 }
 
 /// A trace holds every policy the gateway was asked to apply.
-fn private_file(path: &Path) -> Result<File, String> {
+fn private_file(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     let opened = options.append(true).create(true).mode(0o600).open(path);
-    named(path, opened.map_err(|e| e.to_string()))
+    named(path, opened.map_err(Error::invalid))
 }
 
 /// What an operator adds to the gateway's configuration: one registration to be asked
@@ -62,8 +63,8 @@ pub(super) fn serve(
     state: &Path,
     mode: Mode,
     trace: Option<&Path>,
-) -> Result<ExitCode, String> {
-    let opened = File::open(config).map_err(|e| e.to_string());
+) -> Result<ExitCode> {
+    let opened = File::open(config).map_err(Error::invalid);
     let catalog = named(config, opened.and_then(Catalog::read))?;
     // A kernel that cannot decide is found now, not by the gateway's first operation.
     let kernel = Kernel::bundled()?;

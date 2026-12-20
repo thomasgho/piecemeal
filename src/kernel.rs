@@ -3,6 +3,7 @@ mod protocol;
 mod session;
 
 use crate::Plan;
+use crate::error::{self, Error, Result};
 use crate::plan::Edge;
 use protocol::Request;
 use serde::{Deserialize, Serialize};
@@ -79,14 +80,14 @@ impl Kernel {
     }
 
     /// The kernel installed beside this command.
-    pub fn bundled() -> Result<Self, String> {
+    pub fn bundled() -> Result<Self> {
         let executable = env::current_exe()
             .and_then(|path| path.canonicalize())
-            .map_err(|error| error.to_string())?;
+            .map_err(Error::kernel)?;
         let root = executable
             .parent()
             .and_then(Path::parent)
-            .ok_or("cannot locate installation directory")?;
+            .ok_or_else(|| Error::kernel("cannot locate installation directory"))?;
         Ok(Self {
             path: root.join("libexec/piecemeal/kernel"),
         })
@@ -95,10 +96,11 @@ impl Kernel {
     /// A build that recorded its kernel's digest starts no other file. The file is read
     /// just before each start, which catches a stale or swapped kernel. It does not help
     /// against someone who can swap the file in that moment or replace this command too.
-    fn verify(&self) -> Result<(), String> {
+    fn verify(&self) -> Result<()> {
         let Some(pinned) = PINNED else { return Ok(()) };
         let path = self.path.display();
-        let unreadable = |error| format!("cannot read {path}: {error}");
+        let unreadable =
+            |error: std::io::Error| Error::kernel(format!("cannot read {path}: {error}"));
         let mut file = File::open(&self.path)
             .map_err(unreadable)?
             .take(MAX_KERNEL + 1);
@@ -115,19 +117,19 @@ impl Kernel {
         }
         match size <= MAX_KERNEL && crate::hex(&digest.finalize()) == pinned {
             true => Ok(()),
-            false => Err(format!(
+            false => error::kernel(format!(
                 "{path} is not the kernel this command was built with"
             )),
         }
     }
 
-    fn run(&self, command: &str, input: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+    fn run(&self, command: &str, input: &[u8], timeout: Duration) -> Result<Vec<u8>> {
         self.verify()?;
         process::run(&self.path, command, input, timeout)
     }
 
     /// Starts a kernel that decides the changes of one fleet as they are sent.
-    pub fn follow(&self, sources: &[String], sinks: &[String]) -> Result<Session, String> {
+    pub fn follow(&self, sources: &[String], sinks: &[String]) -> Result<Session> {
         self.verify()?;
         Session::start(&self.path, sources, sinks)
     }
@@ -138,10 +140,10 @@ impl Kernel {
 
     /// Checks that the program at the kernel's path speaks the protocol and refuses a known
     /// leak.
-    pub fn probe(&self) -> Result<&Path, String> {
+    pub fn probe(&self) -> Result<&Path> {
         let output = self.run("--protocol", &[], process::TIMEOUT)?;
         if output != format!("{PROTOCOL}\n").as_bytes() {
-            return Err(format!("unexpected kernel response, expected {PROTOCOL}"));
+            return error::kernel(format!("unexpected kernel response, expected {PROTOCOL}"));
         }
         let plan = Plan::read(KNOWN_LEAK.as_bytes())?;
         let node = |name: &str| name.to_string();
@@ -150,21 +152,21 @@ impl Kernel {
             Decision::Reject(vec![node("secret"), node("worker"), node("public")]),
         ];
         if self.check(&plan)?.decisions != expected {
-            return Err("the kernel did not reject a known leak".into());
+            return error::kernel("the kernel did not reject a known leak");
         }
         Ok(&self.path)
     }
 
-    pub fn check(&self, plan: &Plan) -> Result<Outcome, String> {
+    pub fn check(&self, plan: &Plan) -> Result<Outcome> {
         match self.replay(plan, &[])? {
             Answer::Decided(outcome) => Ok(outcome),
-            Answer::Diverged { .. } => Err("invalid kernel response".into()),
+            Answer::Diverged { .. } => error::kernel("invalid kernel response"),
         }
     }
 
     /// Decides the plan. The kernel compares its decisions for the first steps with the
     /// ones recorded for them, name by name.
-    pub fn replay(&self, plan: &Plan, recorded: &[Decision]) -> Result<Answer, String> {
+    pub fn replay(&self, plan: &Plan, recorded: &[Decision]) -> Result<Answer> {
         let request = Request::new(plan, recorded)?;
         let steps = u32::try_from(plan.steps.len()).unwrap_or(u32::MAX);
         let timeout = process::TIMEOUT + STEP_ALLOWANCE.saturating_mul(steps);

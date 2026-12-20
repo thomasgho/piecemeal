@@ -1,5 +1,6 @@
 use super::{DEFAULT_CATALOG, DEFAULT_PLAN};
 use piecemeal::Presence;
+use piecemeal::error::{self, Error, Result};
 use piecemeal::ledger::Ledger;
 use piecemeal::openshell::Mode;
 use std::ffi::OsString;
@@ -136,7 +137,7 @@ struct Arguments {
 }
 
 impl Arguments {
-    fn read(mut args: impl Iterator<Item = OsString>) -> Result<Self, String> {
+    fn read(mut args: impl Iterator<Item = OsString>) -> Result<Self> {
         let mut read = Self {
             words: Vec::new(),
             options: Vec::new(),
@@ -149,9 +150,9 @@ impl Arguments {
                 let value = args
                     .next()
                     .filter(|value| !value.as_encoded_bytes().starts_with(b"--"))
-                    .ok_or(format!("{name} needs a value"))?;
+                    .ok_or_else(|| Error::invalid(format!("{name} needs a value")))?;
                 if read.options.iter().any(|(given, _)| *given == name) {
-                    return Err(format!("{name} was given twice"));
+                    return error::invalid(format!("{name} was given twice"));
                 }
                 read.options.push((name, value));
             } else if arg == "--json" && !read.json {
@@ -163,7 +164,7 @@ impl Arguments {
             } else if arg == "-" || !arg.as_encoded_bytes().starts_with(b"-") {
                 read.words.push(arg);
             } else {
-                return Err(UNKNOWN.into());
+                return error::invalid(UNKNOWN);
             }
         }
         read.words.reverse();
@@ -179,20 +180,23 @@ impl Arguments {
         Some(self.options.remove(index).1)
     }
 
-    fn required(&mut self, name: &str) -> Result<PathBuf, String> {
+    fn required(&mut self, name: &str) -> Result<PathBuf> {
         self.option(name)
             .map(PathBuf::from)
-            .ok_or(format!("{name} FILE is required"))
+            .ok_or_else(|| Error::invalid(format!("{name} FILE is required")))
     }
 
-    fn head(&mut self) -> Result<Option<String>, String> {
+    fn head(&mut self) -> Result<Option<String>> {
         match self.option("--expected-head") {
             None => Ok(None),
-            Some(head) => head.into_string().map(Some).map_err(|_| UNKNOWN.into()),
+            Some(head) => head
+                .into_string()
+                .map(Some)
+                .map_err(|_| Error::invalid(UNKNOWN)),
         }
     }
 
-    fn ledger(&mut self) -> Result<Option<Ledger>, String> {
+    fn ledger(&mut self) -> Result<Option<Ledger>> {
         match self.option("--ledger") {
             None => Ok(None),
             Some(file) => Ok(Some(Ledger {
@@ -202,11 +206,12 @@ impl Arguments {
         }
     }
 
-    fn required_ledger(&mut self) -> Result<Ledger, String> {
-        self.ledger()?.ok_or("--ledger FILE is required".into())
+    fn required_ledger(&mut self) -> Result<Ledger> {
+        self.ledger()?
+            .ok_or_else(|| Error::invalid("--ledger FILE is required"))
     }
 
-    fn input(&mut self) -> Result<Input, String> {
+    fn input(&mut self) -> Result<Input> {
         let known = self.option("--sandbox");
         let fresh = self.option("--new-sandbox");
         let policy = self.option("--policy");
@@ -215,7 +220,9 @@ impl Arguments {
             (None, None) => None,
             (Some(name), None) => Some((name, Presence::Known)),
             (None, Some(name)) => Some((name, Presence::New)),
-            (Some(_), Some(_)) => return Err("give --sandbox or --new-sandbox, not both".into()),
+            (Some(_), Some(_)) => {
+                return error::invalid("give --sandbox or --new-sandbox, not both");
+            }
         };
         match (sandbox, policy) {
             (None, None) if catalog.is_none() => Ok(Input::Plan(
@@ -223,12 +230,12 @@ impl Arguments {
                     .map_or_else(|| DEFAULT_PLAN.into(), PathBuf::from),
             )),
             (Some((sandbox, presence)), Some(policy)) => Ok(Input::Policy {
-                sandbox: sandbox.into_string().map_err(|_| UNKNOWN)?,
+                sandbox: sandbox.into_string().map_err(|_| Error::invalid(UNKNOWN))?,
                 presence,
                 policy: policy.into(),
                 catalog: catalog.map_or_else(|| DEFAULT_CATALOG.into(), PathBuf::from),
             }),
-            _ => Err("a sandbox and --policy FILE go together".into()),
+            _ => error::invalid("a sandbox and --policy FILE go together"),
         }
     }
 
@@ -242,7 +249,7 @@ impl Arguments {
 }
 
 impl Command {
-    pub(super) fn parse(args: impl Iterator<Item = OsString>) -> Result<Self, String> {
+    pub(super) fn parse(args: impl Iterator<Item = OsString>) -> Result<Self> {
         let args: Vec<_> = args.collect();
         match args.as_slice() {
             [] => return Ok(Self::Help),
@@ -251,12 +258,12 @@ impl Command {
             _ => {}
         }
         let mut given = Arguments::read(args.into_iter())?;
-        let command = given.word().ok_or(UNKNOWN)?;
+        let command = given.word().ok_or_else(|| Error::invalid(UNKNOWN))?;
         let parsed = match command.to_str() {
             Some("init") => match given.option("--example") {
                 None => Self::Init(Template::Starter),
                 Some(name) if name == "release" => Self::Init(Template::Release),
-                Some(_) => return Err(UNKNOWN.into()),
+                Some(_) => return error::invalid(UNKNOWN),
             },
             Some("doctor") => Self::Doctor,
             Some("check") => Self::Check {
@@ -268,7 +275,7 @@ impl Command {
                 let ledger = given.required_ledger()?;
                 let create = std::mem::take(&mut given.create);
                 if create && ledger.head.is_some() {
-                    return Err("--create starts a ledger, which has no head yet".into());
+                    return error::invalid("--create starts a ledger, which has no head yet");
                 }
                 Self::Record {
                     input: given.input()?,
@@ -288,7 +295,7 @@ impl Command {
                     .and_then(|word| word.to_str())
                     .filter(|word| !word.starts_with(['0', '+']))
                     .and_then(|word| word.parse().ok())
-                    .ok_or("explain needs a revision, counted from 1")?,
+                    .ok_or_else(|| Error::invalid("explain needs a revision, counted from 1"))?,
                 ledger: given.required_ledger()?,
                 format: given.format(),
             },
@@ -301,10 +308,12 @@ impl Command {
                     bundle: given
                         .word()
                         .map(PathBuf::from)
-                        .ok_or("replay needs a FILE")?,
-                    head: given.head()?.ok_or("replay needs --expected-head HEAD")?,
+                        .ok_or_else(|| Error::invalid("replay needs a FILE"))?,
+                    head: given
+                        .head()?
+                        .ok_or_else(|| Error::invalid("replay needs --expected-head HEAD"))?,
                 },
-                _ => return Err(UNKNOWN.into()),
+                _ => return error::invalid(UNKNOWN),
             },
             Some("serve") => Self::Serve {
                 config: given
@@ -317,13 +326,13 @@ impl Command {
                 },
                 trace: given.option("--trace").map(PathBuf::from),
             },
-            _ => return Err(UNKNOWN.into()),
+            _ => return error::invalid(UNKNOWN),
         };
         let flagged = given.json || given.create || given.enforce;
         if given.words.is_empty() && given.options.is_empty() && !flagged {
             Ok(parsed)
         } else {
-            Err(UNKNOWN.into())
+            error::invalid(UNKNOWN)
         }
     }
 }
@@ -333,7 +342,7 @@ mod tests {
     use super::{Command, Format, Input, Ledger, Mode, Presence, Template};
     use std::ffi::OsString;
 
-    fn parse(line: &str) -> Result<Command, String> {
+    fn parse(line: &str) -> super::Result<Command> {
         Command::parse(line.split_whitespace().map(OsString::from))
     }
 

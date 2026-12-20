@@ -2,6 +2,7 @@
 //! sandbox that had it is deleted. The new sandbox is another node, so that it does not
 //! inherit what the old one could have learned, and the old one's grants can be ended.
 
+use crate::error::{self, Error, Result};
 use rusqlite::{Connection, OptionalExtension};
 use std::path::Path;
 
@@ -27,45 +28,39 @@ pub struct Deleted {
     pub node: String,
 }
 
-fn text(error: rusqlite::Error) -> String {
-    error.to_string()
-}
-
 impl Sandboxes {
     /// Opens the record kept in a state directory. While nothing is enforced, operations
     /// that could not be classified go ahead, and the ledger beside this record then knows
     /// less than the fleet does. Such a state is marked and never enforced from.
-    pub fn open(path: &Path, enforcing: bool) -> Result<Self, String> {
-        let connection = Connection::open(path).map_err(text)?;
-        connection.execute_batch(SCHEMA).map_err(text)?;
+    pub fn open(path: &Path, enforcing: bool) -> Result<Self> {
+        let connection = Connection::open(path).map_err(Error::ledger)?;
+        connection.execute_batch(SCHEMA).map_err(Error::ledger)?;
         let marked: i64 = connection
             .query_row("SELECT count(*) FROM advisory", [], |row| row.get(0))
-            .map_err(text)?;
+            .map_err(Error::ledger)?;
         if enforcing && marked > 0 {
-            return Err(
-                "this state was recorded without enforcing, when operations that \
-                        could not be classified went ahead. Enforce from an empty state \
-                        directory"
-                    .into(),
+            return error::ledger(
+                "this state was recorded without enforcing, when operations that could not be \
+                 classified went ahead. Enforce from an empty state directory",
             );
         }
         if !enforcing {
             let mark = "INSERT OR IGNORE INTO advisory (recorded) VALUES (1)";
-            connection.execute(mark, []).map_err(text)?;
+            connection.execute(mark, []).map_err(Error::ledger)?;
         }
         Ok(Self { connection })
     }
 
     /// The node a name stands for now: the name itself for the first sandbox that has it
     /// and `NAME:N` for the Nth.
-    pub fn node(&self, name: &str) -> Result<String, String> {
+    pub fn node(&self, name: &str) -> Result<String> {
         self.connection
             .execute(
                 "INSERT INTO sandbox (name, lifetime, creations) VALUES (?1, 1, 0)
                  ON CONFLICT (name) DO NOTHING",
                 [name],
             )
-            .map_err(text)?;
+            .map_err(Error::ledger)?;
         let lifetime: i64 = self
             .connection
             .query_row(
@@ -73,7 +68,7 @@ impl Sandboxes {
                 [name],
                 |row| row.get(0),
             )
-            .map_err(text)?;
+            .map_err(Error::ledger)?;
         Ok(match lifetime {
             1 => name.to_string(),
             _ => format!("{name}:{lifetime}"),
@@ -82,29 +77,29 @@ impl Sandboxes {
 
     /// Notes that the gateway may go on to create a sandbox under a name. It has not said
     /// yet whether it did, or which one.
-    pub fn creating(&self, name: &str) -> Result<(), String> {
+    pub fn creating(&self, name: &str) -> Result<()> {
         let counted = "UPDATE sandbox SET creations = creations + 1 WHERE name = ?1";
         self.connection
             .execute(counted, [name])
             .map(drop)
-            .map_err(text)
+            .map_err(Error::ledger)
     }
 
     /// Notes the id the gateway gave the sandbox it created under a name.
-    pub fn bind(&self, name: &str, id: &str) -> Result<(), String> {
+    pub fn bind(&self, name: &str, id: &str) -> Result<()> {
         self.node(name)?;
         let bound = "UPDATE sandbox SET id = ?2, bound_at = creations WHERE name = ?1";
         self.connection
             .execute(bound, [name, id])
             .map(drop)
-            .map_err(text)
+            .map_err(Error::ledger)
     }
 
     /// The sandbox with this id, if its name still stands for it and for nothing else: no
     /// creation under the name was asked about since the gateway reported this one. A
     /// later creation may be of the sandbox that takes the name over, and its grants went
     /// to the same node.
-    pub fn deleted(&self, id: &str) -> Result<Option<Deleted>, String> {
+    pub fn deleted(&self, id: &str) -> Result<Option<Deleted>> {
         let found: Option<String> = self
             .connection
             .query_row(
@@ -113,20 +108,20 @@ impl Sandboxes {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(text)?;
+            .map_err(Error::ledger)?;
         let Some(name) = found else { return Ok(None) };
         let node = self.node(&name)?;
         Ok(Some(Deleted { name, node }))
     }
 
     /// Ends the lifetime a name stands for, so that the next sandbox under it is a new node.
-    pub fn retire(&self, name: &str) -> Result<(), String> {
+    pub fn retire(&self, name: &str) -> Result<()> {
         let next = "UPDATE sandbox SET lifetime = lifetime + 1, id = NULL, bound_at = NULL
                     WHERE name = ?1";
         self.connection
             .execute(next, [name])
             .map(drop)
-            .map_err(text)
+            .map_err(Error::ledger)
     }
 }
 

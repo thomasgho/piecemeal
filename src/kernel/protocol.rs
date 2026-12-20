@@ -1,4 +1,5 @@
 use super::{Answer, Decision, Outcome, PROTOCOL};
+use crate::error::{self, Error, Result};
 use crate::plan::{Change, Plan, validate_name};
 use std::collections::BTreeSet;
 
@@ -42,11 +43,7 @@ pub(super) fn read_decision(words: &[&str]) -> Option<Decision> {
 
 /// A route runs from a source to a sink, reaches no other sink and repeats no node. The
 /// kernel is proved to answer so. This catches a program that is not the kernel.
-pub(super) fn check_route(
-    sources: &[String],
-    sinks: &[String],
-    witness: &[String],
-) -> Result<(), String> {
+pub(super) fn check_route(sources: &[String], sinks: &[String], witness: &[String]) -> Result<()> {
     let distinct: BTreeSet<_> = witness.iter().collect();
     match witness {
         [first, between @ .., last]
@@ -57,14 +54,14 @@ pub(super) fn check_route(
         {
             Ok(())
         }
-        _ => Err("invalid kernel witness".into()),
+        _ => error::kernel("invalid kernel witness"),
     }
 }
 
 impl<'a> Request<'a> {
-    pub(super) fn new(plan: &'a Plan, recorded: &'a [Decision]) -> Result<Self, String> {
+    pub(super) fn new(plan: &'a Plan, recorded: &'a [Decision]) -> Result<Self> {
         if recorded.len() > plan.steps.len() {
-            return Err("more decisions than steps".into());
+            return error::kernel("more decisions than steps");
         }
         // A word ends at a space and a line at a newline, so a name holding either would be
         // read as something else. Names from a ledger or a bundle arrive here unchecked.
@@ -100,15 +97,15 @@ impl<'a> Request<'a> {
         self.text.as_bytes()
     }
 
-    pub(super) fn decode(&self, output: &[u8]) -> Result<Answer, String> {
-        let invalid = || "invalid kernel response".to_string();
+    pub(super) fn decode(&self, output: &[u8]) -> Result<Answer> {
+        let invalid = || Error::kernel("invalid kernel response");
         let output = std::str::from_utf8(output).map_err(|_| invalid())?;
         // The kernel repeats the request as it understood it. Anything but the bytes that
         // were sent means the two sides read the plan differently.
         let answer = output
             .strip_prefix(self.text.as_str())
             .and_then(|rest| rest.strip_prefix('\n'))
-            .ok_or("the kernel understood the request differently")?;
+            .ok_or_else(|| Error::kernel("the kernel understood the request differently"))?;
         let lines: Vec<Vec<&str>> = answer
             .strip_suffix('\n')
             .ok_or_else(invalid)?
@@ -149,7 +146,7 @@ impl<'a> Request<'a> {
         Ok(answer)
     }
 
-    fn validate(&self, answer: &Answer) -> Result<(), String> {
+    fn validate(&self, answer: &Answer) -> Result<()> {
         let empty = Outcome::default();
         let (decisions, state) = match answer {
             Answer::Decided(outcome) => (outcome.decisions.as_slice(), outcome),
@@ -159,7 +156,7 @@ impl<'a> Request<'a> {
                     .and_then(|index| self.recorded.get(index));
                 match recorded {
                     Some(recorded) if recorded != decision => {}
-                    _ => return Err("invalid kernel response".into()),
+                    _ => return error::kernel("invalid kernel response"),
                 }
                 (std::slice::from_ref(decision), &empty)
             }
@@ -174,7 +171,7 @@ impl<'a> Request<'a> {
             .chain(reported)
             .find(|name| !nodes.contains(name.as_str()))
         {
-            return Err(format!("unknown kernel node {unknown:?}"));
+            return error::kernel(format!("unknown kernel node {unknown:?}"));
         }
         for decision in decisions {
             if let Decision::Reject(witness) = decision {

@@ -1,4 +1,5 @@
 use crate::catalog::{Catalog, PUBLIC};
+use crate::error::{self, Result};
 use crate::kernel::{Decision, Kernel};
 use crate::ledger::Live;
 use crate::plan::{Change, Edge, Origin, Plan, Presence, alike, validate_name};
@@ -20,7 +21,7 @@ pub struct Grant {
 impl Grant {
     /// The plan that adds the edges to those in force, or none if there are none. The
     /// subject joins the nodes the catalog names and must not be mistaken for one.
-    pub fn plan(&self, catalog: &Catalog) -> Result<(Origin, Option<Plan>), String> {
+    pub fn plan(&self, catalog: &Catalog) -> Result<(Origin, Option<Plan>)> {
         let sources = catalog.sources();
         let mut sinks = catalog.sinks();
         sinks.push(PUBLIC.to_string());
@@ -33,7 +34,7 @@ impl Grant {
             false => *name == subject,
         };
         if let Some(other) = sources.iter().chain(&sinks).chain(&nodes).find(same) {
-            return Err(format!(
+            return error::ledger(format!(
                 "{subject} is too close to {other}, which the catalog names"
             ));
         }
@@ -115,7 +116,7 @@ impl Gate {
 
     /// Opens the ledger and has the kernel decide its history again. The number of entries
     /// it holds, or none if it has not been started.
-    pub fn open(&self) -> Result<Option<usize>, String> {
+    pub fn open(&self) -> Result<Option<usize>> {
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         let live = self.reopen(&held)?;
         let entries = live.as_ref().map(|live| live.history().entries.len());
@@ -124,14 +125,14 @@ impl Gate {
     }
 
     /// Opens the ledger from its file, which must still hold what it held here before.
-    fn reopen(&self, held: &Held) -> Result<Option<Live>, String> {
+    fn reopen(&self, held: &Held) -> Result<Option<Live>> {
         let live = Live::open(&self.kernel, &self.ledger)?;
         let Some((entries, head)) = &held.seen else {
             return Ok(live);
         };
         match &live {
             Some(live) if live.holds(*entries, head)? => {}
-            _ => return Err("the ledger no longer holds what was recorded to it".into()),
+            _ => return error::ledger("the ledger no longer holds what was recorded to it"),
         }
         Ok(live)
     }
@@ -142,10 +143,10 @@ impl Gate {
     /// The grant is recorded when it is approved here, though whoever asked may not go on
     /// to make it. The ledger then holds a grant that is not in force, which can only
     /// reject more.
-    pub fn decide(&self, grant: &Grant) -> Result<Ruling, String> {
+    pub fn decide(&self, grant: &Grant) -> Result<Ruling> {
         let (origin, plan) = match grant.plan(&self.catalog) {
             Ok(planned) => planned,
-            Err(reason) => return Ok(Ruling::Unresolved(reason)),
+            Err(reason) => return Ok(Ruling::Unresolved(reason.to_string())),
         };
         self.with_ledger(|live| self.put(live, &origin, plan.as_ref()))
     }
@@ -155,7 +156,7 @@ impl Gate {
     /// it, or none if no edge of the subject was in force.
     ///
     /// What the subject could have learned, and passed on, stays as it was.
-    pub fn retire(&self, subject: &str) -> Result<Option<usize>, String> {
+    pub fn retire(&self, subject: &str) -> Result<Option<usize>> {
         self.with_ledger(|live| {
             let Some(live) = live else {
                 return Ok(Some(None));
@@ -186,10 +187,7 @@ impl Gate {
     /// is held is dropped on an error and when someone else wrote to the file, since it may
     /// then no longer match the file, and the ledger is opened again from the file. The
     /// action answers none to ask for that.
-    fn with_ledger<T>(
-        &self,
-        action: impl Fn(&mut Option<Live>) -> Result<Option<T>, String>,
-    ) -> Result<T, String> {
+    fn with_ledger<T>(&self, action: impl Fn(&mut Option<Live>) -> Result<Option<T>>) -> Result<T> {
         // A panic while the lock was held left the ledger as its last transaction did.
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
         for _ in 0..2 {
@@ -202,7 +200,7 @@ impl Gate {
                 return Ok(done);
             }
         }
-        Err("the ledger is being written to by someone else".into())
+        error::ledger("the ledger is being written to by someone else")
     }
 
     /// Puts a planned grant to the open ledger, starting the ledger if there is none. None
@@ -212,18 +210,18 @@ impl Gate {
         live: &mut Option<Live>,
         origin: &Origin,
         plan: Option<&Plan>,
-    ) -> Result<Option<Ruling>, String> {
+    ) -> Result<Option<Ruling>> {
         // A ledger that was not started holds nothing.
         let accepted = match live.as_ref() {
             Some(live) => live.history().accepts(Some(origin)),
-            None if origin.presence == Presence::Known => Err(format!(
+            None if origin.presence == Presence::Known => error::ledger(format!(
                 "{} is not in the ledger, so it is new",
                 origin.subject
             )),
             None => Ok(()),
         };
         if let Err(reason) = accepted {
-            return Ok(Some(Ruling::Unresolved(reason)));
+            return Ok(Some(Ruling::Unresolved(reason.to_string())));
         }
         let Some(plan) = plan else {
             return Ok(Some(Ruling::Unaffected));
@@ -255,7 +253,7 @@ impl Gate {
                 newly_exposed,
             })),
             Some(Decision::Reject(route)) => Ok(Some(Ruling::Rejected { revision, route })),
-            None => Err("the kernel decided nothing".into()),
+            None => error::ledger("the kernel decided nothing"),
         }
     }
 }

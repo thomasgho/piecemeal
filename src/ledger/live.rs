@@ -1,9 +1,8 @@
 //! A ledger held open by the process that writes to it, with a kernel that has followed its
 //! history. A decision then costs one step and not a replay of everything before it.
 
-use super::{
-    Admission, Entry, History, connect, create_private, initialize, json, load, store, text,
-};
+use super::{Admission, Entry, History, connect, create_private, initialize, json, load, store};
+use crate::error::{self, Error, Result};
 use crate::kernel::{Kernel, Session};
 use crate::plan::{Edge, Plan};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
@@ -22,7 +21,7 @@ pub struct Live {
 impl Live {
     /// Opens the ledger at a path, if there is one. The kernel decides every recorded change
     /// again, and must decide each as it was recorded.
-    pub fn open(kernel: &Kernel, path: &Path) -> Result<Option<Self>, String> {
+    pub fn open(kernel: &Kernel, path: &Path) -> Result<Option<Self>> {
         if !path.exists() {
             return Ok(None);
         }
@@ -42,29 +41,29 @@ impl Live {
 
     /// Starts a ledger for the fleet and the catalog of a plan, or opens the one another
     /// process started in the meantime.
-    pub fn create(kernel: &Kernel, path: &Path, plan: &Plan) -> Result<Self, String> {
+    pub fn create(kernel: &Kernel, path: &Path, plan: &Plan) -> Result<Self> {
         create_private(path)?;
         let mut connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(text)?;
+            .map_err(Error::ledger)?;
         let history = match load(&transaction)? {
             Some(history) => history,
             None => initialize(&transaction, plan)?,
         };
-        transaction.commit().map_err(text)?;
+        transaction.commit().map_err(Error::ledger)?;
         Self::follow(kernel, connection, history)
     }
 
-    fn follow(kernel: &Kernel, connection: Connection, history: History) -> Result<Self, String> {
+    fn follow(kernel: &Kernel, connection: Connection, history: History) -> Result<Self> {
         if let Some(reason) = history.unreadable()? {
-            return Err(reason);
+            return error::ledger(reason);
         }
         let mut session = kernel.follow(&history.sources, &history.sinks)?;
         for (index, entry) in history.entries.iter().enumerate() {
             let decision = session.decide(&entry.change)?;
             if decision != entry.decision {
-                return Err(format!(
+                return error::ledger(format!(
                     "revision {} was recorded as {} and replays as {}",
                     index + 1,
                     json(&entry.decision)?,
@@ -72,8 +71,10 @@ impl Live {
                 ));
             }
         }
-        let path = connection.path().ok_or("the ledger has no file")?;
-        let file = fs::metadata(path).map_err(text)?;
+        let path = connection
+            .path()
+            .ok_or_else(|| Error::ledger("the ledger has no file"))?;
+        let file = fs::metadata(path).map_err(Error::ledger)?;
         Ok(Self {
             file: (file.dev(), file.ino()),
             connection,
@@ -87,7 +88,7 @@ impl Live {
     }
 
     /// Whether the ledger had this head once it held this many entries.
-    pub fn holds(&self, entries: usize, head: &str) -> Result<bool, String> {
+    pub fn holds(&self, entries: usize, head: &str) -> Result<bool> {
         if entries == 0 {
             return Ok(self.history.genesis()? == head);
         }
@@ -99,22 +100,22 @@ impl Live {
                 |row| row.get(0),
             )
             .optional()
-            .map_err(text)?;
+            .map_err(Error::ledger)?;
         Ok(stored.as_deref() == Some(head))
     }
 
     /// The edges in force.
-    pub fn grants(&mut self) -> Result<Vec<Edge>, String> {
+    pub fn grants(&mut self) -> Result<Vec<Edge>> {
         Ok(self.session.state()?.0)
     }
 
     /// Whether every one of the edges is already in force.
-    pub fn granted(&mut self, edges: &[Edge]) -> Result<bool, String> {
+    pub fn granted(&mut self, edges: &[Edge]) -> Result<bool> {
         self.session.granted(edges)
     }
 
     /// The number of entries in the file and the head of the last.
-    fn stored(transaction: &Connection) -> Result<(i64, Option<String>), String> {
+    fn stored(transaction: &Connection) -> Result<(i64, Option<String>)> {
         let last = "SELECT head FROM entry ORDER BY revision DESC LIMIT 1";
         transaction
             .query_row(
@@ -122,7 +123,7 @@ impl Live {
                 [],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
-            .map_err(text)
+            .map_err(Error::ledger)
     }
 
     /// Decides the plan's steps after the recorded entries and records them, all or none.
@@ -130,12 +131,12 @@ impl Live {
     ///
     /// After an error, or none, the ledger no longer matches its file and must be opened
     /// again.
-    pub fn record(&mut self, plan: &Plan) -> Result<Option<Admission>, String> {
+    pub fn record(&mut self, plan: &Plan) -> Result<Option<Admission>> {
         // The write lock is held while the kernel decides, so writers queue behind one another.
         let transaction = self
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(text)?;
+            .map_err(Error::ledger)?;
         let baseline = self.history.entries.len();
         let last = (baseline > 0).then(|| self.history.head.clone());
         if Self::stored(&transaction)? != (baseline as i64, last) {
@@ -152,7 +153,7 @@ impl Live {
             store(&transaction, &mut self.history, entry)?;
             decisions.push(decision);
         }
-        transaction.commit().map_err(text)?;
+        transaction.commit().map_err(Error::ledger)?;
         Ok(Some(Admission {
             baseline,
             decisions,

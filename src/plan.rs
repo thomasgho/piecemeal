@@ -1,3 +1,4 @@
+use crate::error::{self, Result};
 use crate::yaml::{self, counted};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -100,7 +101,7 @@ impl Plan {
         })
     }
 
-    pub fn read(input: impl Read) -> Result<Self, String> {
+    pub fn read(input: impl Read) -> Result<Self> {
         yaml::read::<Document>(input, MAX_INPUT)?.validate()
     }
 
@@ -112,7 +113,7 @@ impl Plan {
         nodes: Vec<String>,
         change: Change,
         origin: Origin,
-    ) -> Result<Self, String> {
+    ) -> Result<Self> {
         let step = match change {
             Change::Add(add) => Step {
                 add,
@@ -137,12 +138,12 @@ impl Plan {
 }
 
 impl Document {
-    fn validate(self) -> Result<Plan, String> {
+    fn validate(self) -> Result<Plan> {
         if self.version != 1 {
-            return Err(format!("unsupported plan version {}", self.version));
+            return error::invalid(format!("unsupported plan version {}", self.version));
         }
         if self.sources.is_empty() || self.sinks.is_empty() || self.steps.is_empty() {
-            return Err("sources, sinks and steps must all be nonempty".into());
+            return error::invalid("sources, sinks and steps must all be nonempty");
         }
         // A name used in a step must be declared, so that a misspelling is an error and not
         // a new node that happens to break a route.
@@ -151,10 +152,10 @@ impl Document {
         for name in self.sources.iter().chain(&self.sinks).chain(&self.nodes) {
             validate_name(name)?;
             if !declared.insert(name.as_str()) {
-                return Err(format!("{name} is declared twice"));
+                return error::invalid(format!("{name} is declared twice"));
             }
             if let Some(other) = folded.insert(alike(name), name) {
-                return Err(format!(
+                return error::invalid(format!(
                     "{other} and {name} differ only in case or punctuation"
                 ));
             }
@@ -164,7 +165,7 @@ impl Document {
         for (index, step) in self.steps.into_iter().enumerate() {
             let change = step
                 .validate(&declared)
-                .map_err(|error| format!("step {}: {error}", index + 1))?;
+                .map_err(|error| error.within(format!("step {}", index + 1)))?;
             steps.push(change);
         }
         Ok(Plan {
@@ -177,17 +178,19 @@ impl Document {
 }
 
 impl Step {
-    fn validate(self, declared: &BTreeSet<&str>) -> Result<Change, String> {
+    fn validate(self, declared: &BTreeSet<&str>) -> Result<Change> {
         for name in self.add.iter().chain(&self.remove).flatten() {
             validate_name(name)?;
             if !declared.contains(name.as_str()) {
-                return Err(format!("{name} is not a source, a sink or a declared node"));
+                return error::invalid(format!(
+                    "{name} is not a source, a sink or a declared node"
+                ));
             }
         }
         match (self.add.is_empty(), self.remove.is_empty()) {
             (false, true) => Ok(Change::Add(self.add)),
             (true, false) => Ok(Change::Remove(self.remove)),
-            _ => Err("specify either add or remove with at least one edge".into()),
+            _ => error::invalid("specify either add or remove with at least one edge"),
         }
     }
 }
@@ -199,16 +202,16 @@ pub(crate) fn alike(name: &str) -> String {
     kept.map(|c| c.to_ascii_lowercase()).collect()
 }
 
-pub(crate) fn validate_name(name: &str) -> Result<(), String> {
+pub(crate) fn validate_name(name: &str) -> Result<()> {
     if name.len() > MAX_NAME {
-        return Err(format!("node name exceeds {MAX_NAME} bytes"));
+        return error::invalid(format!("node name exceeds {MAX_NAME} bytes"));
     }
     if name.is_empty()
         || !name
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || b"_-.:/".contains(&c))
     {
-        return Err(format!("invalid node name: {name:?}"));
+        return error::invalid(format!("invalid node name: {name:?}"));
     }
     Ok(())
 }

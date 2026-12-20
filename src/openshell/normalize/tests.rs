@@ -25,7 +25,9 @@ fn plan(
         typed: true,
         edges: edges(catalog, sandbox, policy)?.into_iter().collect(),
     };
-    grant.plan(catalog).map_err(Failure::Invalid)
+    grant
+        .plan(catalog)
+        .map_err(|error| Failure::Invalid(error.to_string()))
 }
 
 fn policy(endpoints: &str) -> Policy {
@@ -293,7 +295,7 @@ fn a_policy_openshell_would_not_read_is_refused() {
         (long, "exceeds 300 bytes"),
     ] {
         let error = Policy::read(text.as_bytes()).unwrap_err();
-        assert!(error.contains(reason), "{text}: {error}");
+        assert!(error.to_string().contains(reason), "{text}: {error}");
     }
 }
 

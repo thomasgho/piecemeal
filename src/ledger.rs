@@ -1,5 +1,6 @@
 mod live;
 
+use crate::error::{self, Error, Result};
 use crate::kernel::{Answer, Decision, Kernel, Outcome, PROTOCOL};
 use crate::plan::{Change, Origin, Plan, Presence, alike};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
@@ -85,9 +86,9 @@ pub struct Ledger {
 }
 
 impl Ledger {
-    fn expect(&self, history: &History) -> Result<(), String> {
+    fn expect(&self, history: &History) -> Result<()> {
         match &self.head {
-            Some(expected) if *expected != history.head => Err(format!(
+            Some(expected) if *expected != history.head => error::ledger(format!(
                 "the ledger has head {}, not the expected one",
                 history.head
             )),
@@ -101,12 +102,8 @@ pub enum Replay {
     Diverged(String),
 }
 
-fn text(error: impl ToString) -> String {
-    error.to_string()
-}
-
-fn json(value: &impl Serialize) -> Result<String, String> {
-    serde_json::to_string(value).map_err(text)
+fn json(value: &impl Serialize) -> Result<String> {
+    serde_json::to_string(value).map_err(Error::ledger)
 }
 
 // Each part ends in a newline. Compact JSON holds none, so the parts cannot run together.
@@ -120,7 +117,7 @@ fn link(previous: &str, parts: [&str; 2]) -> String {
 }
 
 impl History {
-    fn start(plan: &Plan) -> Result<Self, String> {
+    fn start(plan: &Plan) -> Result<Self> {
         let mut history = Self {
             version: FORMAT,
             protocol: PROTOCOL.into(),
@@ -134,19 +131,19 @@ impl History {
         Ok(history)
     }
 
-    pub fn read(input: impl Read) -> Result<Self, String> {
+    pub fn read(input: impl Read) -> Result<Self> {
         let mut data = Vec::new();
         input
             .take(MAX_BUNDLE + 1)
             .read_to_end(&mut data)
-            .map_err(text)?;
+            .map_err(Error::ledger)?;
         if data.len() > MAX_BUNDLE as usize {
-            return Err("bundle exceeds 64 MiB".into());
+            return error::invalid("bundle exceeds 64 MiB");
         }
-        serde_json::from_slice(&data).map_err(text)
+        serde_json::from_slice(&data).map_err(Error::ledger)
     }
 
-    fn genesis(&self) -> Result<String, String> {
+    fn genesis(&self) -> Result<String> {
         let fleet = link(&self.protocol, [&json(&self.sources)?, &json(&self.sinks)?]);
         Ok(match &self.catalog {
             None => fleet,
@@ -155,7 +152,7 @@ impl History {
     }
 
     /// Refuses a name that differs only in case or punctuation from one the ledger holds.
-    fn distinct<'a>(&self, names: impl Iterator<Item = &'a str>) -> Result<(), String> {
+    fn distinct<'a>(&self, names: impl Iterator<Item = &'a str>) -> Result<()> {
         let recorded = self.entries.iter().flat_map(|entry| {
             let (Change::Add(edges) | Change::Remove(edges)) = &entry.change;
             edges.iter().flatten()
@@ -169,7 +166,7 @@ impl History {
         for name in names {
             match known.get(&alike(name)) {
                 Some(other) if !held.contains(name) => {
-                    return Err(format!(
+                    return error::invalid(format!(
                         "{name} differs only in case or punctuation from {other}, which the \
                          ledger holds"
                     ));
@@ -195,15 +192,17 @@ impl History {
     /// Whether the history can be continued from there. What a destination is must not
     /// change under a history, and a node is the one it was when first recorded, so a
     /// misspelt name must not pass for a new one.
-    pub fn accepts(&self, origin: Option<&Origin>) -> Result<(), String> {
+    pub fn accepts(&self, origin: Option<&Origin>) -> Result<()> {
         let origin = match (origin, &self.catalog) {
             (None, None) => return Ok(()),
             (Some(origin), Some(catalog)) if origin.catalog == *catalog => origin,
-            (Some(_), Some(_)) => return Err("the ledger was started with another catalog".into()),
-            (Some(_), None) => return Err("the ledger was started without a catalog".into()),
+            (Some(_), Some(_)) => {
+                return error::invalid("the ledger was started with another catalog");
+            }
+            (Some(_), None) => return error::invalid("the ledger was started without a catalog"),
             (None, Some(_)) => {
-                return Err(
-                    "the ledger was started with a catalog and continues from policies".into(),
+                return error::invalid(
+                    "the ledger was started with a catalog and continues from policies",
                 );
             }
         };
@@ -218,21 +217,21 @@ impl History {
                 && edges.iter().flatten().any(|name| name == subject)
         });
         match (origin.presence, held) {
-            (Presence::New, true) => Err(format!(
+            (Presence::New, true) => error::invalid(format!(
                 "{subject} is already in the ledger, so it is not new"
             )),
             (Presence::Known, false) => {
-                Err(format!("{subject} is not in the ledger, so it is new"))
+                error::invalid(format!("{subject} is not in the ledger, so it is new"))
             }
             _ => Ok(()),
         }
     }
 
-    fn next(head: &str, entry: &Entry) -> Result<String, String> {
+    fn next(head: &str, entry: &Entry) -> Result<String> {
         Ok(link(head, [&json(&entry.change)?, &json(&entry.decision)?]))
     }
 
-    fn push(&mut self, entry: Entry) -> Result<(), String> {
+    fn push(&mut self, entry: Entry) -> Result<()> {
         self.head = Self::next(&self.head, &entry)?;
         self.entries.push(entry);
         Ok(())
@@ -242,7 +241,7 @@ impl History {
     /// again, so a recorded decision the kernel would not make now is reported.
     /// Why the history cannot be replayed at all, if so: a format this version does not
     /// read, or entries that do not chain to the head it states.
-    fn unreadable(&self) -> Result<Option<String>, String> {
+    fn unreadable(&self) -> Result<Option<String>> {
         if self.version != FORMAT || self.protocol != PROTOCOL {
             let found = format!("format {} for {:?}", self.version, self.protocol);
             return Ok(Some(format!("unsupported {found}")));
@@ -255,7 +254,7 @@ impl History {
             .then(|| format!("the entries chain to head {head}, not {}", self.head)))
     }
 
-    fn decide(&self, kernel: &Kernel, steps: &[Change]) -> Result<Replay, String> {
+    fn decide(&self, kernel: &Kernel, steps: &[Change]) -> Result<Replay> {
         if let Some(reason) = self.unreadable()? {
             return Ok(Replay::Diverged(reason));
         }
@@ -267,7 +266,7 @@ impl History {
             origin: None,
         };
         if plan.steps.is_empty() {
-            return Err("the history holds no entries".into());
+            return error::ledger("the history holds no entries");
         }
         let recorded: Vec<_> = self
             .entries
@@ -286,13 +285,13 @@ impl History {
         }
     }
 
-    pub fn replay(&self, kernel: &Kernel) -> Result<Replay, String> {
+    pub fn replay(&self, kernel: &Kernel) -> Result<Replay> {
         self.decide(kernel, &[])
     }
 
     /// Whether the plan continues this history: the same fleet, the same catalog and no
     /// name that could be mistaken for a recorded one.
-    fn admissible(&self, plan: &Plan) -> Result<(), String> {
+    fn admissible(&self, plan: &Plan) -> Result<()> {
         self.accepts(plan.origin.as_ref())?;
         let endpoints = |nodes: &[String]| {
             let mut sorted = nodes.to_vec();
@@ -302,7 +301,7 @@ impl History {
         if endpoints(&plan.sources) != endpoints(&self.sources)
             || endpoints(&plan.sinks) != endpoints(&self.sinks)
         {
-            return Err("the plan and the ledger name different sources or sinks".into());
+            return error::invalid("the plan and the ledger name different sources or sinks");
         }
         // A plan written by hand declares its own nodes, so it could spell a recorded name
         // another way. A plan made from a grant names its subject and the catalog's nodes.
@@ -312,50 +311,54 @@ impl History {
         }
     }
 
-    fn admit(&self, kernel: &Kernel, plan: &Plan) -> Result<Vec<Decision>, String> {
+    fn admit(&self, kernel: &Kernel, plan: &Plan) -> Result<Vec<Decision>> {
         self.admissible(plan)?;
         match self.decide(kernel, &plan.steps)? {
             Replay::Consistent(outcome) => Ok(outcome.decisions),
-            Replay::Diverged(reason) => Err(format!("the ledger does not replay: {reason}")),
+            Replay::Diverged(reason) => {
+                error::ledger(format!("the ledger does not replay: {reason}"))
+            }
         }
     }
 }
 
-fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, String> {
+fn connect(path: &Path, flags: OpenFlags) -> Result<Connection> {
     // SQLite gives an empty name, ":memory:" and "file:" names meanings of their own.
     if path.as_os_str().is_empty() {
-        return Err("the ledger needs a file name".into());
+        return error::invalid("the ledger needs a file name");
     }
-    let path = std::path::absolute(path).map_err(text)?;
-    let connection = Connection::open_with_flags(path, flags).map_err(text)?;
-    connection.busy_timeout(WRITER_WAIT).map_err(text)?;
+    let path = std::path::absolute(path).map_err(Error::ledger)?;
+    let connection = Connection::open_with_flags(path, flags).map_err(Error::ledger)?;
+    connection
+        .busy_timeout(WRITER_WAIT)
+        .map_err(Error::ledger)?;
     Ok(connection)
 }
 
 /// Reads the history, or nothing from a database that has not been set up.
 /// Whether the file holds a ledger. A file that holds something else is refused.
-fn is_ledger(connection: &Connection) -> Result<bool, String> {
+fn is_ledger(connection: &Connection) -> Result<bool> {
     let pragma = |name: &str| {
         connection
             .query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0))
-            .map_err(text)
+            .map_err(Error::ledger)
     };
     let tables: i64 = connection
         .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
-        .map_err(text)?;
+        .map_err(Error::ledger)?;
     let identity = (pragma("application_id")?, pragma("user_version")?);
     if identity == (0, 0) && tables == 0 {
         return Ok(false);
     }
     if identity != (APPLICATION_ID, i64::from(FORMAT)) {
-        return Err("not a ledger this version can read".into());
+        return error::ledger("not a ledger this version can read");
     }
     Ok(true)
 }
 
 /// Refuses a ledger whose tables or triggers are not exactly the ones a ledger is made
 /// with. A dropped trigger would let an entry be rewritten.
-fn check_schema(connection: &Connection) -> Result<(), String> {
+fn check_schema(connection: &Connection) -> Result<()> {
     let objects: Vec<(String, Option<String>)> = connection
         .prepare("SELECT name, sql FROM sqlite_schema")
         .and_then(|mut statement| {
@@ -363,7 +366,7 @@ fn check_schema(connection: &Connection) -> Result<(), String> {
                 .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?
                 .collect()
         })
-        .map_err(text)?;
+        .map_err(Error::ledger)?;
     // SQLite keeps the "sqlite_" prefix for its own tables, such as statistics.
     let mut schema: Vec<String> = objects
         .into_iter()
@@ -374,25 +377,25 @@ fn check_schema(connection: &Connection) -> Result<(), String> {
     let mut expected = SCHEMA.map(String::from);
     expected.sort();
     if schema != expected {
-        return Err("the ledger's tables or triggers were changed".into());
+        return error::ledger("the ledger's tables or triggers were changed");
     }
     Ok(())
 }
 
 /// The history a ledger was started with, before any entry.
-fn fleet(connection: &Connection) -> Result<History, String> {
+fn fleet(connection: &Connection) -> Result<History> {
     let (protocol, sources, sinks, catalog): (String, String, String, Option<String>) = connection
         .query_row(
             "SELECT protocol, sources, sinks, catalog FROM fleet",
             [],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
         )
-        .map_err(text)?;
+        .map_err(Error::ledger)?;
     let mut history = History {
         version: FORMAT,
         protocol,
-        sources: serde_json::from_str(&sources).map_err(text)?,
-        sinks: serde_json::from_str(&sinks).map_err(text)?,
+        sources: serde_json::from_str(&sources).map_err(Error::ledger)?,
+        sinks: serde_json::from_str(&sinks).map_err(Error::ledger)?,
         catalog,
         entries: Vec::new(),
         head: String::new(),
@@ -402,7 +405,7 @@ fn fleet(connection: &Connection) -> Result<History, String> {
 }
 
 /// Reads a ledger, checking that each entry chains to the head stored with it.
-fn load(connection: &Connection) -> Result<Option<History>, String> {
+fn load(connection: &Connection) -> Result<Option<History>> {
     if !is_ledger(connection)? {
         return Ok(None);
     }
@@ -410,7 +413,7 @@ fn load(connection: &Connection) -> Result<Option<History>, String> {
     let mut history = fleet(connection)?;
     let mut statement = connection
         .prepare("SELECT revision, change, decision, head FROM entry ORDER BY revision")
-        .map_err(text)?;
+        .map_err(Error::ledger)?;
     let rows = statement
         .query_map([], |row| {
             Ok((
@@ -420,15 +423,15 @@ fn load(connection: &Connection) -> Result<Option<History>, String> {
                 row.get::<_, String>(3)?,
             ))
         })
-        .map_err(text)?;
+        .map_err(Error::ledger)?;
     for row in rows {
-        let (revision, change, decision, head) = row.map_err(text)?;
+        let (revision, change, decision, head) = row.map_err(Error::ledger)?;
         history.push(Entry {
-            change: serde_json::from_str(&change).map_err(text)?,
-            decision: serde_json::from_str(&decision).map_err(text)?,
+            change: serde_json::from_str(&change).map_err(Error::ledger)?,
+            decision: serde_json::from_str(&decision).map_err(Error::ledger)?,
         })?;
         if revision != history.entries.len() as i64 || head != history.head {
-            return Err(format!(
+            return error::ledger(format!(
                 "revision {revision} does not match its recorded head"
             ));
         }
@@ -436,26 +439,26 @@ fn load(connection: &Connection) -> Result<Option<History>, String> {
     Ok(Some(history))
 }
 
-fn recorded(ledger: &Ledger) -> Result<History, String> {
+fn recorded(ledger: &Ledger) -> Result<History> {
     // Writable when possible, so that an interrupted write can be rolled back.
     let mut connection = connect(&ledger.path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .or_else(|_| connect(&ledger.path, OpenFlags::SQLITE_OPEN_READ_ONLY))?;
-    let snapshot = connection.transaction().map_err(text)?;
-    let history = load(&snapshot)?.ok_or("the ledger is empty")?;
+    let snapshot = connection.transaction().map_err(Error::ledger)?;
+    let history = load(&snapshot)?.ok_or_else(|| Error::ledger("the ledger is empty"))?;
     ledger.expect(&history)?;
     Ok(history)
 }
 
 /// The recorded history and the state it leaves, once the kernel has reproduced it.
-pub fn verified(kernel: &Kernel, ledger: &Ledger) -> Result<(History, Outcome), String> {
+pub fn verified(kernel: &Kernel, ledger: &Ledger) -> Result<(History, Outcome)> {
     let history = recorded(ledger)?;
     match history.replay(kernel)? {
         Replay::Consistent(outcome) => Ok((history, outcome)),
-        Replay::Diverged(reason) => Err(format!("the ledger does not replay: {reason}")),
+        Replay::Diverged(reason) => error::ledger(format!("the ledger does not replay: {reason}")),
     }
 }
 
-pub fn preview(kernel: &Kernel, ledger: &Ledger, plan: &Plan) -> Result<Admission, String> {
+pub fn preview(kernel: &Kernel, ledger: &Ledger, plan: &Plan) -> Result<Admission> {
     let history = recorded(ledger)?;
     Ok(Admission {
         baseline: history.entries.len(),
@@ -464,17 +467,17 @@ pub fn preview(kernel: &Kernel, ledger: &Ledger, plan: &Plan) -> Result<Admissio
     })
 }
 
-fn initialize(transaction: &Connection, plan: &Plan) -> Result<History, String> {
+fn initialize(transaction: &Connection, plan: &Plan) -> Result<History> {
     let history = History::start(plan)?;
     transaction
         .execute_batch(&SCHEMA.join(";\n"))
-        .map_err(text)?;
+        .map_err(Error::ledger)?;
     transaction
         .pragma_update(None, "application_id", APPLICATION_ID)
-        .map_err(text)?;
+        .map_err(Error::ledger)?;
     transaction
         .pragma_update(None, "user_version", FORMAT)
-        .map_err(text)?;
+        .map_err(Error::ledger)?;
     transaction
         .execute(
             "INSERT INTO fleet (id, protocol, sources, sinks, catalog) VALUES (1, ?1, ?2, ?3, ?4)",
@@ -485,7 +488,7 @@ fn initialize(transaction: &Connection, plan: &Plan) -> Result<History, String> 
                 &history.catalog,
             ),
         )
-        .map_err(text)?;
+        .map_err(Error::ledger)?;
     Ok(history)
 }
 
@@ -494,28 +497,23 @@ fn initialize(transaction: &Connection, plan: &Plan) -> Result<History, String> 
 ///
 /// The file is never removed again. An empty one is a ledger that was not started, and
 /// removing it could remove the ledger another process started in it meanwhile.
-fn create_private(path: &Path) -> Result<(), String> {
+fn create_private(path: &Path) -> Result<()> {
     let mut options = OpenOptions::new();
     match options.write(true).create_new(true).mode(0o600).open(path) {
-        Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(text(error)),
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => error::ledger(error),
         _ => Ok(()),
     }
 }
 
 /// Decides the plan's steps after the recorded entries and records them, all or none. A new
 /// ledger is started only with `create`, so a mistyped path does not begin a second history.
-pub fn record(
-    kernel: &Kernel,
-    ledger: &Ledger,
-    plan: &Plan,
-    create: bool,
-) -> Result<Admission, String> {
+pub fn record(kernel: &Kernel, ledger: &Ledger, plan: &Plan, create: bool) -> Result<Admission> {
     let path = &ledger.path;
     if path.as_os_str().is_empty() {
-        return Err("the ledger needs a file name".into());
+        return error::invalid("the ledger needs a file name");
     }
     if !create && !path.exists() {
-        return Err("there is no ledger here; pass --create to start one".into());
+        return error::invalid("there is no ledger here; pass --create to start one");
     }
     if create {
         create_private(path)?;
@@ -524,7 +522,7 @@ pub fn record(
 }
 
 /// Adds an entry to the history and to the ledger's file, with the head it chains to.
-fn store(transaction: &Connection, history: &mut History, entry: Entry) -> Result<(), String> {
+fn store(transaction: &Connection, history: &mut History, entry: Entry) -> Result<()> {
     let (change, decision) = (json(&entry.change)?, json(&entry.decision)?);
     history.push(entry)?;
     let revision = history.entries.len() as i64;
@@ -533,29 +531,24 @@ fn store(transaction: &Connection, history: &mut History, entry: Entry) -> Resul
             "INSERT INTO entry (revision, change, decision, head) VALUES (?1, ?2, ?3, ?4)",
             (revision, change, decision, &history.head),
         )
-        .map_err(text)?;
+        .map_err(Error::ledger)?;
     match inserted {
         1 => Ok(()),
-        _ => Err("the entry was not stored".into()),
+        _ => error::ledger("the entry was not stored"),
     }
 }
 
-fn append(
-    kernel: &Kernel,
-    ledger: &Ledger,
-    plan: &Plan,
-    create: bool,
-) -> Result<Admission, String> {
+fn append(kernel: &Kernel, ledger: &Ledger, plan: &Plan, create: bool) -> Result<Admission> {
     let mut connection = connect(&ledger.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     // The write lock is held while the kernel runs, so writers queue behind one another.
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(text)?;
+        .map_err(Error::ledger)?;
     let mut history = match (load(&transaction)?, create) {
         (Some(history), false) => history,
         (None, true) => initialize(&transaction, plan)?,
-        (Some(_), true) => return Err("the ledger already exists".into()),
-        (None, false) => return Err("the ledger is empty; pass --create to start it".into()),
+        (Some(_), true) => return error::invalid("the ledger already exists"),
+        (None, false) => return error::invalid("the ledger is empty; pass --create to start it"),
     };
     ledger.expect(&history)?;
     let baseline = history.entries.len();
@@ -567,7 +560,7 @@ fn append(
         };
         store(&transaction, &mut history, entry)?;
     }
-    transaction.commit().map_err(text)?;
+    transaction.commit().map_err(Error::ledger)?;
     Ok(Admission {
         baseline,
         decisions,

@@ -317,13 +317,20 @@ fn a_ledger_that_is_removed_or_replaced_is_not_recorded_to() {
 
     fs::remove_file(&ledger).unwrap();
     let gone = decide("publisher", &[DOCS, COLLECTOR]).unwrap_err();
-    assert!(gone.contains("no longer holds what was recorded"), "{gone}");
+    assert!(
+        gone.to_string()
+            .contains("no longer holds what was recorded"),
+        "{gone}"
+    );
+    assert_eq!(gone.kind(), piecemeal::Kind::Ledger);
     assert!(!ledger.exists());
 
     fs::copy(&earlier, &ledger).unwrap();
     let restored = decide("publisher", &[DOCS, COLLECTOR]).unwrap_err();
     assert!(
-        restored.contains("no longer holds what was recorded"),
+        restored
+            .to_string()
+            .contains("no longer holds what was recorded"),
         "{restored}"
     );
 }

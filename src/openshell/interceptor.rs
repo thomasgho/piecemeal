@@ -9,6 +9,7 @@ use super::wire::{
 use super::{Adapter, Mode};
 use crate::admission::Ruling;
 use crate::catalog::PUBLIC;
+use crate::error;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
@@ -45,14 +46,14 @@ impl Interceptor {
 
     /// Notes what was asked and answered: a line for the operator, and the whole of it in
     /// the trace, where an operation that was not understood can be read.
-    fn note(&self, evaluation: &InterceptorEvaluation, result: &Result<InterceptorResult, String>) {
+    fn note(&self, evaluation: &InterceptorEvaluation, result: &error::Result<InterceptorResult>) {
         let (decision, detail) = match result {
             Ok(answer) => {
                 let noted = &answer.log_annotations;
                 let reason = noted.get("piecemeal.reason").cloned().unwrap_or_default();
                 (noted["piecemeal.decision"].clone(), reason)
             }
-            Err(error) => ("failed".to_string(), error.clone()),
+            Err(error) => ("failed".to_string(), error.to_string()),
         };
         eprintln!("piecemeal: {} {decision} {detail}", evaluation.method);
         let Some(trace) = &self.trace else { return };
@@ -124,10 +125,7 @@ impl Interceptor {
 
     /// Answers one evaluation. An error means no decision could be made, which the gateway
     /// treats by its failure policy.
-    pub fn evaluate(
-        &self,
-        evaluation: &InterceptorEvaluation,
-    ) -> Result<InterceptorResult, String> {
+    pub fn evaluate(&self, evaluation: &InterceptorEvaluation) -> error::Result<InterceptorResult> {
         let (service, method) = (evaluation.service.as_str(), evaluation.method.as_str());
         let asked = match &evaluation.phase {
             Some(Phase::Validate(asked)) => asked,
@@ -253,10 +251,19 @@ impl UnaryService<InterceptorEvaluation> for Evaluate {
             });
             match deciding.await {
                 Ok(Ok(answer)) => Ok(tonic::Response::new(answer)),
-                Ok(Err(error)) => Err(tonic::Status::internal(error)),
+                Ok(Err(error)) => Err(status(&error)),
                 Err(_) => Err(tonic::Status::internal("the decision was abandoned")),
             }
         })
+    }
+}
+
+/// What the gateway is told when no decision could be made, by what went wrong.
+fn status(error: &error::Error) -> tonic::Status {
+    match error.kind() {
+        error::Kind::Invalid => tonic::Status::invalid_argument(error.to_string()),
+        error::Kind::Ledger => tonic::Status::data_loss(error.to_string()),
+        error::Kind::Kernel => tonic::Status::unavailable(error.to_string()),
     }
 }
 
@@ -327,10 +334,11 @@ impl Stream for Incoming {
 
 /// Serves the interceptor on a Unix socket until the process is told to stop. `ready` runs
 /// once the socket accepts connections.
-pub fn serve(interceptor: Interceptor, socket: &Path, ready: impl FnOnce()) -> Result<(), String> {
-    let named = |error: std::io::Error| format!("{}: {error}", socket.display());
+pub fn serve(interceptor: Interceptor, socket: &Path, ready: impl FnOnce()) -> error::Result<()> {
+    let named =
+        |error: std::io::Error| error::Error::ledger(format!("{}: {error}", socket.display()));
     if UnixStream::connect(socket).is_ok() {
-        return Err(format!(
+        return error::ledger(format!(
             "{}: another interceptor is serving here",
             socket.display()
         ));
@@ -343,7 +351,7 @@ pub fn serve(interceptor: Interceptor, socket: &Path, ready: impl FnOnce()) -> R
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|error| error.to_string())?;
+        .map_err(error::Error::ledger)?;
     let served = runtime.block_on(async {
         let listener = UnixListener::bind(socket).map_err(named)?;
         // Whoever can reach the socket can ask for decisions and so write to the ledger.
@@ -361,7 +369,7 @@ pub fn serve(interceptor: Interceptor, socket: &Path, ready: impl FnOnce()) -> R
             .add_service(Service(Arc::new(interceptor)))
             .serve_with_incoming_shutdown(Incoming(listener), stop)
             .await
-            .map_err(|error| error.to_string())
+            .map_err(error::Error::ledger)
     });
     let _ = fs::remove_file(socket);
     served

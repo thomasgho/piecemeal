@@ -1,3 +1,4 @@
+use crate::error;
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, Deserializer, Error, MapAccess, SeqAccess, Visitor};
 use std::cell::Cell;
@@ -20,7 +21,7 @@ thread_local! {
 }
 
 /// Reads one YAML document of at most `limit` bytes.
-pub(crate) fn read<T>(input: impl Read, limit: u64) -> Result<T, String>
+pub(crate) fn read<T>(input: impl Read, limit: u64) -> error::Result<T>
 where
     T: DeserializeOwned + Send + 'static,
 {
@@ -28,19 +29,19 @@ where
     input
         .take(limit + 1)
         .read_to_end(&mut data)
-        .map_err(|e| e.to_string())?;
+        .map_err(error::Error::invalid)?;
     if data.len() as u64 > limit {
-        return Err(format!("the file exceeds {} MiB", limit / (1024 * 1024)));
+        return error::invalid(format!("the file exceeds {} MiB", limit / (1024 * 1024)));
     }
     let (done, result) = mpsc::channel();
     thread::spawn(move || {
         ITEMS.set(0);
-        _ = done.send(serde_yaml_ng::from_slice(&data).map_err(|e| e.to_string()));
+        _ = done.send(serde_yaml_ng::from_slice(&data).map_err(error::Error::invalid));
     });
     let seconds = DEADLINE.as_secs();
-    result
-        .recv_timeout(DEADLINE)
-        .map_err(|_| format!("the file took more than {seconds} seconds to read"))?
+    result.recv_timeout(DEADLINE).map_err(|_| {
+        error::Error::invalid(format!("the file took more than {seconds} seconds to read"))
+    })?
 }
 
 fn bounded<E: Error>(text: &str) -> Result<String, E> {
