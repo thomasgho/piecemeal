@@ -2,7 +2,7 @@ mod live;
 
 use crate::error::{self, Error, Result};
 use crate::kernel::{Answer, Decision, Kernel, Outcome, PROTOCOL};
-use crate::plan::{Change, Origin, Plan, Presence, alike};
+use crate::plan::{Change, Edge, Origin, Plan, Presence, alike};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -198,6 +198,45 @@ impl History {
         });
         let mut same = rejected.filter(|(_, recorded, _)| *recorded == change);
         same.next().map(|(revision, _, route)| (revision, route))
+    }
+
+    /// Where the route of a rejected revision came from: each of its edges with the
+    /// revision that granted it, which is the rejected one for an edge it asked for. The
+    /// secret is followed along the route as the history unfolds, so an edge that was
+    /// ended since is found at the revision that granted it then.
+    pub fn route(&self, revision: usize) -> Option<Vec<(Edge, usize)>> {
+        let entry = self.entries.get(revision.checked_sub(1)?)?;
+        let (Decision::Reject(route), Change::Add(asked)) = (&entry.decision, &entry.change) else {
+            return None;
+        };
+        let mut hops = route
+            .windows(2)
+            .map(|pair| [pair[0].clone(), pair[1].clone()]);
+        let mut next = hops.next();
+        let mut granted: BTreeMap<&Edge, usize> = BTreeMap::new();
+        let mut steps = Vec::new();
+        for (index, earlier) in self.entries[..revision - 1].iter().enumerate() {
+            match (&earlier.decision, &earlier.change) {
+                (Decision::Reject(_), _) => continue,
+                (_, Change::Add(edges)) => edges.iter().for_each(|edge| {
+                    granted.entry(edge).or_insert(index + 1);
+                }),
+                (_, Change::Remove(edges)) => edges.iter().for_each(|edge| {
+                    granted.remove(edge);
+                }),
+            }
+            while let Some(at) = next.as_ref().and_then(|hop| granted.get(hop)) {
+                steps.push((next.take()?, *at));
+                next = hops.next();
+            }
+        }
+        // The rest of the way is over edges that are in force or asked for.
+        for hop in next.into_iter().chain(hops) {
+            let at = granted.get(&hop).copied();
+            let at = at.or_else(|| asked.contains(&hop).then_some(revision))?;
+            steps.push((hop, at));
+        }
+        Some(steps)
     }
 
     /// Whether the history can be continued from there. What a destination is must not

@@ -180,6 +180,30 @@ fn recording_continues_where_the_ledger_stopped() {
 
     let rejected = report(&cli(&["explain", "6", "--json"], &ledger, ""));
     assert_eq!(rejected["decision"], "reject");
+    // The route is followed through the history: the writer's access to the secret was
+    // ended since, and the last step was granted after it.
+    let came_from =
+        |from: &str, to: &str, revision: usize| json!({"edge": [from, to], "revision": revision});
+    assert_eq!(
+        rejected["route"],
+        json!([
+            came_from("customer-data", "writer", 1),
+            came_from("writer", "docs", 3),
+            came_from("docs", "fresh-publisher", 6),
+            came_from("fresh-publisher", "public", 5),
+        ])
+    );
+    let told = cli(&["explain", "6"], &ledger, "");
+    let told = String::from_utf8_lossy(&told.stdout);
+    assert!(
+        told.contains("Route    customer-data → writer  granted at revision 1"),
+        "{told}"
+    );
+    assert!(
+        told.contains("         docs → fresh-publisher  asked for here"),
+        "{told}"
+    );
+    assert!(report(&cli(&["explain", "5", "--json"], &ledger, ""))["route"].is_null());
     assert_eq!(
         rejected["change"],
         json!({"add": [["docs", "fresh-publisher"]]})

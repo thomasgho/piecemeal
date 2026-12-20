@@ -1,4 +1,4 @@
-use piecemeal::ledger::{Entry, History};
+use piecemeal::ledger::History;
 use piecemeal::{Change, Decision, Edge, Outcome, PROTOCOL};
 use serde_json::{Value, json};
 use std::path::Path;
@@ -120,7 +120,21 @@ fn basis_text(basis: &Value) -> String {
     places.join(", ")
 }
 
-pub(super) fn entry_text(revision: usize, file: &Path, entry: &Entry) -> String {
+/// Where each edge of a rejected revision's route came from.
+fn route_text(revision: usize, route: &[(Edge, usize)]) -> Vec<String> {
+    let step = |(index, ([from, to], granted)): (usize, &(Edge, usize))| {
+        let label = if index == 0 { "Route   " } else { "        " };
+        let origin = match *granted == revision {
+            true => "asked for here".to_string(),
+            false => format!("granted at revision {granted}"),
+        };
+        format!("{label} {from} → {to}  {origin}")
+    };
+    route.iter().enumerate().map(step).collect()
+}
+
+pub(super) fn entry_text(revision: usize, file: &Path, history: &History) -> String {
+    let entry = &history.entries[revision - 1];
     let (verb, changed) = match &entry.change {
         Change::Add(changed) => ("add", changed),
         Change::Remove(changed) => ("remove", changed),
@@ -133,11 +147,19 @@ pub(super) fn entry_text(revision: usize, file: &Path, entry: &Entry) -> String 
         lines.push(format!("From     {}", basis_text(basis)));
     }
     lines.push(decision_text(revision, &entry.decision));
+    if let Some(route) = history.route(revision) {
+        lines.extend(route_text(revision, &route));
+    }
     lines.join("\n")
 }
 
-pub(super) fn entry_json(revision: usize, entry: &Entry) -> String {
+pub(super) fn entry_json(revision: usize, history: &History) -> String {
+    let entry = &history.entries[revision - 1];
     let mut report = decision_json(&entry.decision);
+    if let Some(route) = history.route(revision) {
+        let step = |(edge, granted): &(Edge, usize)| json!({"edge": edge, "revision": granted});
+        report["route"] = route.iter().map(step).collect();
+    }
     report["version"] = json!(1);
     report["revision"] = json!(revision);
     report["change"] = json!(entry.change);

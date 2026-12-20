@@ -13,11 +13,11 @@
 //! model decides the same operations under that catalog from nothing, and must agree on
 //! whether the catalog is taken and on the fleet that results.
 
-use piecemeal::Kernel;
 use piecemeal::admission::{Gate, Ruling};
 use piecemeal::catalog::Catalog;
 use piecemeal::ledger::{self, Ledger};
 use piecemeal::openshell::{self, Adapter, Mode};
+use piecemeal::{Change, Decision, Kernel};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -606,6 +606,36 @@ fn decided_again(fleet: &Fleet, took_effect: &[Effect]) -> Result<Model, (usize,
     Ok(model)
 }
 
+/// Every rejected revision can say where its route came from: each edge was asked for by
+/// the revision itself or granted by an approved one before it.
+fn check_origins(history: &ledger::History, seed: u64) {
+    for (index, entry) in history.entries.iter().enumerate() {
+        let (Decision::Reject(route), Change::Add(asked)) = (&entry.decision, &entry.change) else {
+            continue;
+        };
+        let revision = index + 1;
+        let origins = history.route(revision);
+        let origins =
+            origins.unwrap_or_else(|| panic!("seed {seed}: revision {revision} has no origins"));
+        let hops: Vec<_> = route
+            .windows(2)
+            .map(|pair| [pair[0].clone(), pair[1].clone()])
+            .collect();
+        let edges: Vec<_> = origins.iter().map(|(edge, _)| edge.clone()).collect();
+        assert_eq!(edges, hops, "seed {seed}: revision {revision}");
+        for (edge, granted) in &origins {
+            let from = &history.entries[granted - 1];
+            let adds = matches!(&from.change, Change::Add(edges) if edges.contains(edge));
+            let took_effect = matches!(from.decision, Decision::Approve(_));
+            let here = *granted == revision && asked.contains(edge);
+            assert!(
+                here || (*granted < revision && adds && took_effect),
+                "seed {seed}: {edge:?}"
+            );
+        }
+    }
+}
+
 /// The grants in force and the exposed nodes of a ledger.
 fn fleet_of(kernel: &Kernel, path: &std::path::Path) -> (usize, BTreeSet<Edge>, BTreeSet<String>) {
     let recorded = Ledger {
@@ -757,6 +787,7 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
         let out = path.with_extension("rebased");
         let recorded = Ledger { path, head: None };
         let history = ledger::verified(&kernel(), &recorded).unwrap().0;
+        check_origins(&history, seed);
         let rebased = openshell::rebase(kernel(), &history, other.catalog(), &out);
         match (decided_again(&other, &model.took_effect), rebased) {
             (Ok(again), Ok(decided)) => {

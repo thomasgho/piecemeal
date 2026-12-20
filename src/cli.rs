@@ -379,10 +379,12 @@ fn explain(revision: usize, ledger: &Ledger, format: Format) -> Result<ExitCode>
         let last = history.entries.len();
         Error::invalid(format!("no revision {revision}, the last is {last}")).within(file.display())
     };
-    let entry = history.entries.get(revision - 1).ok_or_else(missing)?;
+    if !(1..=history.entries.len()).contains(&revision) {
+        return Err(missing());
+    }
     print(match format {
-        Format::Json => report::entry_json(revision, entry),
-        Format::Text => report::entry_text(revision, file, entry),
+        Format::Json => report::entry_json(revision, &history),
+        Format::Text => report::entry_text(revision, file, &history),
     })
 }
 
