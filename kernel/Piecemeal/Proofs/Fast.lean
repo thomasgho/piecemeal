@@ -236,4 +236,34 @@ theorem Plan.followFast_eq (plan : Plan) :
   rw [← Plan.runFast_eq]
   simpa [Plan.runFast, runHistoryFast, Indexed.start] using folded.symm
 
+/-- Edges that are all in force need no decision. Deciding them would approve, expose
+nothing and leave the kernel as it is. -/
+theorem stepFast_holds (indexed : Indexed) (sinks : List Node) (edges : List Edge)
+    (holds : indexed.holds edges = true) :
+    stepFast indexed sinks (.add edges) = (indexed, .approve []) := by
+  have fresh : freshFast indexed.granted edges = [] := by
+    have none : edges.filter (fun edge ↦ !indexed.granted.contains edge) = [] := by
+      apply List.filter_eq_nil_iff.mpr
+      intro edge member
+      simp [List.all_eq_true.mp holds edge member]
+    simp [freshFast, none]
+  simp [stepFast, fresh, insertFast]
+
+/-- A change that is rejected leaves the kernel as it was, so the rejection stands until
+a change is approved. -/
+theorem stepFast_reject (indexed : Indexed) (sinks : List Node) (change : Change)
+    (route : List Node) (rejected : (stepFast indexed sinks change).2 = .reject route) :
+    (stepFast indexed sinks change).1 = indexed := by
+  cases change with
+  | remove removed => simp [stepFast] at rejected
+  | add added =>
+    simp only [stepFast] at rejected ⊢
+    by_cases enabled : (freshFast indexed.granted added).any (enabledFast indexed.known) = true
+    · simp only [enabled, ↓reduceIte] at rejected ⊢
+      cases found : findSink (closureFast indexed.known indexed.fleet.paths
+          (freshFast indexed.granted added ++ indexed.fleet.edges)).1 sinks with
+      | none => simp [closeFast, found] at rejected
+      | some path => simp [closeFast, found]
+    · simp [enabled] at rejected
+
 end Piecemeal

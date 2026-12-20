@@ -32,6 +32,7 @@ test: build
 	cargo test --locked
 	cargo test --locked --test bundle --test ledger --test admission --test serve --test fleet
 	python3 tests/histories.py
+	python3 tests/session.py
 	python3 tests/mutants.py
 	bash tests/install.sh
 	bash tests/hooks.sh

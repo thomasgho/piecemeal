@@ -62,6 +62,10 @@ def stepFast (indexed : Indexed) (sinks : List Node) : Change → Indexed × Dec
       (⟨⟨indexed.fleet.paths, edges⟩, indexed.known, insertFast indexed.granted fresh⟩,
         .approve [])
 
+/-- Whether every one of the edges is in force. -/
+def Indexed.holds (indexed : Indexed) (edges : List Edge) : Bool :=
+  edges.all indexed.granted.contains
+
 def advanceFast (sinks : List Node) (history : Indexed × List Decision) (change : Change) :
     Indexed × List Decision :=
   match history with

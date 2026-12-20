@@ -137,25 +137,26 @@ private def readChange (text : String) : Except String Change := do
   return change
 
 /-- Whether every one of the edges is in force, for a line that asks so. -/
-private def readGranted (granted : Std.HashSet Edge) (text : String) : Except String String := do
+private def readGranted (indexed : Indexed) (text : String) : Except String String := do
   let edges ← match text.splitOn " " with
     | "granted" :: names@(_ :: _) => pairs names
     | _ => throw s!"unexpected line: {text}"
   unless (flat edges).all validName do throw "invalid node name"
   unless line "granted" (flat edges) == text do
     throw "the question is not written as the kernel writes it"
-  return text ++ "\n" ++ (if edges.all (granted.contains ·) then "yes" else "no") ++ "\n"
+  return text ++ "\n" ++ (if indexed.holds edges then "yes" else "no") ++ "\n"
 
 /-- Answers one line. A change is decided by `stepFast`, as `followFast` decides it, and
 answered with the change as understood and the decision. `state` is answered with the grants
-in force and the exposed nodes, and `granted` with whether its edges are all in force. -/
+in force and the exposed nodes, and `granted` with whether its edges are all in force, which
+is when adding them would change nothing (`stepFast_holds`). -/
 def Session.answer (session : Session) (text : String) : Except String (Session × String) := do
   if text == "state" then
     let fleet := session.indexed.fleet
     return (session, line "grants" (flat fleet.edges) ++ "\n" ++
       line "exposed" (fleet.paths.reverse.map Trail.node) ++ "\n")
   if text.startsWith "granted " then
-    return (session, ← readGranted session.indexed.granted text)
+    return (session, ← readGranted session.indexed text)
   let change ← readChange text
   -- The session is taken apart so that the kernel holds the only reference to what it
   -- updates, and updates it in place.
