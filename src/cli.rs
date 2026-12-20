@@ -4,7 +4,7 @@ mod serve;
 
 use args::{Command, Format, Input, Template};
 use piecemeal::admission::Grant;
-use piecemeal::catalog::Catalog;
+use piecemeal::catalog::{Catalog, PUBLIC};
 use piecemeal::ledger::{self, History, Ledger, Replay};
 use piecemeal::openshell::{self, Failure, Policy};
 use piecemeal::{Decision, Kernel, Origin, Outcome, PROTOCOL, Plan, Presence};
@@ -138,7 +138,8 @@ fn read(path: &Path) -> Result<Plan, String> {
 
 /// What a command was asked to decide, and the name to report it under.
 enum Loaded {
-    Plan(Plan, String),
+    /// A plan, and for one made from a policy the destinations the catalog does not list.
+    Plan(Plan, String, Vec<String>),
     /// The policy lets the sandbox reach nothing, so there is nothing to decide.
     Nothing(Origin, String),
     Unresolved,
@@ -146,7 +147,10 @@ enum Loaded {
 
 fn load(input: &Input) -> Result<Loaded, String> {
     let (sandbox, presence, policy, catalog) = match input {
-        Input::Plan(path) => return Ok(Loaded::Plan(read(path)?, path.display().to_string())),
+        Input::Plan(path) => {
+            let name = path.display().to_string();
+            return Ok(Loaded::Plan(read(path)?, name, Vec::new()));
+        }
         Input::Policy {
             sandbox,
             presence,
@@ -172,7 +176,10 @@ fn load(input: &Input) -> Result<Loaded, String> {
         }
     };
     match named(policy, grant.plan(&classified))? {
-        (_, Some(plan)) => Ok(Loaded::Plan(plan, title)),
+        (_, Some(plan)) => {
+            let unlisted = openshell::unlisted(&classified, &document);
+            Ok(Loaded::Plan(plan, title, unlisted))
+        }
         (origin, None) => Ok(Loaded::Nothing(origin, title)),
     }
 }
@@ -209,6 +216,20 @@ fn nothing(
     })
 }
 
+/// What `public` stands for where a policy's own sandbox is the one that reaches it.
+fn public(plan: &Plan, unlisted: &[String], decisions: &[Decision]) -> String {
+    let reaches = |decision: &Decision| match (decision, plan.origin()) {
+        (Decision::Reject(route), Some(origin)) => {
+            matches!(route.as_slice(), [.., last, sink] if sink == PUBLIC && *last == origin.subject)
+        }
+        _ => false,
+    };
+    match decisions.iter().any(reaches) && !unlisted.is_empty() {
+        true => format!("\n   {PUBLIC} here is {}", unlisted.join(", ")),
+        false => String::new(),
+    }
+}
+
 fn verdict(decisions: &[Decision]) -> ExitCode {
     if decisions.iter().any(|d| matches!(d, Decision::Reject(_))) {
         ExitCode::FAILURE
@@ -218,8 +239,8 @@ fn verdict(decisions: &[Decision]) -> ExitCode {
 }
 
 fn check(input: &Input, ledger: Option<&Ledger>, format: Format) -> Result<ExitCode, String> {
-    let (plan, name) = match load(input)? {
-        Loaded::Plan(plan, name) => (plan, name),
+    let (plan, name, unlisted) = match load(input)? {
+        Loaded::Plan(plan, name, unlisted) => (plan, name, unlisted),
         Loaded::Nothing(origin, title) => return nothing(&origin, &title, ledger, format),
         Loaded::Unresolved => return Ok(ExitCode::from(UNRESOLVED)),
     };
@@ -257,6 +278,7 @@ fn check(input: &Input, ledger: Option<&Ledger>, format: Format) -> Result<ExitC
             };
             let title = format!("Offline preview · {name} · {start}");
             report::steps_text(title, baseline.unwrap_or(0), &decisions)
+                + &public(&plan, &unlisted, &decisions)
         }
     })?;
     Ok(verdict(&decisions))
@@ -268,8 +290,8 @@ fn record(
     create: bool,
     format: Format,
 ) -> Result<ExitCode, String> {
-    let (plan, name) = match load(input)? {
-        Loaded::Plan(plan, name) => (plan, name),
+    let (plan, name, unlisted) = match load(input)? {
+        Loaded::Plan(plan, name, unlisted) => (plan, name, unlisted),
         Loaded::Nothing(_, title) if create => {
             return Err(format!("{title} reaches nothing, so no ledger is started"));
         }
@@ -284,7 +306,9 @@ fn record(
         Format::Json => report::steps_json(Some(baseline), Some(&head), &decisions),
         Format::Text => {
             let title = format!("Recorded · {name} · {}", file.display());
-            report::steps_text(title, baseline, &decisions) + &format!("\nHead  {head}")
+            report::steps_text(title, baseline, &decisions)
+                + &public(&plan, &unlisted, &decisions)
+                + &format!("\nHead  {head}")
         }
     })
     .map_err(|error| format!("the steps were recorded, but {error}"))?;

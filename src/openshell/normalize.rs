@@ -156,5 +156,22 @@ pub fn edges(catalog: &Catalog, sandbox: &str, policy: &Policy) -> Result<BTreeS
     Ok(edges)
 }
 
+/// The destinations of a policy that the catalog does not list, which is what `public`
+/// stands for in a route through this policy.
+pub fn unlisted(catalog: &Catalog, policy: &Policy) -> Vec<String> {
+    let mut unlisted = BTreeSet::new();
+    for endpoint in &policy.endpoints {
+        let Ok(pattern) = Pattern::read(endpoint) else {
+            continue;
+        };
+        let listed = pattern.listed(catalog).unwrap_or_default();
+        if pattern.is_wildcard() || listed.is_empty() {
+            let Pattern(host) = &pattern;
+            unlisted.extend(endpoint.ports.iter().map(|port| format!("{host}:{port}")));
+        }
+    }
+    unlisted.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests;

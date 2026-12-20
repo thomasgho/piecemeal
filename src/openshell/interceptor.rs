@@ -8,6 +8,7 @@ use super::wire::{
 };
 use super::{Adapter, Mode};
 use crate::admission::Ruling;
+use crate::catalog::PUBLIC;
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
@@ -153,10 +154,21 @@ impl Interceptor {
             Ruling::Approved { revision, .. } => self.answer("approve", Some(revision), None),
             Ruling::Rejected { revision, route } => {
                 let reason = match (detailed, route.as_slice()) {
-                    (true, [source, .., sink]) => format!(
-                        "{UNSAFE_FLOW}: this would let {source} reach {sink}: {}",
-                        route.join(" → ")
-                    ),
+                    (true, [source, .., last, sink]) => {
+                        // Where the sandbox asked about is the one that reaches public,
+                        // the caller is told which of its destinations nobody listed.
+                        let operation = asked.proposed_operation.clone().unwrap_or_default();
+                        let public = match self.adapter.unlisted(method, &json(&operation)) {
+                            Some((node, hosts)) if sink == PUBLIC && node == *last => {
+                                format!(". {PUBLIC} here is {}", hosts.join(", "))
+                            }
+                            _ => String::new(),
+                        };
+                        let route = route.join(" → ");
+                        format!(
+                            "{UNSAFE_FLOW}: this would let {source} reach {sink}: {route}{public}"
+                        )
+                    }
                     _ => format!("{UNSAFE_FLOW}: refused by the fleet's information-flow rules"),
                 };
                 self.answer(

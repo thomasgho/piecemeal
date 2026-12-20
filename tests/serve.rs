@@ -270,6 +270,18 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
         "{}",
         unlisted.reason
     );
+    // Where the sandbox asked about reaches public itself, the caller is told which of its
+    // destinations nobody listed.
+    let open = served.evaluate(
+        "CreateSandbox",
+        "user",
+        create("leaky", &[CUSTOMERS, "example.com", "pypi.org"]),
+    );
+    assert_eq!(
+        open.reason,
+        "PM001: this would let customer-data reach public: customer-data → default/leaky → \
+         public. public here is example.com:443, pypi.org:443"
+    );
     let provider = served.evaluate("AttachSandboxProvider", "user", json!({"name": "writer"}));
     assert!(
         !provider.allowed && provider.reason.starts_with("PM002: "),
@@ -301,7 +313,7 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     assert_eq!(created.log_annotations["piecemeal.decision"], "observed");
     let completed = json!({"sandboxId": "id-1", "outcome": "DELETION_OUTCOME_COMPLETED"});
     let deleted = served.observe("DeleteSandbox", completed);
-    assert_eq!(deleted.log_annotations["piecemeal.revision"], "3");
+    assert_eq!(deleted.log_annotations["piecemeal.revision"], "4");
 
     let missing: Result<InterceptorResult, _> = served.call("Explain", DescribeRequest::default());
     assert_eq!(missing.unwrap_err().code(), tonic::Code::Unimplemented);
@@ -310,8 +322,8 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     assert!(!trace.exists());
     let state = served.stop();
     assert!(!state.join("interceptor.sock").exists());
-    // The create that was refused twice is one entry, and the deletion is one.
-    assert_eq!(revision(&state), 3);
+    // The create that was refused twice is one entry, as are the deletion and the leak.
+    assert_eq!(revision(&state), 4);
 }
 
 #[test]

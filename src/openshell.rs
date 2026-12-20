@@ -23,7 +23,7 @@ use serde_json::Value;
 use std::path::Path;
 use std::sync::{Mutex, PoisonError};
 
-pub use normalize::edges;
+pub use normalize::{edges, unlisted};
 
 const MAX_INPUT: u64 = 4 * 1024 * 1024;
 
@@ -126,6 +126,23 @@ impl Adapter {
             sandboxes.creating(&sandbox)?;
         }
         Ok(ruling)
+    }
+
+    /// What `public` stands for in a route through the sandbox an operation is about: the
+    /// sandbox's node and the destinations of the operation that the catalog does not list.
+    pub fn unlisted(&self, method: &str, operation: &Value) -> Option<(String, Vec<String>)> {
+        let Ok(Proposal::Grant {
+            sandbox, policy, ..
+        }) = request::read(method, operation)
+        else {
+            return None;
+        };
+        let sandboxes = self
+            .sandboxes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let node = sandboxes.node(&sandbox).ok()?;
+        Some((node, unlisted(self.gate.catalog(), &policy)))
     }
 
     /// Takes in what a gateway reports once it has committed an operation. The revision
