@@ -171,10 +171,16 @@ impl Gate {
         origin: &Origin,
         plan: Option<&Plan>,
     ) -> Result<Option<Ruling>, String> {
-        let accepted = live
-            .as_ref()
-            .map(|live| live.history().accepts(Some(origin)));
-        if let Some(Err(reason)) = accepted {
+        // A ledger that was not started holds nothing.
+        let accepted = match live.as_ref() {
+            Some(live) => live.history().accepts(Some(origin)),
+            None if origin.presence == Presence::Known => Err(format!(
+                "{} is not in the ledger, so it is new",
+                origin.subject
+            )),
+            None => Ok(()),
+        };
+        if let Err(reason) = accepted {
             return Ok(Some(Ruling::Unresolved(reason)));
         }
         let Some(plan) = plan else {

@@ -52,3 +52,8 @@ tower = { version = "0.5", features = ["util"] }
 name = "serve"
 test = false
 required-features = ["openshell"]
+
+[[test]]
+name = "fleet"
+test = false
+required-features = ["openshell"]
