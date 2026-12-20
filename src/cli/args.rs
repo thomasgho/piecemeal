@@ -38,8 +38,10 @@ A ledger is replayed through the kernel every time it is opened. With
 --expected-head HEAD a command stops unless the ledger still has that head.
 serve answers a gateway as an interceptor, on a socket in DIR, and keeps its
 ledger there. It reads the catalog, piecemeal.yaml by default. Without --enforce
-it allows every operation and logs what it would have refused. With --trace
-each operation it was asked about is appended to FILE with its answer.
+it allows every operation and logs what it would have refused. What it records
+then knows less than the fleet does, so --enforce needs a state directory of
+its own. With --trace each operation it was asked about is appended to FILE
+with its answer.
 Exit 0 means approved or verified, 1 a rejected step or a failed audit replay,
 2 an error, 3 a policy that reaches something the catalog cannot classify.
 A ledger that no longer replays is an error.";

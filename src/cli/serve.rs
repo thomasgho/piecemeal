@@ -72,7 +72,8 @@ pub(super) fn serve(
     let ledger = state.join("ledger.sqlite");
     let socket = state.join("interceptor.sock");
     let gate = Gate::new(kernel, catalog, ledger.clone());
-    let adapter = Adapter::new(gate, mode, &state.join("sandboxes.sqlite"))?;
+    let sandboxes = state.join("sandboxes.sqlite");
+    let adapter = named(&state, Adapter::new(gate, mode, &sandboxes))?;
     // The recorded history is decided again now, so that a ledger that no longer replays
     // stops the interceptor before a gateway relies on it.
     let recorded = match named(&ledger, adapter.gate().open())? {

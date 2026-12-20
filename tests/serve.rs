@@ -353,7 +353,22 @@ fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
     assert!(unlisted.allowed);
     assert_eq!(unlisted.log_annotations["piecemeal.decision"], "unresolved");
 
-    served.stop();
+    let state = served.stop();
+    // What was recorded while nothing was enforced knows less than the fleet does.
+    let enforcing = Command::new("dist/bin/piecemeal")
+        .args([
+            "serve",
+            "--enforce",
+            "--config",
+            "examples/release/piecemeal.yaml",
+            "--state",
+        ])
+        .arg(&state)
+        .output()
+        .unwrap();
+    assert_eq!(enforcing.status.code(), Some(2));
+    let message = String::from_utf8_lossy(&enforcing.stderr);
+    assert!(message.contains("recorded without enforcing"), "{message}");
     let traced: Vec<Value> = fs::read_to_string(&trace)
         .unwrap()
         .lines()

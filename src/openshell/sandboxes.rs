@@ -11,6 +11,9 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sandbox (
   id TEXT,
   creations INTEGER NOT NULL,
   bound_at INTEGER
+) STRICT;
+CREATE TABLE IF NOT EXISTS advisory (
+  recorded INTEGER PRIMARY KEY CHECK (recorded = 1)
 ) STRICT";
 
 pub struct Sandboxes {
@@ -29,9 +32,27 @@ fn text(error: rusqlite::Error) -> String {
 }
 
 impl Sandboxes {
-    pub fn open(path: &Path) -> Result<Self, String> {
+    /// Opens the record kept in a state directory. While nothing is enforced, operations
+    /// that could not be classified go ahead, and the ledger beside this record then knows
+    /// less than the fleet does. Such a state is marked and never enforced from.
+    pub fn open(path: &Path, enforcing: bool) -> Result<Self, String> {
         let connection = Connection::open(path).map_err(text)?;
         connection.execute_batch(SCHEMA).map_err(text)?;
+        let marked: i64 = connection
+            .query_row("SELECT count(*) FROM advisory", [], |row| row.get(0))
+            .map_err(text)?;
+        if enforcing && marked > 0 {
+            return Err(
+                "this state was recorded without enforcing, when operations that \
+                        could not be classified went ahead. Enforce from an empty state \
+                        directory"
+                    .into(),
+            );
+        }
+        if !enforcing {
+            let mark = "INSERT OR IGNORE INTO advisory (recorded) VALUES (1)";
+            connection.execute(mark, []).map_err(text)?;
+        }
         Ok(Self { connection })
     }
 
@@ -123,7 +144,7 @@ mod tests {
 
     #[test]
     fn a_name_stands_for_a_new_node_once_its_sandbox_is_deleted() {
-        let sandboxes = Sandboxes::open(Path::new(":memory:")).unwrap();
+        let sandboxes = Sandboxes::open(Path::new(":memory:"), true).unwrap();
         assert_eq!(sandboxes.node("team/a").unwrap(), "team/a");
         sandboxes.creating("team/a").unwrap();
         assert_eq!(sandboxes.deleted("id-1").unwrap(), None);
@@ -151,7 +172,7 @@ mod tests {
 
     #[test]
     fn a_creation_that_may_go_ahead_keeps_the_name_s_node() {
-        let sandboxes = Sandboxes::open(Path::new(":memory:")).unwrap();
+        let sandboxes = Sandboxes::open(Path::new(":memory:"), true).unwrap();
         sandboxes.node("a").unwrap();
         sandboxes.creating("a").unwrap();
         sandboxes.bind("a", "id-1").unwrap();

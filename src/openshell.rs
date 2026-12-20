@@ -76,7 +76,7 @@ impl Adapter {
         Ok(Self {
             gate,
             mode,
-            sandboxes: Mutex::new(Sandboxes::open(sandboxes)?),
+            sandboxes: Mutex::new(Sandboxes::open(sandboxes, mode == Mode::Enforcing)?),
         })
     }
 
