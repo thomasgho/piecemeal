@@ -562,7 +562,7 @@ fn a_policy_is_decided_against_what_earlier_policies_were_granted() {
     // A sandbox is the node it was when first approved. One that was rejected never began.
     refused(
         &decide("check", known("writr"), &publisher, &[]),
-        "writr is not in the ledger. Use --new-sandbox",
+        "writr is not in the ledger, so it is a new sandbox",
     );
     refused(
         &decide("check", known("publisher"), &publisher, &[]),
@@ -570,7 +570,7 @@ fn a_policy_is_decided_against_what_earlier_policies_were_granted() {
     );
     refused(
         &decide("check", new("writer"), &publisher, &[]),
-        "writer is already in the ledger. Use --sandbox",
+        "writer is already in the ledger, so it is not a new sandbox",
     );
     refused(
         &decide("check", new("Writer"), &publisher, &[]),

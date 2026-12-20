@@ -1,0 +1,37 @@
+{
+  "method": "UpdateConfig",
+  "operation": {
+    "policy": {
+      "filesystem": {
+        "includeWorkdir": true,
+        "readOnly": [
+          "/bin",
+          "/usr",
+          "/lib",
+          "/proc",
+          "/dev/urandom",
+          "/etc",
+          "/var/log"
+        ],
+        "readWrite": [
+          "/tmp",
+          "/dev/null"
+        ]
+      },
+      "landlock": {
+        "compatibility": "best_effort"
+      },
+      "version": 1.0
+    },
+    "sandbox": "spike-a",
+    "workspaceScope": {
+      "workspace": "default"
+    }
+  },
+  "principal": {
+    "kind": "sandbox",
+    "sandbox_id": "1e2c72be-bff5-48ed-86e5-94c95c03d190",
+    "source": "bootstrap_jwt",
+    "trust_domain": "openshell"
+  }
+}

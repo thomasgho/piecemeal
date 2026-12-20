@@ -1,5 +1,5 @@
 use crate::kernel::{Answer, Decision, Kernel, Outcome, PROTOCOL};
-use crate::plan::{Change, Origin, Plan, alike};
+use crate::plan::{Change, Origin, Plan, Presence, alike};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -150,6 +150,32 @@ impl History {
         })
     }
 
+    /// Refuses a name that differs only in case or punctuation from one the ledger holds.
+    fn distinct<'a>(&self, names: impl Iterator<Item = &'a str>) -> Result<(), String> {
+        let recorded = self.entries.iter().flat_map(|entry| {
+            let (Change::Add(edges) | Change::Remove(edges)) = &entry.change;
+            edges.iter().flatten()
+        });
+        let held: BTreeSet<&str> = recorded
+            .chain(&self.sources)
+            .chain(&self.sinks)
+            .map(String::as_str)
+            .collect();
+        let known: BTreeMap<_, _> = held.iter().map(|name| (alike(name), name)).collect();
+        for name in names {
+            match known.get(&alike(name)) {
+                Some(other) if !held.contains(name) => {
+                    return Err(format!(
+                        "{name} differs only in case or punctuation from {other}, which the \
+                         ledger holds"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
     /// Whether the history can be continued from there. What a destination is must not
     /// change under a history, and a sandbox is the node it was when first recorded, so a
     /// misspelt name must not pass for a new one.
@@ -166,18 +192,19 @@ impl History {
             }
         };
         let sandbox = &origin.sandbox;
+        self.distinct([sandbox.as_str()].into_iter())?;
         // A change that was rejected was never made, so it began no sandbox.
         let held = self.entries.iter().any(|entry| {
             let (Change::Add(edges) | Change::Remove(edges)) = &entry.change;
             matches!(entry.decision, Decision::Approve(_))
                 && edges.iter().flatten().any(|name| name == sandbox)
         });
-        match (origin.fresh, held) {
-            (true, true) => Err(format!(
-                "{sandbox} is already in the ledger. Use --sandbox to change its policy"
+        match (origin.presence, held) {
+            (Presence::New, true) => Err(format!(
+                "{sandbox} is already in the ledger, so it is not a new sandbox"
             )),
-            (false, false) => Err(format!(
-                "{sandbox} is not in the ledger. Use --new-sandbox to add it"
+            (Presence::Known, false) => Err(format!(
+                "{sandbox} is not in the ledger, so it is a new sandbox"
             )),
             _ => Ok(()),
         }
@@ -254,27 +281,7 @@ impl History {
             return Err("the plan and the ledger name different sources or sinks".into());
         }
         // A plan declares its own nodes, so it could spell a recorded name another way.
-        let recorded = self.entries.iter().flat_map(|entry| {
-            let (Change::Add(edges) | Change::Remove(edges)) = &entry.change;
-            edges.iter().flatten()
-        });
-        let held: BTreeSet<&str> = recorded
-            .chain(&self.sources)
-            .chain(&self.sinks)
-            .map(String::as_str)
-            .collect();
-        let known: BTreeMap<_, _> = held.iter().map(|name| (alike(name), name)).collect();
-        for name in plan.names() {
-            match known.get(&alike(name)) {
-                Some(other) if !held.contains(name) => {
-                    return Err(format!(
-                        "{name} differs only in case or punctuation from {other}, which the \
-                         ledger holds"
-                    ));
-                }
-                _ => {}
-            }
-        }
+        self.distinct(plan.names())?;
         match self.decide(kernel, &plan.steps)? {
             Replay::Consistent(outcome) => Ok(outcome.decisions),
             Replay::Diverged(reason) => Err(format!("the ledger does not replay: {reason}")),

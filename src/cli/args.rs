@@ -1,4 +1,5 @@
 use super::{DEFAULT_CATALOG, DEFAULT_PLAN};
+use piecemeal::Presence;
 use piecemeal::ledger::Ledger;
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -90,8 +91,7 @@ pub(super) enum Input {
     Plan(PathBuf),
     Policy {
         sandbox: String,
-        /// Whether the sandbox is new to the ledger.
-        fresh: bool,
+        presence: Presence,
         policy: PathBuf,
         catalog: PathBuf,
     },
@@ -191,8 +191,8 @@ impl Arguments {
         let catalog = self.option("--catalog");
         let sandbox = match (known, fresh) {
             (None, None) => None,
-            (Some(name), None) => Some((name, false)),
-            (None, Some(name)) => Some((name, true)),
+            (Some(name), None) => Some((name, Presence::Known)),
+            (None, Some(name)) => Some((name, Presence::New)),
             (Some(_), Some(_)) => return Err("give --sandbox or --new-sandbox, not both".into()),
         };
         match (sandbox, policy) {
@@ -200,9 +200,9 @@ impl Arguments {
                 self.word()
                     .map_or_else(|| DEFAULT_PLAN.into(), PathBuf::from),
             )),
-            (Some((sandbox, fresh)), Some(policy)) => Ok(Input::Policy {
+            (Some((sandbox, presence)), Some(policy)) => Ok(Input::Policy {
                 sandbox: sandbox.into_string().map_err(|_| UNKNOWN)?,
-                fresh,
+                presence,
                 policy: policy.into(),
                 catalog: catalog.map_or_else(|| DEFAULT_CATALOG.into(), PathBuf::from),
             }),
@@ -296,7 +296,7 @@ impl Command {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, Format, Input, Ledger, Template};
+    use super::{Command, Format, Input, Ledger, Presence, Template};
     use std::ffi::OsString;
 
     fn parse(line: &str) -> Result<Command, String> {
@@ -345,7 +345,7 @@ mod tests {
                 Command::Check {
                     input: Input::Policy {
                         sandbox: "writer".into(),
-                        fresh: true,
+                        presence: Presence::New,
                         policy: "w.yaml".into(),
                         catalog: "piecemeal.yaml".into(),
                     },
@@ -358,7 +358,7 @@ mod tests {
                 Command::Record {
                     input: Input::Policy {
                         sandbox: "writer".into(),
-                        fresh: false,
+                        presence: Presence::Known,
                         policy: "w.yaml".into(),
                         catalog: "c.yaml".into(),
                     },

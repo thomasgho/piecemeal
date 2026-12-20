@@ -1,0 +1,40 @@
+{
+  "method": "UpdateConfig",
+  "operation": {
+    "mergeOperations": [
+      {
+        "addRule": {
+          "rule": {
+            "binaries": [
+              {
+                "path": "/usr/bin/curl"
+              }
+            ],
+            "endpoints": [
+              {
+                "host": "example.com",
+                "port": 443.0,
+                "ports": [
+                  443.0
+                ]
+              }
+            ],
+            "name": "allow_example_com_443"
+          },
+          "ruleName": "allow_example_com_443"
+        }
+      }
+    ],
+    "sandbox": "spike-n",
+    "workspaceScope": {
+      "workspace": "default"
+    }
+  },
+  "principal": {
+    "display_name": "openshell-client",
+    "kind": "user",
+    "provider": "mtls",
+    "roles": "openshell-user",
+    "subject": "openshell-client"
+  }
+}

@@ -1,0 +1,289 @@
+//! Operations as an OpenShell gateway hands them to an interceptor before it commits them:
+//! the request as sent, in protobuf's JSON form. The fields are those of OpenShell v0.1.12.
+//! A field it does not have is not passed over, since a newer gateway may mean more by it.
+
+use super::{Endpoint, Failure, Policy};
+use crate::plan::Presence;
+use serde_json::{Map, Value};
+
+/// What an operation asks for, as far as it bears on what a sandbox can reach.
+#[derive(Debug)]
+pub enum Proposal {
+    Grant {
+        sandbox: String,
+        presence: Presence,
+        policy: Policy,
+    },
+    /// Nothing that widens what any sandbox can reach.
+    Unaffected,
+}
+
+type Fields = Map<String, Value>;
+
+const CREATE: [&str; 9] = [
+    "workspaceScope",
+    "spec",
+    "name",
+    "labels",
+    "annotations",
+    "awaitMainProcessAttachment",
+    "workloadTemplate",
+    "requestId",
+    "serviceExposures",
+];
+const SPEC: [&str; 10] = [
+    "logLevel",
+    "environment",
+    "template",
+    "policy",
+    "providers",
+    "resourceRequirements",
+    "command",
+    "tty",
+    "providerAttachmentEpoch",
+    "restartPolicy",
+];
+const UPDATE: [&str; 11] = [
+    "workspaceScope",
+    "policy",
+    "settingKey",
+    "settingValue",
+    "deleteSetting",
+    "global",
+    "mergeOperations",
+    "expectedResourceVersion",
+    "annotations",
+    "sandbox",
+    "requestId",
+];
+const POLICY: [&str; 5] = [
+    "version",
+    "filesystem",
+    "landlock",
+    "process",
+    "networkPolicies",
+];
+const RULE: [&str; 3] = ["name", "endpoints", "binaries"];
+const ENDPOINT: [&str; 26] = [
+    "host",
+    "port",
+    "ports",
+    "allowedIps",
+    "protocol",
+    "tls",
+    "enforcement",
+    "access",
+    "rules",
+    "denyRules",
+    "allowEncodedSlash",
+    "persistedQueries",
+    "graphqlPersistedQueries",
+    "graphqlMaxBodyBytes",
+    "path",
+    "websocketCredentialRewrite",
+    "requestBodyCredentialRewrite",
+    "advisorProposed",
+    "credentialSigning",
+    "signingService",
+    "signingRegion",
+    "jsonRpcMaxBodyBytes",
+    "mcp",
+    "credentialBinding",
+    "allowUninspectedCredentials",
+    "providerCredentialed",
+];
+/// Changes to a policy that leave where it leads as it was or take from it.
+const NARROWING: [&str; 5] = [
+    "removeEndpoint",
+    "removeRule",
+    "removeBinary",
+    "addDenyRules",
+    "addAllowRules",
+];
+
+fn unresolved<T>(reason: impl Into<String>) -> Result<T, Failure> {
+    Err(Failure::Unresolved(reason.into()))
+}
+
+fn fields<'a>(value: &'a Value, what: &str, known: &[&str]) -> Result<&'a Fields, Failure> {
+    let Some(fields) = value.as_object() else {
+        return unresolved(format!("{what} is not an object"));
+    };
+    match fields.keys().find(|name| !known.contains(&name.as_str())) {
+        Some(name) => unresolved(format!("{what} has the field {name}, which is not known")),
+        None => Ok(fields),
+    }
+}
+
+/// Protobuf leaves a field at its default out of the JSON form, so both mean unset.
+fn set<'a>(fields: &'a Fields, name: &str) -> Option<&'a Value> {
+    let unset = |value: &Value| match value {
+        Value::Null => true,
+        Value::Bool(flag) => !flag,
+        Value::Number(number) => number.as_f64() == Some(0.0),
+        Value::String(text) => text.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(fields) => fields.is_empty(),
+    };
+    fields.get(name).filter(|value| !unset(value))
+}
+
+fn text<'a>(fields: &'a Fields, name: &str, what: &str) -> Result<&'a str, Failure> {
+    match fields.get(name) {
+        None => Ok(""),
+        Some(Value::String(text)) => Ok(text),
+        Some(_) => unresolved(format!("{what} has a {name} that is not a string")),
+    }
+}
+
+fn list<'a>(fields: &'a Fields, name: &str, what: &str) -> Result<&'a [Value], Failure> {
+    match fields.get(name) {
+        None => Ok(&[]),
+        Some(Value::Array(items)) => Ok(items),
+        Some(_) => unresolved(format!("{what} has a {name} that is not a list")),
+    }
+}
+
+fn port(value: &Value) -> Result<u16, Failure> {
+    let whole = value.as_f64().filter(|port| port.fract() == 0.0);
+    match whole.filter(|port| (0.0..=65535.0).contains(port)) {
+        Some(port) => Ok(port as u16),
+        None => unresolved(format!("{value} is not a port")),
+    }
+}
+
+fn endpoint(value: &Value) -> Result<Endpoint, Failure> {
+    let fields = fields(value, "an endpoint", &ENDPOINT)?;
+    let mut ports = Vec::new();
+    for value in fields
+        .get("port")
+        .into_iter()
+        .chain(list(fields, "ports", "an endpoint")?)
+    {
+        ports.push(port(value)?);
+    }
+    ports.retain(|port| *port != 0);
+    ports.sort();
+    ports.dedup();
+    let host = text(fields, "host", "an endpoint")?.to_string();
+    if ports.is_empty() {
+        return unresolved(format!("the endpoint for {host:?} names no port"));
+    }
+    Ok(Endpoint {
+        host,
+        ports,
+        addresses: set(fields, "allowedIps").is_some(),
+    })
+}
+
+fn rule(value: &Value, endpoints: &mut Vec<Endpoint>) -> Result<(), Failure> {
+    let fields = fields(value, "a network rule", &RULE)?;
+    for value in list(fields, "endpoints", "a network rule")? {
+        endpoints.push(endpoint(value)?);
+    }
+    Ok(())
+}
+
+fn policy(value: &Value, endpoints: &mut Vec<Endpoint>) -> Result<(), Failure> {
+    // Middlewares, provider rules and the rest are fields this list leaves out.
+    let fields = fields(value, "a policy", &POLICY)?;
+    match fields.get("networkPolicies") {
+        None => Ok(()),
+        Some(Value::Object(rules)) => rules.values().try_for_each(|value| rule(value, endpoints)),
+        Some(_) => unresolved("networkPolicies is not a map of rules"),
+    }
+}
+
+/// A sandbox is named within its workspace.
+fn sandbox(operation: &Fields, field: &str) -> Result<String, Failure> {
+    let name = text(operation, field, "the operation")?;
+    if name.is_empty() {
+        return unresolved("the operation names no sandbox, so the gateway would choose one");
+    }
+    let scope = operation.get("workspaceScope").unwrap_or(&Value::Null);
+    let scope = fields(scope, "the workspace scope", &["workspace"])?;
+    let workspace = text(scope, "workspace", "the workspace scope")?;
+    if workspace.is_empty() {
+        return unresolved("the operation names no workspace");
+    }
+    Ok(format!("{workspace}/{name}"))
+}
+
+fn create(value: &Value) -> Result<Proposal, Failure> {
+    let operation = fields(value, "CreateSandbox", &CREATE)?;
+    let sandbox = sandbox(operation, "name")?;
+    if set(operation, "workloadTemplate").is_some() {
+        return unresolved("a workload template can bring a policy of its own");
+    }
+    if set(operation, "serviceExposures").is_some() {
+        return unresolved("an exposed service answers callers the policy does not name");
+    }
+    let spec = operation.get("spec").unwrap_or(&Value::Null);
+    let spec = fields(spec, "the sandbox spec", &SPEC)?;
+    if set(spec, "providers").is_some() {
+        return unresolved("a provider adds network rules of its own");
+    }
+    let Some(stated) = spec.get("policy") else {
+        return unresolved("a sandbox created without a policy takes one later, from inside");
+    };
+    let mut endpoints = Vec::new();
+    policy(stated, &mut endpoints)?;
+    Ok(Proposal::Grant {
+        sandbox,
+        presence: Presence::New,
+        policy: Policy {
+            endpoints,
+            unmodelled: None,
+        },
+    })
+}
+
+fn update(value: &Value) -> Result<Proposal, Failure> {
+    let operation = fields(value, "UpdateConfig", &UPDATE)?;
+    if set(operation, "global").is_some() {
+        return unresolved("a global policy replaces every sandbox's own");
+    }
+    let setting = ["settingKey", "settingValue", "deleteSetting"];
+    if setting.iter().any(|name| set(operation, name).is_some()) {
+        return unresolved("a setting can change how policies are approved");
+    }
+    let sandbox = sandbox(operation, "sandbox")?;
+    let mut endpoints = Vec::new();
+    if let Some(stated) = operation.get("policy") {
+        policy(stated, &mut endpoints)?;
+    }
+    for merge in list(operation, "mergeOperations", "UpdateConfig")? {
+        let merge = merge.as_object().filter(|merge| merge.len() == 1);
+        match merge.and_then(|merge| merge.iter().next()) {
+            Some((kind, added)) if kind == "addRule" => {
+                let added = fields(added, "addRule", &["ruleName", "rule"])?;
+                rule(added.get("rule").unwrap_or(&Value::Null), &mut endpoints)?;
+            }
+            Some((kind, _)) if NARROWING.contains(&kind.as_str()) => {}
+            _ => return unresolved("a merge operation is of a kind that is not known"),
+        }
+    }
+    if endpoints.is_empty() {
+        return Ok(Proposal::Unaffected);
+    }
+    Ok(Proposal::Grant {
+        sandbox,
+        // The gateway refuses an update to a sandbox it does not have.
+        presence: Presence::Any,
+        policy: Policy {
+            endpoints,
+            unmodelled: None,
+        },
+    })
+}
+
+pub fn read(method: &str, operation: &Value) -> Result<Proposal, Failure> {
+    match method {
+        "CreateSandbox" => create(operation),
+        "UpdateConfig" => update(operation),
+        _ => unresolved(format!("{method} is not an operation this version decides")),
+    }
+}
+
+#[cfg(test)]
+mod tests;

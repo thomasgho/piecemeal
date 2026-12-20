@@ -22,3 +22,7 @@ test = false
 [[test]]
 name = "ledger"
 test = false
+
+[[test]]
+name = "admission"
+test = false

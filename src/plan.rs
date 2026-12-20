@@ -21,8 +21,18 @@ pub struct Origin {
     /// Identifies the catalog the policy was read against.
     pub(crate) catalog: String,
     pub sandbox: String,
-    /// Whether the sandbox is new, as opposed to one whose policy changes.
-    pub fresh: bool,
+    pub presence: Presence,
+}
+
+/// What the ledger must already hold of a sandbox for a plan to continue it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Presence {
+    /// No approved entry names it. A name with a history is not a new sandbox.
+    New,
+    /// An approved entry names it. A misspelt name is not a sandbox with no history.
+    Known,
+    /// Either, where the gateway vouches for the name.
+    Any,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

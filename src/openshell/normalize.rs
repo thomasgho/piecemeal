@@ -1,6 +1,6 @@
 use super::{Endpoint, Failure, Policy};
 use crate::catalog::{Catalog, Class, PUBLIC, hostname, is_address, is_plain_address};
-use crate::plan::{Edge, Origin, Plan, alike, validate_name};
+use crate::plan::{Edge, Origin, Plan, Presence, alike, validate_name};
 use std::collections::BTreeSet;
 
 /// Names OpenShell resolves to the machine the gateway runs on.
@@ -121,8 +121,8 @@ pub(crate) fn edges(
     sandbox: &str,
     policy: &Policy,
 ) -> Result<BTreeSet<Edge>, Failure> {
-    if policy.middlewares {
-        return unresolved("network_middlewares can pass traffic on and are not modelled".into());
+    if let Some(reason) = &policy.unmodelled {
+        return unresolved(reason.clone());
     }
     let endpoints: BTreeSet<&Endpoint> = policy.endpoints.iter().collect();
     let wildcards = endpoints
@@ -145,7 +145,7 @@ pub(crate) fn edges(
 pub fn plan(
     catalog: &Catalog,
     sandbox: &str,
-    fresh: bool,
+    presence: Presence,
     policy: &Policy,
 ) -> Result<(Origin, Option<Plan>), Failure> {
     let named = |pick: fn(&Class) -> Option<&String>| -> Vec<String> {
@@ -177,7 +177,7 @@ pub fn plan(
     let origin = Origin {
         catalog: catalog.digest().to_string(),
         sandbox: sandbox.to_string(),
-        fresh,
+        presence,
     };
     let edges = edges(catalog, sandbox, policy)?;
     if edges.is_empty() {

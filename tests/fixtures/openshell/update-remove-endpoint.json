@@ -1,0 +1,24 @@
+{
+  "method": "UpdateConfig",
+  "operation": {
+    "mergeOperations": [
+      {
+        "removeEndpoint": {
+          "host": "www.gnu.org",
+          "port": 443.0
+        }
+      }
+    ],
+    "sandbox": "spike-n",
+    "workspaceScope": {
+      "workspace": "default"
+    }
+  },
+  "principal": {
+    "display_name": "openshell-client",
+    "kind": "user",
+    "provider": "mtls",
+    "roles": "openshell-user",
+    "subject": "openshell-client"
+  }
+}

@@ -5,7 +5,7 @@ use args::{Command, Format, Input, Template};
 use piecemeal::catalog::Catalog;
 use piecemeal::ledger::{self, History, Ledger, Replay};
 use piecemeal::openshell::{self, Failure, Policy};
-use piecemeal::{Decision, Kernel, Origin, Outcome, PROTOCOL, Plan};
+use piecemeal::{Decision, Kernel, Origin, Outcome, PROTOCOL, Plan, Presence};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
@@ -137,20 +137,20 @@ enum Loaded {
 }
 
 fn load(input: &Input) -> Result<Loaded, String> {
-    let (sandbox, fresh, policy, catalog) = match input {
+    let (sandbox, presence, policy, catalog) = match input {
         Input::Plan(path) => return Ok(Loaded::Plan(read(path)?, path.display().to_string())),
         Input::Policy {
             sandbox,
-            fresh,
+            presence,
             policy,
             catalog,
-        } => (sandbox, *fresh, policy, catalog),
+        } => (sandbox, *presence, policy, catalog),
     };
     let open = |path: &Path| File::open(path).map_err(|e| e.to_string());
     let classified = named(catalog, open(catalog).and_then(Catalog::read))?;
     let document = named(policy, open(policy).and_then(Policy::read))?;
     let title = format!("{} as {sandbox}", policy.display());
-    match openshell::plan(&classified, sandbox, fresh, &document) {
+    match openshell::plan(&classified, sandbox, presence, &document) {
         Ok((_, Some(plan))) => Ok(Loaded::Plan(plan, title)),
         Ok((origin, None)) => Ok(Loaded::Nothing(origin, title)),
         Err(Failure::Invalid(error)) => named(policy, Err(error)),
@@ -177,7 +177,7 @@ fn nothing(
     format: Format,
 ) -> Result<ExitCode, String> {
     let recorded = match ledger {
-        None if origin.fresh => None,
+        None if origin.presence == Presence::New => None,
         None => return Err(unknown(&origin.sandbox)),
         Some(ledger) => {
             let (history, _) = verified(ledger)?;
@@ -216,7 +216,10 @@ fn check(input: &Input, ledger: Option<&Ledger>, format: Format) -> Result<ExitC
                 let unused = format!("{name} is a source or sink that no step uses");
                 return named(path, Err(unused));
             }
-            if let Some(origin) = plan.origin().filter(|origin| !origin.fresh) {
+            if let Some(origin) = plan
+                .origin()
+                .filter(|origin| origin.presence != Presence::New)
+            {
                 return Err(unknown(&origin.sandbox));
             }
             (None, kernel.check(&plan)?.decisions)

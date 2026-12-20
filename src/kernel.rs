@@ -71,6 +71,11 @@ pub enum Answer {
 }
 
 impl Kernel {
+    /// The kernel at a path. A build that recorded its kernel's digest still runs no other.
+    pub fn at(path: PathBuf) -> Self {
+        Self { path }
+    }
+
     /// The kernel installed beside this command.
     pub fn bundled() -> Result<Self, String> {
         let executable = env::current_exe()

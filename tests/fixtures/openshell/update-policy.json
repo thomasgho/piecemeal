@@ -1,0 +1,108 @@
+{
+  "method": "UpdateConfig",
+  "operation": {
+    "policy": {
+      "filesystem": {
+        "includeWorkdir": true,
+        "readOnly": [
+          "/bin",
+          "/usr",
+          "/lib",
+          "/proc",
+          "/dev/urandom",
+          "/etc",
+          "/var/log"
+        ],
+        "readWrite": [
+          "/tmp",
+          "/dev/null"
+        ]
+      },
+      "landlock": {
+        "compatibility": "best_effort"
+      },
+      "networkPolicies": {
+        "allow_example_com_443": {
+          "binaries": [
+            {
+              "path": "/usr/bin/curl"
+            }
+          ],
+          "endpoints": [
+            {
+              "host": "example.com",
+              "port": 443.0,
+              "ports": [
+                443.0
+              ]
+            }
+          ],
+          "name": "allow_example_com_443"
+        },
+        "allow_five_example_org_443": {
+          "binaries": [
+            {
+              "path": "/usr/bin/curl"
+            }
+          ],
+          "endpoints": [
+            {
+              "host": "five.example.org",
+              "port": 443.0,
+              "ports": [
+                443.0
+              ]
+            }
+          ],
+          "name": "allow_five_example_org_443"
+        },
+        "allow_one_example_org_443": {
+          "binaries": [
+            {
+              "path": "/usr/bin/curl"
+            }
+          ],
+          "endpoints": [
+            {
+              "host": "one.example.org",
+              "port": 443.0,
+              "ports": [
+                443.0
+              ]
+            }
+          ],
+          "name": "allow_one_example_org_443"
+        },
+        "allow_three_example_org_443": {
+          "binaries": [
+            {
+              "path": "/usr/bin/curl"
+            }
+          ],
+          "endpoints": [
+            {
+              "host": "three.example.org",
+              "port": 443.0,
+              "ports": [
+                443.0
+              ]
+            }
+          ],
+          "name": "allow_three_example_org_443"
+        }
+      },
+      "version": 1.0
+    },
+    "sandbox": "spike-n",
+    "workspaceScope": {
+      "workspace": "default"
+    }
+  },
+  "principal": {
+    "display_name": "openshell-client",
+    "kind": "user",
+    "provider": "mtls",
+    "roles": "openshell-user",
+    "subject": "openshell-client"
+  }
+}

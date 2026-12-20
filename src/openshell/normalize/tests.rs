@@ -1,7 +1,7 @@
 use super::super::{Failure, Policy};
 use super::{edges, matches, plan};
 use crate::catalog::{Catalog, Class, PUBLIC};
-use crate::plan::Edge;
+use crate::plan::{Edge, Presence};
 use std::collections::BTreeSet;
 
 const CATALOG: &str = include_str!("../../../examples/release/piecemeal.yaml");
@@ -45,14 +45,14 @@ fn the_release_policies_become_the_edges_of_the_release_plan() {
             edge("publisher", "release-collector"),
         ])
     );
-    let (origin, built) = plan(&catalog(), "writer", true, &read(WRITER)).unwrap();
+    let (origin, built) = plan(&catalog(), "writer", Presence::New, &read(WRITER)).unwrap();
     let built = built.unwrap();
     assert_eq!(built.sources, ["customer-data"]);
     assert_eq!(built.sinks, ["release-collector", PUBLIC]);
     assert_eq!(built.origin(), Some(&origin));
-    assert_eq!((origin.sandbox.as_str(), origin.fresh), ("writer", true));
+    assert_eq!(origin.sandbox, "writer");
     assert_eq!(origin.catalog, catalog().digest());
-    let (_, idle) = plan(&catalog(), "idle", false, &read("version: 1")).unwrap();
+    let (_, idle) = plan(&catalog(), "idle", Presence::Known, &read("version: 1")).unwrap();
     assert!(idle.is_none());
 }
 
@@ -199,10 +199,10 @@ fn a_destination_that_cannot_be_classified_is_never_guessed() {
     ));
     let anywhere = policy("{host: example.com, port: 443}");
     for name in ["docs", "Public", "customer_data", "customerdata", "a b"] {
-        let invalid = plan(&catalog(), name, true, &anywhere);
+        let invalid = plan(&catalog(), name, Presence::New, &anywhere);
         assert!(matches!(invalid, Err(Failure::Invalid(_))), "{name}");
         let idle = Policy::read(&b"version: 1"[..]).unwrap();
-        let invalid = plan(&catalog(), name, true, &idle);
+        let invalid = plan(&catalog(), name, Presence::New, &idle);
         assert!(matches!(invalid, Err(Failure::Invalid(_))), "{name}");
     }
 

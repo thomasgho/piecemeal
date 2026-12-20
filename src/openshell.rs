@@ -3,6 +3,7 @@
 //! field there is an error. What lies inside a field that is not read is not checked.
 
 mod normalize;
+pub mod request;
 
 use crate::yaml::{self, Text, counted, counted_map};
 use serde::Deserialize;
@@ -27,7 +28,8 @@ pub enum Failure {
 #[derive(Debug)]
 pub struct Policy {
     endpoints: Vec<Endpoint>,
-    middlewares: bool,
+    /// Why the policy reaches further than its endpoints show, if it does.
+    unmodelled: Option<String>,
 }
 
 /// The part of an endpoint that says where it leads. The rest limits what may be sent
@@ -162,7 +164,9 @@ impl Policy {
         let rules = document.network_policies.into_values();
         Ok(Self {
             endpoints: rules.flat_map(|rule| rule.endpoints).collect(),
-            middlewares: !document.network_middlewares.is_empty(),
+            unmodelled: (!document.network_middlewares.is_empty()).then(|| {
+                "network_middlewares can pass traffic on and are not modelled".to_string()
+            }),
         })
     }
 }

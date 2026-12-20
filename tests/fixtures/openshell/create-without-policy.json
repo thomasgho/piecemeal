@@ -1,0 +1,24 @@
+{
+  "method": "CreateSandbox",
+  "operation": {
+    "awaitMainProcessAttachment": true,
+    "name": "spike-a",
+    "spec": {
+      "command": [
+        "sleep",
+        "3600"
+      ],
+      "restartPolicy": "SANDBOX_RESTART_POLICY_NEVER"
+    },
+    "workspaceScope": {
+      "workspace": "default"
+    }
+  },
+  "principal": {
+    "display_name": "openshell-client",
+    "kind": "user",
+    "provider": "mtls",
+    "roles": "openshell-user",
+    "subject": "openshell-client"
+  }
+}
