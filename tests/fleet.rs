@@ -23,6 +23,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 type Edge = (String, String);
+/// A node and the endpoints of a policy it was given, as written.
+type Policy = (String, Vec<(String, u16)>);
 
 /// A small generator, so that a failure can be reproduced from its seed.
 struct Random(u64);
@@ -185,6 +187,8 @@ struct Model {
     gone: BTreeSet<String>,
     /// What was approved, in order.
     took_effect: Vec<Effect>,
+    /// The policies that took effect, by the node they were given to.
+    noted: BTreeSet<Policy>,
 }
 
 /// A change that took effect: what a node was given, as the endpoints of its policy, or
@@ -248,9 +252,18 @@ impl Model {
         }
     }
 
-    fn decide(&mut self, fleet: &Fleet, granted: BTreeSet<Edge>) -> Expected {
-        if granted.is_subset(&self.approved) {
+    /// Decides what the endpoints of a policy give a node. A policy that is let through is
+    /// recorded once for where it leads, also where it gives nothing new.
+    fn decide(&mut self, fleet: &Fleet, granted: BTreeSet<Edge>, policy: &Policy) -> Expected {
+        let noted = policy.1.is_empty() || self.noted.contains(policy);
+        if granted.is_subset(&self.approved) && noted {
             return Expected::Unaffected;
+        }
+        if granted.is_subset(&self.approved) {
+            self.recorded += 1;
+            self.standing.clear();
+            self.noted.insert(policy.clone());
+            return Expected::Approved(self.recorded, BTreeSet::new());
         }
         if let Some(revision) = self.standing.get(&granted) {
             return Expected::Rejected(*revision);
@@ -266,6 +279,7 @@ impl Model {
         self.ever.extend(granted);
         self.approved = wider;
         self.standing.clear();
+        self.noted.insert(policy.clone());
         let newly = after.difference(&before).cloned().collect();
         self.exposed = after;
         Expected::Approved(self.recorded, newly)
@@ -276,14 +290,18 @@ impl Model {
     fn observe(&mut self, report: &Report) -> Option<usize> {
         let id = match report {
             Report::Created(name, id) => {
-                if !self.gone.contains(id) {
-                    self.names.entry(name.clone()).or_default().reported = Some(id.clone());
+                // A report counts under a name a creation was let through for, and not
+                // for a sandbox that is known to be gone.
+                let awaited = self.names.get_mut(name).filter(|name| name.creations > 0);
+                if let Some(name) = awaited.filter(|_| !self.gone.contains(id)) {
+                    name.reported = Some(id.clone());
                 }
                 return None;
             }
             Report::Deleted(_, false) => return None,
             Report::Deleted(id, true) => id,
         };
+        self.gone.insert(id.clone());
         let stands = |name: &&Name| name.reported.as_ref() == Some(id) && name.creations == 1;
         let name = (self.names.iter())
             .find(|(_, name)| stands(name))?
@@ -303,7 +321,6 @@ impl Model {
         let name = self.names.get_mut(&name).unwrap();
         name.ended += usize::from(ended.is_some());
         (name.creations, name.reported) = (0, None);
-        self.gone.insert(id.clone());
         ended
     }
 }
@@ -497,8 +514,9 @@ fn operation(
             all.extend(edges?);
             Some(all)
         });
+    let given = (sandbox.clone(), endpoints.clone());
     let decided = |model: &mut Model| match reached.clone() {
-        Some(edges) => model.decide(fleet, edges),
+        Some(edges) => model.decide(fleet, edges, &given),
         None => Expected::Unresolved,
     };
     // A sandbox syncs its own policy, and anyone may change it.
@@ -506,9 +524,10 @@ fn operation(
     let asking = asking.filter(|sandbox| sandbox.granted.is_some());
     let asking = asking.map(|sandbox| sandbox.id.clone());
     // A change is added to what the sandbox was given before, which is known only of the
-    // sandbox the gateway reported creating. One that adds nothing needs no such thing.
+    // sandbox the gateway reported creating. One that names no endpoint needs no such
+    // thing.
     let changed = |model: &mut Model| match &reached {
-        Some(edges) if !edges.is_empty() && !model.speaks_for(&name, asking.as_deref()) => {
+        Some(_) if !endpoints.is_empty() && !model.speaks_for(&name, asking.as_deref()) => {
             Expected::Unresolved
         }
         _ => decided(model),
@@ -590,7 +609,8 @@ fn decided_again(fleet: &Fleet, took_effect: &[Effect]) -> Result<Model, (usize,
                         Some(all)
                     });
                 let edges = reached.ok_or((*revision, "cannot be classified"))?;
-                if let Expected::Rejected(_) = model.decide(fleet, edges) {
+                let policy = (node.clone(), endpoints.clone());
+                if let Expected::Rejected(_) = model.decide(fleet, edges, &policy) {
                     return Err((*revision, "would have been refused"));
                 }
             }

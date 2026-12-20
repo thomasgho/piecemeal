@@ -766,7 +766,45 @@ fn a_lost_record_of_names_is_brought_up_to_the_ledger() {
         gate.observe("CreateSandbox", &created("a", "id-1"))
             .unwrap();
         assert_eq!(gate.observe("DeleteSandbox", &gone("id-1")).unwrap(), None);
+        // A record that did not follow the ledger no longer says which sandbox a name
+        // stands for: reports from before may still arrive. No deletion ends grants.
+        assert!(!gate.ends_grants().unwrap());
+        let fresh = decide("CreateSandbox", create("b", &[COLLECTOR]));
+        assert!(matches!(fresh, Ruling::Approved { .. }), "{fresh:?}");
+        gate.observe("CreateSandbox", &created("b", "id-5"))
+            .unwrap();
+        assert_eq!(gate.observe("DeleteSandbox", &gone("id-5")).unwrap(), None);
     }
+}
+
+/// A record of names that followed its ledger is still good after a restart, and a report
+/// under a name nothing was created under changes nothing.
+#[test]
+fn a_record_that_followed_the_ledger_ends_grants_after_a_restart() {
+    let ledger = scratch("followed");
+    let gone = |id: &str| deleted(id, "DELETION_OUTCOME_COMPLETED");
+    {
+        let gate = gate(&ledger);
+        let made = gate.decide("CreateSandbox", &create("a", &[COLLECTOR]), None);
+        assert!(matches!(made, Ok(Ruling::Approved { revision: 1, .. })));
+        gate.observe("CreateSandbox", &created("a", "id-1"))
+            .unwrap();
+        // The gateway never asked to create this one. It is asked about, and reported.
+        let asked = update("old", json!({"policy": policy(&[DOCS])}));
+        let asked = gate.decide("UpdateConfig", &asked, None);
+        assert!(matches!(asked, Ok(Ruling::Unresolved(_))));
+        gate.observe("CreateSandbox", &created("old", "id-0"))
+            .unwrap();
+    }
+    let gate = gate(&ledger);
+    assert!(gate.ends_grants().unwrap());
+    let widened = update("old", json!({"policy": policy(&[DOCS])}));
+    let widened = gate.decide("UpdateConfig", &widened, None).unwrap();
+    assert!(matches!(widened, Ruling::Unresolved(reason) if reason.contains("has not reported")));
+    assert_eq!(
+        gate.observe("DeleteSandbox", &gone("id-1")).unwrap(),
+        Some(2)
+    );
 }
 
 /// A gate answers from the ledger as the file holds it now, also where it would not have
@@ -894,4 +932,72 @@ fn a_history_is_decided_again_under_another_catalog() {
         taken.to_string().contains("there is a file here already"),
         "{taken}"
     );
+}
+
+/// A grant that is let through is recorded for what it was decided from, also where it
+/// adds no edge: under another catalog the same endpoints may lead somewhere.
+#[test]
+fn a_stricter_catalog_is_put_to_grants_that_added_nothing() {
+    let ledger = scratch("noted");
+    let trusting = CATALOG.replace("trusted:", "trusted:\n  - https://pypi.org");
+    let trusting = || Catalog::read(trusting.as_bytes()).unwrap();
+    let strict = || Catalog::read(CATALOG.as_bytes()).unwrap();
+    let gate = with_catalog(&ledger, trusting());
+    let create = |gate: &Adapter, name: &str, hosts: &[&str]| {
+        gate.decide("CreateSandbox", &create(name, hosts), None)
+            .unwrap()
+    };
+    let noted = |revision| Ruling::Approved {
+        revision,
+        newly_exposed: vec![],
+    };
+
+    // The index is trusted, so the agent is given no edge. It is recorded all the same,
+    // once.
+    assert_eq!(create(&gate, "agent", &["pypi.org"]), noted(1));
+    assert_eq!(create(&gate, "agent", &["pypi.org"]), Ruling::Unaffected);
+    // So is a policy that names another host and gives edges that are in force already.
+    assert!(matches!(
+        create(&gate, "reader", &[DOCS]),
+        Ruling::Approved { revision: 2, .. }
+    ));
+    assert_eq!(create(&gate, "reader", &[DOCS, "pypi.org"]), noted(3));
+    // A policy that leads nowhere under any catalog is not.
+    assert_eq!(create(&gate, "idle", &[]), Ruling::Unaffected);
+
+    let history = |path: &Path| {
+        let recorded = Ledger {
+            path: path.to_path_buf(),
+            head: None,
+        };
+        ledger::verified(&kernel(), &recorded).unwrap().0
+    };
+    // Without that trust the agent reaches a host nobody listed, and cannot be given the
+    // secret. The same holds after going to the trusting catalog and back.
+    let stricter = ledger.with_file_name("strict.sqlite");
+    assert_eq!(
+        openshell::rebase(kernel(), &history(&ledger), strict(), &stricter).unwrap(),
+        3
+    );
+    let back = ledger.with_file_name("back.sqlite");
+    assert_eq!(
+        openshell::rebase(kernel(), &history(&stricter), trusting(), &back).unwrap(),
+        3
+    );
+    let again = ledger.with_file_name("again.sqlite");
+    assert_eq!(
+        openshell::rebase(kernel(), &history(&back), strict(), &again).unwrap(),
+        3
+    );
+    for rebased in [&stricter, &again] {
+        let gate = with_catalog(rebased, strict());
+        let secret = create(&gate, "agent", &[CUSTOMERS]);
+        let route = ["customer-data", "default/agent", "public"];
+        assert!(matches!(secret, Ruling::Rejected { route: found, .. } if found == route));
+    }
+    // Under the trusting catalog it still can.
+    assert!(matches!(
+        create(&gate, "agent", &[CUSTOMERS]),
+        Ruling::Approved { .. }
+    ));
 }

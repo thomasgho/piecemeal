@@ -141,7 +141,10 @@ pub(super) fn entry_text(revision: usize, file: &Path, history: &History) -> Str
     };
     let mut lines = vec![
         format!("Revision {revision} of {}", file.display()),
-        format!("Change   {verb} {}", edges(changed).join(", ")),
+        match changed.is_empty() {
+            true => "Change   none: recorded for what it was decided from".to_string(),
+            false => format!("Change   {verb} {}", edges(changed).join(", ")),
+        },
     ];
     if let Some(basis) = &entry.basis {
         lines.push(format!("From     {}", basis_text(basis)));

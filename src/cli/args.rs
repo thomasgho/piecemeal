@@ -1,4 +1,4 @@
-use super::{DEFAULT_CATALOG, DEFAULT_PLAN, LEDGER};
+use super::{DEFAULT_CATALOG, DEFAULT_PLAN, LEDGER, REBASED};
 use piecemeal::Presence;
 use piecemeal::error::{self, Error, Result};
 use piecemeal::ledger::Ledger;
@@ -335,7 +335,7 @@ impl Command {
                         head: given.head()?,
                     },
                     catalog: given.required("--catalog")?,
-                    out: state.join(format!("{LEDGER}.rebased")),
+                    out: state.join(REBASED),
                     state: Some(state),
                 },
                 None => Self::Rebase {

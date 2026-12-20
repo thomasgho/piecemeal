@@ -112,7 +112,7 @@ fn recorded_decisions_follow_their_steps_and_are_not_answered_again() {
 
 #[test]
 fn a_name_that_would_be_read_as_something_else_is_never_sent() {
-    let long = "a".repeat(129);
+    let long = "a".repeat(161);
     for name in ["", "a b", "a\nadd a b", "a\tb", "caf\u{e9}", long.as_str()] {
         let name = name.to_string();
         let mut plan = plan();

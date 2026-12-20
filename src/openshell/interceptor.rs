@@ -177,7 +177,13 @@ impl Interceptor {
                 let revision = self.adapter.observe(method, &json(&response))?;
                 return Ok(self.answer("observed", revision, None));
             }
-            // Nothing else is bound, and no other phase can refuse a grant.
+            // A report of something else changes nothing here.
+            Some(Phase::PostCommit(_)) => return Ok(self.answer("not-asked", None, None)),
+            // No other phase is bound. A gateway that asks in one all the same is not
+            // answered while enforcing, so that its failure policy applies.
+            _ if self.adapter.mode() == Mode::Enforcing => {
+                return error::invalid("only the validate and post_commit phases are answered");
+            }
             _ => return Ok(self.answer("not-asked", None, None)),
         };
         // A sandbox that asks is known by the id the gateway gave it.

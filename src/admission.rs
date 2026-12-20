@@ -16,13 +16,17 @@ pub struct Grant {
     /// Whether a person typed the subject's name, as opposed to a system that keeps it.
     pub typed: bool,
     pub edges: Vec<Edge>,
-    /// What the edges were worked out from, which is recorded with the decision.
+    /// What the edges were worked out from, which is recorded with the decision. A grant
+    /// that is let through is recorded for it even where it adds no edge, so that the
+    /// history can be decided again in full under another reading of what it was
+    /// worked out from.
     pub basis: Option<serde_json::Value>,
 }
 
 impl Grant {
-    /// The plan that adds the edges to those in force, or none if there are none. The
-    /// subject joins the nodes the catalog names and must not be mistaken for one.
+    /// The plan that adds the edges to those in force. There is none for a grant that adds
+    /// nothing and was worked out from nothing that needs recording. The subject joins the
+    /// nodes the catalog names and must not be mistaken for one.
     pub fn plan(&self, catalog: &Catalog) -> Result<(Origin, Option<Plan>)> {
         let sources = catalog.sources();
         let mut sinks = catalog.sinks();
@@ -49,7 +53,7 @@ impl Grant {
             typed: self.typed,
             basis: self.basis.clone(),
         };
-        if self.edges.is_empty() {
+        if self.edges.is_empty() && self.basis.is_none() {
             return Ok((origin, None));
         }
         let change = Change::Add(self.edges.clone());
@@ -61,7 +65,8 @@ impl Grant {
 /// What was decided about one grant.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Ruling {
-    /// Nothing new would be granted, so nothing was recorded.
+    /// Nothing new would be granted and nothing new was learned of the subject, so nothing
+    /// was recorded.
     Unaffected,
     Approved {
         revision: usize,
@@ -247,9 +252,10 @@ impl Gate {
             Some(live) => live,
             None => live.insert(Live::create(&self.kernel, &self.ledger, plan)?),
         };
-        // The same grant is often asked for again. What is already in force needs no
-        // decision and no entry.
-        if live.granted(&plan.added())? {
+        // The same grant is often asked for again. What is already in force, from what the
+        // ledger already holds, needs no decision and no entry.
+        let noted = (origin.basis.as_ref()).is_none_or(|basis| live.notes(basis));
+        if noted && live.granted(&plan.added())? {
             return Ok(Some(Ruling::Unaffected));
         }
         // A caller that is refused tends to ask again. The refusal stands while nothing has

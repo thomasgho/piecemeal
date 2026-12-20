@@ -13,7 +13,7 @@ structure Request where
 
 /-- Names are compared byte for byte, so only characters with one encoding are accepted. -/
 private def validName (name : String) : Bool :=
-  !name.isEmpty && name.length ≤ 128 &&
+  !name.isEmpty && name.length ≤ 160 &&
     name.toList.all (fun char ↦ char.isAlphanum || "_-.:/".toList.contains char)
 
 private def pairs : List Node → Except String (List Edge)
@@ -46,7 +46,7 @@ before it. Steps are kept newest first. -/
 private def readStep (steps : List (Change × Option Decision)) (text : String) :
     Except String (List (Change × Option Decision)) :=
   match text.splitOn " ", steps with
-  | "add" :: names@(_ :: _), _ => do return (.add (← pairs names), none) :: steps
+  | "add" :: names, _ => do return (.add (← pairs names), none) :: steps
   | "remove" :: names@(_ :: _), _ => do return (.remove (← pairs names), none) :: steps
   | "approve" :: nodes, (change, none) :: earlier =>
     pure ((change, some (.approve nodes)) :: earlier)
@@ -129,7 +129,7 @@ def Session.start (version sources sinks : String) : Except String (Session × S
 
 private def readChange (text : String) : Except String Change := do
   let change ← match text.splitOn " " with
-    | "add" :: names@(_ :: _) => pure (Change.add (← pairs names))
+    | "add" :: names => pure (Change.add (← pairs names))
     | "remove" :: names@(_ :: _) => pure (Change.remove (← pairs names))
     | _ => throw s!"unexpected line: {text}"
   unless (names (change, none)).all validName do throw "invalid node name"

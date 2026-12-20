@@ -92,8 +92,8 @@ steps:
 
 #[test]
 fn the_longest_name_with_every_allowed_character_is_accepted() {
-    let name = format!("{}_-.:/Az09", "n".repeat(119));
-    assert_eq!(name.len(), 128);
+    let name = format!("{}_-.:/Az09", "n".repeat(151));
+    assert_eq!(name.len(), 160);
     let result = check(&format!(
         "version: 1\nsources: [s]\nsinks: [t]\nnodes: ['{name}', m]\nsteps:\n  - add: [[s, '{name}'], [m, t]]\n"
     ));
@@ -123,7 +123,14 @@ fn the_kernel_answers_the_fixture_request_with_the_fixture_response() {
 fn the_kernel_refuses_a_request_it_cannot_read_in_full() {
     let valid = "piecemeal/1\nsources s\nsinks t\nadd s a\n";
     assert!(kernel(valid).status.success());
-    let long = format!("sinks {}", "t".repeat(129));
+    // A change may add nothing. It is recorded for what it was decided from.
+    let nothing = kernel("piecemeal/1\nsources s\nsinks t\nadd\nadd s a\n");
+    let answered = String::from_utf8(nothing.stdout).unwrap();
+    assert!(
+        answered.ends_with("\n\napprove\napprove a\ngrants s a\nexposed s a\n"),
+        "{answered}"
+    );
+    let long = format!("sinks {}", "t".repeat(161));
     for (old, new) in [
         ("piecemeal/1", "piecemeal/0"),
         ("piecemeal/1\n", ""),
@@ -138,14 +145,15 @@ fn the_kernel_refuses_a_request_it_cannot_read_in_full() {
         ("sinks t", "sinks \u{fffd}"),
         ("sinks t", long.as_str()),
         ("add s a\n", ""),
-        ("add s a", "add"),
+        ("add s a", "add "),
+        ("add s a", "remove"),
         ("add s a", "add s"),
         ("add s a", "add s a b"),
         ("add s a", "add s  a"),
         ("add s a", "add s a "),
         ("add s a", " add s a"),
         ("add s a", "grant s a"),
-        ("add s a", "add s a\nadd"),
+        ("add s a", "add s a\nadd "),
         ("add s a", "approve\nadd s a"),
         ("add s a", "add s a\napprove\napprove"),
         ("add s a", "add s\ta"),

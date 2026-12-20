@@ -41,7 +41,7 @@ fn invalid_inputs_never_produce_a_verdict() {
         "version: 1\nsources: [x]\nsinks: [y]\nsteps: [{add: [[x, caf\u{e9}]]}]",
         &format!(
             "version: 1\nsources: [x]\nsinks: [y]\nsteps: [{{add: [[x, {}]]}}]",
-            "n".repeat(129)
+            "n".repeat(161)
         ),
     ] {
         let result = run(

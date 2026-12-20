@@ -367,10 +367,10 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
         "{}",
         foreign.reason
     );
+    // A phase that is not bound is not answered, so that the gateway does not go on.
     other.phase = None;
-    let unasked: InterceptorResult = served.call("Evaluate", other).unwrap();
-    assert!(unasked.allowed);
-    assert_eq!(unasked.log_annotations["piecemeal.decision"], "not-asked");
+    let unasked: Result<InterceptorResult, _> = served.call("Evaluate", other);
+    assert_eq!(unasked.unwrap_err().code(), tonic::Code::InvalidArgument);
 
     // The gateway reports the writer created and then deleted, which ends its grants.
     let metadata = json!({"id": "id-1", "name": "writer", "workspace": "default"});
@@ -432,7 +432,7 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     }
 
     // A state directory others can write to could be given an older ledger.
-    fs::set_permissions(&state, fs::Permissions::from_mode(0o755)).unwrap();
+    fs::set_permissions(&state, fs::Permissions::from_mode(0o750)).unwrap();
     let message = refuses_to_serve(&state, "examples/release/piecemeal.yaml");
     assert!(message.contains("open to other users"), "{message}");
 }
@@ -468,6 +468,10 @@ fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
     // What was recorded while nothing was enforced knows less than the fleet does.
     let message = refuses_to_serve(&state, "examples/release/piecemeal.yaml");
     assert!(message.contains("recorded without enforcing"), "{message}");
+    // The ledger says so itself, with or without the record of names beside it.
+    fs::remove_file(state.join("sandboxes.sqlite")).unwrap();
+    let message = refuses_to_serve(&state, "examples/release/piecemeal.yaml");
+    assert!(message.contains("recorded without enforcing"), "{message}");
     let traced: Vec<Value> = fs::read_to_string(&trace)
         .unwrap()
         .lines()
@@ -496,6 +500,8 @@ fn a_served_ledger_is_decided_again_under_another_catalog() {
     assert!(!agent(&served, &["pypi.org", CUSTOMERS]).allowed);
     let reader = served.evaluate("CreateSandbox", "user", create("reader", &[DOCS]));
     assert!(reader.allowed);
+    let metadata = json!({"id": "id-7", "name": "reader", "workspace": "default"});
+    served.observe("CreateSandbox", json!({"sandbox": {"metadata": metadata}}));
 
     let trusting = served.state.join("trusting.yaml");
     let listed = fs::read_to_string(catalog).unwrap();
@@ -516,6 +522,11 @@ fn a_served_ledger_is_decided_again_under_another_catalog() {
     assert!(String::from_utf8_lossy(&serving.stderr).contains("Stop it first"));
 
     let state = served.stop();
+    // What a rebase that was cut short left behind stops the interceptor from starting,
+    // and the next rebase clears it away.
+    fs::write(state.join("ledger.sqlite.rebased"), "").unwrap();
+    let unfinished = refuses_to_serve(&state, catalog);
+    assert!(unfinished.contains("did not finish"), "{unfinished}");
     let decided = rebase(&state);
     let said = String::from_utf8_lossy(&decided.stdout);
     assert!(
@@ -546,5 +557,9 @@ fn a_served_ledger_is_decided_again_under_another_catalog() {
         &["--enforce", "--config", trusting.to_str().unwrap()],
     );
     assert!(agent(&again, &["pypi.org", CUSTOMERS]).allowed);
+    // The record of names followed the ledger, so the reader's deletion ends its grants.
+    let gone = json!({"sandboxId": "id-7", "outcome": "DELETION_OUTCOME_COMPLETED"});
+    let ended = again.observe("DeleteSandbox", gone);
+    assert!(ended.log_annotations.contains_key("piecemeal.revision"));
     again.stop();
 }

@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
 const MAX_INPUT: u64 = 1024 * 1024;
-const MAX_NAME: usize = 128;
+/// Room for a workspace and a sandbox name of 63 bytes each and the count after them.
+const MAX_NAME: usize = 160;
 
 pub type Edge = [String; 2];
 
@@ -109,11 +110,12 @@ impl Plan {
     }
 
     pub fn read(input: impl Read) -> Result<Self> {
-        yaml::read::<Document>(input, MAX_INPUT)?.validate()
+        yaml::read::<Document>(input, MAX_INPUT)?.validate(false)
     }
 
     /// A plan of one change that the command builds for itself, held to the rules of one
-    /// that was read.
+    /// that was read, but for this: it may add nothing. Such a change records what a grant
+    /// was decided from when the grant gave nothing new.
     pub(crate) fn changing(
         sources: Vec<String>,
         sinks: Vec<String>,
@@ -138,14 +140,14 @@ impl Plan {
             nodes,
             steps: vec![step],
         };
-        let mut plan = document.validate()?;
+        let mut plan = document.validate(true)?;
         plan.origin = Some(origin);
         Ok(plan)
     }
 }
 
 impl Document {
-    fn validate(self) -> Result<Plan> {
+    fn validate(self, may_add_nothing: bool) -> Result<Plan> {
         if self.version != 1 {
             return error::invalid(format!("unsupported plan version {}", self.version));
         }
@@ -171,7 +173,7 @@ impl Document {
         let mut steps = Vec::with_capacity(self.steps.len());
         for (index, step) in self.steps.into_iter().enumerate() {
             let change = step
-                .validate(&declared)
+                .validate(&declared, may_add_nothing)
                 .map_err(|error| error.within(format!("step {}", index + 1)))?;
             steps.push(change);
         }
@@ -185,7 +187,7 @@ impl Document {
 }
 
 impl Step {
-    fn validate(self, declared: &BTreeSet<&str>) -> Result<Change> {
+    fn validate(self, declared: &BTreeSet<&str>, may_add_nothing: bool) -> Result<Change> {
         for name in self.add.iter().chain(&self.remove).flatten() {
             validate_name(name)?;
             if !declared.contains(name.as_str()) {
@@ -197,6 +199,7 @@ impl Step {
         match (self.add.is_empty(), self.remove.is_empty()) {
             (false, true) => Ok(Change::Add(self.add)),
             (true, false) => Ok(Change::Remove(self.remove)),
+            (true, true) if may_add_nothing => Ok(Change::Add(Vec::new())),
             _ => error::invalid("specify either add or remove with at least one edge"),
         }
     }

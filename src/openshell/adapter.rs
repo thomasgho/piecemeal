@@ -4,7 +4,7 @@ use super::request::{self, Committed, Proposal};
 use super::sandboxes::Sandboxes;
 use super::{Failure, edges, unlisted};
 use crate::admission::{Gate, Grant, Ruling};
-use crate::error::Result;
+use crate::error::{self, Result};
 use crate::kernel::Decision;
 use crate::ledger::History;
 use crate::plan::Presence;
@@ -63,6 +63,24 @@ fn speaks_for(sandboxes: &Sandboxes, name: &str, asking: Option<&str>) -> Result
     })
 }
 
+/// Where a ledger stands: its last revision and head, or nothing if it was not started.
+pub(super) fn position(history: Option<&History>) -> String {
+    history.map_or(String::new(), |history| {
+        format!("{} {}", history.entries.len(), history.head)
+    })
+}
+
+/// Has the record of names beside a ledger follow it through being decided again.
+pub fn follow_rebase(names: &Path, before: &History, after: Option<&History>) -> Result<()> {
+    Sandboxes::moved(names, &position(Some(before)), &position(after))
+}
+
+/// Whether an entry was recorded while nothing was enforced.
+fn unenforced(history: &History) -> bool {
+    let marked = |basis: &Value| basis["advisory"].as_bool() == Some(true);
+    (history.entries.iter()).any(|entry| entry.basis.as_ref().is_some_and(marked))
+}
+
 /// The sandboxes under each name that the ledger records as deleted, by their ids.
 fn deletions(history: &History) -> BTreeMap<String, Vec<String>> {
     let mut deleted: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -83,8 +101,17 @@ impl Adapter {
     /// Opens the ledger and the record of names beside it, at `sandboxes`. Also the number
     /// of entries the ledger holds, or none if it has not been started.
     pub fn open(gate: Gate, mode: Mode, sandboxes: &Path) -> Result<(Self, Option<usize>)> {
-        let sandboxes = Sandboxes::open(sandboxes, mode == Mode::Enforcing)?;
         let entries = gate.open()?;
+        // While nothing is enforced the gateway goes on with what was refused or could not
+        // be classified, and the ledger then holds less than the fleet does.
+        if mode == Mode::Enforcing && gate.history(unenforced)? == Some(true) {
+            return error::ledger(
+                "this ledger was recorded without enforcing, when operations that were \
+                 refused went ahead. Enforce from an empty state directory",
+            );
+        }
+        let stands = gate.history(|history| position(Some(history)))?;
+        let sandboxes = Sandboxes::open(sandboxes, &stands.unwrap_or_default())?;
         // The ledger says which sandboxes each name has had. A record of names that was
         // lost, or put back as it once was, is brought up to it.
         for (name, ids) in gate.history(deletions)?.unwrap_or_default() {
@@ -104,6 +131,27 @@ impl Adapter {
 
     pub fn mode(&self) -> Mode {
         self.mode
+    }
+
+    /// Whether a deletion can still end grants: the record of names has followed the
+    /// ledger without a gap.
+    pub fn ends_grants(&self) -> Result<bool> {
+        self.sandboxes().follows()
+    }
+
+    /// What a decision was made from, marked while nothing is enforced.
+    fn noted(&self, basis: Value) -> Value {
+        let mut basis = basis;
+        if self.mode == Mode::Advisory {
+            basis["advisory"] = Value::Bool(true);
+        }
+        basis
+    }
+
+    /// Notes in the record of names where the ledger stands after a decision or a report.
+    fn stamp(&self, sandboxes: &Sandboxes) -> Result<()> {
+        let stands = self.gate.history(|history| position(Some(history)))?;
+        sandboxes.stamp(&stands.unwrap_or_default())
     }
 
     fn sandboxes(&self) -> MutexGuard<'_, Sandboxes> {
@@ -136,7 +184,7 @@ impl Adapter {
             Err(failure) => return unresolved(failure),
         };
         let grant = Grant {
-            basis: Some(policy.basis(&subject)),
+            basis: policy.basis(&subject).map(|basis| self.noted(basis)),
             subject,
             // A name the ledger holds is a sandbox whose creation the gateway refused
             // after it was approved here, or one whose deletion was not reported. It
@@ -146,7 +194,8 @@ impl Adapter {
             typed: false,
             edges: edges.into_iter().collect(),
         };
-        if !creating && !grant.edges.is_empty() && !speaks_for(&sandboxes, &sandbox, asking)? {
+        // A change whose policy leads nowhere is let through for any sandbox.
+        if !creating && grant.basis.is_some() && !speaks_for(&sandboxes, &sandbox, asking)? {
             return Ok(Ruling::Unresolved(format!(
                 "the gateway has not reported creating {sandbox} through this interceptor, so \
                  what it already reaches is not known"
@@ -158,6 +207,7 @@ impl Adapter {
         if creating && !(denied && self.mode == Mode::Enforcing) {
             sandboxes.creating(&sandbox)?;
         }
+        self.stamp(&sandboxes)?;
         Ok(ruling)
     }
 
@@ -182,13 +232,14 @@ impl Adapter {
             Committed::Created { sandbox, id } => sandboxes.bind(&sandbox, &id).map(|()| None),
             Committed::Deleted { id } => {
                 let Some(deleted) = sandboxes.deleted(&id)? else {
-                    return Ok(None);
+                    return sandboxes.gone(&id).map(|()| None);
                 };
                 // The grants are ended first, in the ledger. If the name is not then moved
                 // on here, the ledger's count of deletions moves it on at the next start.
                 let basis = json!({"node": deleted.node, "sandbox": deleted.name, "deleted": id});
-                let revision = self.gate.retire(&deleted.node, basis)?;
+                let revision = self.gate.retire(&deleted.node, self.noted(basis))?;
                 sandboxes.retire(&deleted.name, revision.is_some())?;
+                self.stamp(&sandboxes)?;
                 Ok(revision)
             }
             Committed::Other => Ok(None),

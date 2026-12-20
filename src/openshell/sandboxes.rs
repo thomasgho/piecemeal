@@ -3,15 +3,20 @@
 //! inherit what the old one could have learned, and the old one's grants can be ended.
 //!
 //! How many sandboxes have had a name is also in the ledger, as the deletions recorded
-//! there, and is taken from it when the two differ. What is kept only here, the id and the
-//! count of creations, can be lost: no grants are then ended, and no change to a sandbox
-//! that exists is decided.
+//! there, and is taken from it when the two differ. The ids and the counts of creations
+//! are kept only here. So the record notes where the ledger stood when it was last
+//! written. A record that is new beside a ledger that is not, or that stands elsewhere
+//! than the ledger, was lost or put back as it once was. It no longer says which sandbox
+//! a name stands for, and from then on no deletion ends grants.
 
-use crate::error::{self, Error, Result};
+use crate::error::{Error, Result};
 use rusqlite::{Connection, OptionalExtension};
 use std::fs::OpenOptions;
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::Path;
+use std::time::Duration;
+
+const WAIT: Duration = Duration::from_secs(5);
 
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sandbox (
   name TEXT PRIMARY KEY,
@@ -22,8 +27,10 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS sandbox (
 CREATE TABLE IF NOT EXISTS gone (
   id TEXT PRIMARY KEY
 ) STRICT;
-CREATE TABLE IF NOT EXISTS advisory (
-  recorded INTEGER PRIMARY KEY CHECK (recorded = 1)
+CREATE TABLE IF NOT EXISTS ledger (
+  one INTEGER PRIMARY KEY CHECK (one = 1),
+  position TEXT NOT NULL,
+  followed INTEGER NOT NULL
 ) STRICT";
 
 pub struct Sandboxes {
@@ -38,33 +45,56 @@ pub struct Deleted {
 }
 
 impl Sandboxes {
-    /// Opens the record kept in a state directory. While nothing is enforced, operations
-    /// that could not be classified go ahead, and the ledger beside this record then knows
-    /// less than the fleet does. Such a state is marked and never enforced from.
-    pub fn open(path: &Path, enforcing: bool) -> Result<Self> {
+    /// Opens the record kept beside a ledger that stands at `position`: its last revision
+    /// and head, or nothing if it has not been started.
+    pub fn open(path: &Path, position: &str) -> Result<Self> {
         // It names every sandbox, so it is readable by its owner only.
         let mut private = OpenOptions::new();
         private.write(true).create(true).truncate(false).mode(0o600);
         private.open(path).map_err(Error::ledger)?;
-        Self::with(Connection::open(path).map_err(Error::ledger)?, enforcing)
+        Self::with(Connection::open(path).map_err(Error::ledger)?, position)
     }
 
-    fn with(connection: Connection, enforcing: bool) -> Result<Self> {
+    fn with(connection: Connection, position: &str) -> Result<Self> {
+        connection.busy_timeout(WAIT).map_err(Error::ledger)?;
         connection.execute_batch(SCHEMA).map_err(Error::ledger)?;
-        let marked: i64 = connection
-            .query_row("SELECT count(*) FROM advisory", [], |row| row.get(0))
-            .map_err(Error::ledger)?;
-        if enforcing && marked > 0 {
-            return error::ledger(
-                "this state was recorded without enforcing, when operations that could not be \
-                 classified went ahead. Enforce from an empty state directory",
-            );
+        let sandboxes = Self { connection };
+        // A record that is new follows a ledger that is new.
+        sandboxes.change(
+            "INSERT OR IGNORE INTO ledger (one, position, followed) VALUES (1, ?1, ?1 = '')",
+            &[&position],
+        )?;
+        sandboxes.change(
+            "UPDATE ledger SET followed = 0 WHERE position != ?1",
+            &[&position],
+        )?;
+        Ok(sandboxes)
+    }
+
+    /// Has the record at a path follow a ledger that was decided again, from where the old
+    /// one stood to where the new one stands. A record that stood elsewhere is left.
+    pub fn moved(path: &Path, before: &str, after: &str) -> Result<()> {
+        if !path.exists() {
+            return Ok(());
         }
-        if !enforcing {
-            let mark = "INSERT OR IGNORE INTO advisory (recorded) VALUES (1)";
-            connection.execute(mark, []).map_err(Error::ledger)?;
-        }
-        Ok(Self { connection })
+        let connection = Connection::open(path).map_err(Error::ledger)?;
+        let moved = "UPDATE ledger SET position = ?2 WHERE position = ?1";
+        let done = connection.execute(moved, [before, after]);
+        done.map(drop).map_err(Error::ledger)
+    }
+
+    /// Notes where the ledger stands now.
+    pub fn stamp(&self, position: &str) -> Result<()> {
+        self.change("UPDATE ledger SET position = ?1", &[&position])
+    }
+
+    /// Whether this record has followed the ledger without a gap, so that it still says
+    /// which sandbox a name stands for.
+    pub fn follows(&self) -> Result<bool> {
+        let followed = "SELECT followed FROM ledger";
+        self.connection
+            .query_row(followed, [], |row| row.get(0))
+            .map_err(Error::ledger)
     }
 
     fn change(&self, statement: &str, values: &[&dyn rusqlite::ToSql]) -> Result<()> {
@@ -116,14 +146,19 @@ impl Sandboxes {
 
     /// Notes the id the gateway gave the sandbox it created under a name.
     /// A report that comes late or twice, of a sandbox that is known to be gone, is not
-    /// taken for one of the sandbox that has the name now.
+    /// taken for one of the sandbox that has the name now. Neither is a report under a
+    /// name no creation was let through for.
     pub fn bind(&self, name: &str, id: &str) -> Result<()> {
-        self.node(name)?;
         self.change(
-            "UPDATE sandbox SET id = ?2 WHERE name = ?1
+            "UPDATE sandbox SET id = ?2 WHERE name = ?1 AND creations > 0
              AND NOT EXISTS (SELECT 1 FROM gone WHERE id = ?2)",
             &[&name, &id],
         )
+    }
+
+    /// Notes that a sandbox is gone, whether or not that ended anything.
+    pub fn gone(&self, id: &str) -> Result<()> {
+        self.change("INSERT OR IGNORE INTO gone (id) VALUES (?1)", &[&id])
     }
 
     /// The sandbox with this id, if its name can stand for no other sandbox: exactly one
@@ -134,7 +169,7 @@ impl Sandboxes {
         let found: Option<String> = self
             .connection
             .query_row(
-                "SELECT name FROM sandbox WHERE id = ?1 AND creations = 1",
+                "SELECT name FROM sandbox, ledger WHERE id = ?1 AND creations = 1 AND followed",
                 [id],
                 |row| row.get(0),
             )
@@ -181,7 +216,7 @@ mod tests {
     use rusqlite::Connection;
 
     fn sandboxes() -> Sandboxes {
-        Sandboxes::with(Connection::open_in_memory().unwrap(), true).unwrap()
+        Sandboxes::with(Connection::open_in_memory().unwrap(), "").unwrap()
     }
 
     fn deleted(name: &str, node: &str) -> Option<Deleted> {

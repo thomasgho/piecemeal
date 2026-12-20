@@ -14,7 +14,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::os::unix::net::UnixStream;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 const DEFAULT_PLAN: &str = "plan.yaml";
@@ -22,6 +22,9 @@ const DEFAULT_CATALOG: &str = "piecemeal.yaml";
 /// The ledger and the socket that `serve` keeps in its state directory.
 const LEDGER: &str = "ledger.sqlite";
 const SOCKET: &str = "interceptor.sock";
+const NAMES: &str = "sandboxes.sqlite";
+/// Where `rebase --state` writes a ledger before it takes the place of the one served.
+const REBASED: &str = "ledger.sqlite.rebased";
 
 pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
     match Command::parse(args)? {
@@ -180,7 +183,7 @@ fn load(input: &Input) -> Result<Loaded> {
             presence,
             typed: true,
             edges: edges.into_iter().collect(),
-            basis: Some(document.basis(sandbox)),
+            basis: document.basis(sandbox),
         },
         Err(Failure::Invalid(error)) => return named(policy, error::invalid(error)),
         Err(Failure::Unresolved(reason)) => {
@@ -323,11 +326,47 @@ fn record(input: &Input, ledger: &Ledger, create: bool, format: Format) -> Resul
     Ok(verdict(&decisions))
 }
 
+/// Puts the ledger a state directory keeps aside under the start of its head and the one
+/// that was decided again in its place. The old ledger stays where it is until the new one
+/// takes its name, so that a state never stands without one.
+fn replace_ledger(state: &Path, ledger: &Ledger, history: &History, out: &Path) -> Result<PathBuf> {
+    let kept = ledger
+        .path
+        .with_extension(format!("sqlite.{}", &history.head[..12]));
+    let aside = match out.exists() {
+        // Under the new catalog nothing is granted, and then there is no ledger.
+        false => std::fs::rename(&ledger.path, &kept),
+        true => {
+            let linked = match kept.exists() {
+                true => Ok(()),
+                false => std::fs::hard_link(&ledger.path, &kept),
+            };
+            linked.and_then(|()| std::fs::rename(out, &ledger.path))
+        }
+    };
+    named(&ledger.path, aside.map_err(Error::ledger))?;
+    // The record of names goes on following the ledger.
+    let after = match ledger.path.exists() {
+        true => Some(verified(ledger)?.0),
+        false => None,
+    };
+    let names = state.join(NAMES);
+    named(
+        &names,
+        openshell::follow_rebase(&names, history, after.as_ref()),
+    )?;
+    Ok(kept)
+}
+
 fn rebase(ledger: &Ledger, catalog: &Path, out: &Path, state: Option<&Path>) -> Result<ExitCode> {
     // An interceptor that is serving holds the ledger open and would go on recording to
     // the old one.
     if state.is_some_and(|state| UnixStream::connect(state.join(SOCKET)).is_ok()) {
         return error::invalid("an interceptor is serving this state. Stop it first");
+    }
+    if state.is_some() {
+        // What an attempt that was cut short left is of no use.
+        let _ = std::fs::remove_file(out);
     }
     let (history, _) = verified(ledger)?;
     let opened = File::open(catalog).map_err(Error::invalid);
@@ -336,26 +375,16 @@ fn rebase(ledger: &Ledger, catalog: &Path, out: &Path, state: Option<&Path>) -> 
         out,
         openshell::rebase(Kernel::bundled()?, &history, classified, out),
     )?;
-    // Under the new catalog the history may grant nothing, and then there is no ledger.
-    let granted = out.exists();
-    let mut written = out.to_path_buf();
-    if state.is_some() {
-        // The old ledger is kept under the start of its head, and the new one takes its place.
-        let kept = ledger
-            .path
-            .with_extension(format!("sqlite.{}", &history.head[..12]));
-        let mut moved = std::fs::rename(&ledger.path, &kept);
-        if granted {
-            moved = moved.and_then(|()| std::fs::rename(out, &ledger.path));
-        }
-        named(&ledger.path, moved.map_err(Error::ledger))?;
-        written = ledger.path.clone();
+    let mut written = out.exists().then(|| out.to_path_buf());
+    if let Some(state) = state {
+        let kept = replace_ledger(state, ledger, &history, out)?;
+        written = written.map(|_| ledger.path.clone());
         println!("The ledger before is kept as {}", kept.display());
     }
     let left = history.entries.len() - decided;
-    let result = match granted {
-        true => written.display().to_string(),
-        false => "nothing is granted, so there is no ledger".into(),
+    let result = match written {
+        Some(written) => written.display().to_string(),
+        None => "nothing is granted, so there is no ledger".into(),
     };
     print(format!(
         "Decided {decided} entries again under {} · {result}\n\

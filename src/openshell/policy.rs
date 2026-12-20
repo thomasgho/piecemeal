@@ -174,14 +174,20 @@ impl Policy {
         })
     }
 
-    /// What a grant to a node was decided from: the node and where the policy leads.
-    pub fn basis(&self, node: &str) -> Value {
+    /// What a grant to a node was decided from: the node and where the policy leads. None
+    /// for a policy that leads nowhere, under any catalog.
+    pub fn basis(&self, node: &str) -> Option<Value> {
+        if self.endpoints.is_empty() && self.unmodelled.is_none() {
+            return None;
+        }
         let endpoint = |endpoint: &Endpoint| {
             let allowed_ips = endpoint.addresses;
             serde_json::json!({"host": endpoint.host, "ports": endpoint.ports, "allowed_ips": allowed_ips})
         };
         let endpoints: Vec<Value> = self.endpoints.iter().map(endpoint).collect();
-        serde_json::json!({"node": node, "endpoints": endpoints, "unmodelled": self.unmodelled})
+        Some(
+            serde_json::json!({"node": node, "endpoints": endpoints, "unmodelled": self.unmodelled}),
+        )
     }
 
     pub fn read(input: impl Read) -> error::Result<Self> {

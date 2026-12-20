@@ -21,15 +21,17 @@ fn again(gate: &Gate, revision: usize, entry: &Entry) -> Result<()> {
             "revision {revision} was not decided from a policy, so it cannot be decided again"
         ));
     };
-    let node = basis["node"].as_str().unwrap_or_default();
-    if basis.get("deleted").is_some() {
-        return gate.retire(node, basis.clone()).map(drop);
-    }
     let unresolved = |reason: String| {
         error::invalid(format!(
             "under this catalog revision {revision} cannot be classified: {reason}"
         ))
     };
+    let Some(node) = basis["node"].as_str() else {
+        return unresolved("its basis names no node".into());
+    };
+    if basis.get("deleted").is_some() {
+        return gate.retire(node, basis.clone()).map(drop);
+    }
     let Some(policy) = Policy::from_basis(basis) else {
         return unresolved("its basis is not one this version wrote".into());
     };

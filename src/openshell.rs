@@ -11,7 +11,7 @@ pub mod routes;
 mod sandboxes;
 pub mod wire;
 
-pub use adapter::{Adapter, Mode};
+pub use adapter::{Adapter, Mode, follow_rebase};
 pub use normalize::{edges, unlisted};
 pub(crate) use policy::Endpoint;
 pub use policy::{Failure, Policy};

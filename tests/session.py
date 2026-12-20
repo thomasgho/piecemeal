@@ -19,6 +19,7 @@ def follow(lines, end="\n"):
 
 def check_answers():
     asked = [
+        "add",
         "add data a",
         "granted data a",
         "granted a out",
@@ -30,6 +31,7 @@ def check_answers():
         "state",
     ]
     answers = [
+        "add", "approve",
         "add data a", "approve a",
         "granted data a", "yes",
         "granted a out", "no",
@@ -46,8 +48,10 @@ def check_answers():
 
 
 def check_refused_lines():
-    long = "x" * 129
+    long = "x" * 161
     refused = [
+        "add ",
+        "remove",
         "add data",
         "add data a b",
         "remove data a b",
@@ -76,7 +80,7 @@ def check_refused_lines():
 
 
 def check_refused_headers():
-    long = "x" * 129
+    long = "x" * 161
     headers = [
         ["piecemeal/2", "sources data", "sinks out"],
         ["piecemeal/1 ", "sources data", "sinks out"],

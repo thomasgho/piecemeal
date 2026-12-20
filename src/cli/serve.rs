@@ -1,4 +1,4 @@
-use super::{LEDGER, SOCKET, named, print};
+use super::{LEDGER, NAMES, REBASED, SOCKET, named, print};
 use piecemeal::Kernel;
 use piecemeal::admission::Gate;
 use piecemeal::catalog::Catalog;
@@ -50,12 +50,28 @@ pub(super) fn serve(
     let gate = Gate::new(kernel, catalog, ledger.clone());
     // The recorded history is decided again now, so that a ledger that no longer replays
     // stops the interceptor before a gateway relies on it.
-    let sandboxes = state.join("sandboxes.sqlite");
+    if state.join(REBASED).exists() {
+        return named(
+            &state,
+            piecemeal::error::invalid(
+                "the ledger was being decided again under another catalog and that did not \
+             finish. Run rebase --state again",
+            ),
+        );
+    }
+    let sandboxes = state.join(NAMES);
     let (adapter, entries) = named(&state, Adapter::open(gate, mode, &sandboxes))?;
     let recorded = match entries {
         Some(entries) => format!("revision {entries}"),
         None => "not started".into(),
     };
+    if !named(&state, adapter.ends_grants())? {
+        eprintln!(
+            "piecemeal: the record of names in {} does not follow the ledger beside it. \
+             Deletions will end no grants from this state",
+            state.display()
+        );
+    }
     let banner = format!(
         "Piecemeal interceptor · {} · fleet {}\n\
          Catalog  {}\n\
