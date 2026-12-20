@@ -1,35 +1,14 @@
 import Piecemeal.Fast
 import Piecemeal.Proofs.History
+import Piecemeal.Proofs.Queued
 
 namespace Piecemeal
-
-def Mirrors (known : Std.HashSet Node) (paths : Trails) : Prop :=
-  ∀ node, known.contains node = exposed paths node
 
 theorem enabledFast_eq {known : Std.HashSet Node} {paths : Trails}
     (mirror : Mirrors known paths) : enabledFast known = enabled paths := by
   funext edge
   unfold enabledFast enabled
   rw [mirror, mirror]
-
-theorem mirrors_extend {known : Std.HashSet Node} {paths : Trails}
-    (mirror : Mirrors known paths) (edge : Edge) :
-    Mirrors (known.insert edge.2) (extend paths edge) := by
-  intro node
-  rw [Std.HashSet.contains_insert, mirror]
-  rfl
-
-theorem closureFast_eq (known : Std.HashSet Node) (paths : Trails) (edges : List Edge)
-    (mirror : Mirrors known paths) :
-    (closureFast known paths edges).1 = closure paths edges ∧
-      Mirrors (closureFast known paths edges).2 (closure paths edges) := by
-  induction paths, edges using closure.induct generalizing known with
-  | case1 paths edges done =>
-    rw [closureFast, enabledFast_eq mirror, closure, done]
-    exact ⟨rfl, mirror⟩
-  | case2 paths edges edge found next =>
-    rw [closureFast, enabledFast_eq mirror, closure, found]
-    exact next (known.insert edge.2) (mirrors_extend mirror edge)
 
 def Held (granted : Std.HashSet Edge) (edges : List Edge) : Prop :=
   ∀ edge, granted.contains edge = edges.contains edge

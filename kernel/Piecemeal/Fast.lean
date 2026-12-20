@@ -1,5 +1,5 @@
-import Std.Data.HashSet
 import Piecemeal.History
+import Piecemeal.Queued
 
 namespace Piecemeal
 
@@ -15,14 +15,6 @@ def distinct (nodes : List Node) : Bool :=
 
 def enabledFast (known : Std.HashSet Node) (edge : Edge) : Bool :=
   known.contains edge.1 && !known.contains edge.2
-
-def closureFast (known : Std.HashSet Node) (paths : Trails) (edges : List Edge) :
-    Trails × Std.HashSet Node :=
-  match _found : edges.find? (enabledFast known) with
-  | none => (paths, known)
-  | some edge => closureFast (known.insert edge.2) (extend paths edge) (edges.erase edge)
-termination_by edges.length
-decreasing_by exact length_erase_lt _found
 
 def freshFast (granted : Std.HashSet Edge) (edges : List Edge) : List Edge :=
   (edges.filter (fun edge ↦ !granted.contains edge)).eraseDups
