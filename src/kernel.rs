@@ -1,10 +1,12 @@
 mod process;
 mod protocol;
+mod session;
 
 use crate::Plan;
 use crate::plan::Edge;
 use protocol::Request;
 use serde::{Deserialize, Serialize};
+pub use session::Session;
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs::File;
@@ -93,31 +95,41 @@ impl Kernel {
     /// A build that recorded its kernel's digest starts no other file. The file is read
     /// just before each start, which catches a stale or swapped kernel. It does not help
     /// against someone who can swap the file in that moment or replace this command too.
-    fn run(&self, command: &str, input: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
-        if let Some(pinned) = PINNED {
-            let path = self.path.display();
-            let unreadable = |error| format!("cannot read {path}: {error}");
-            let mut file = File::open(&self.path)
-                .map_err(unreadable)?
-                .take(MAX_KERNEL + 1);
-            let mut digest = Sha256::new();
-            let mut buffer = [0; 64 * 1024];
-            let mut size = 0;
-            loop {
-                let read = file.read(&mut buffer).map_err(unreadable)?;
-                if read == 0 {
-                    break;
-                }
-                digest.update(&buffer[..read]);
-                size += read as u64;
+    fn verify(&self) -> Result<(), String> {
+        let Some(pinned) = PINNED else { return Ok(()) };
+        let path = self.path.display();
+        let unreadable = |error| format!("cannot read {path}: {error}");
+        let mut file = File::open(&self.path)
+            .map_err(unreadable)?
+            .take(MAX_KERNEL + 1);
+        let mut digest = Sha256::new();
+        let mut buffer = [0; 64 * 1024];
+        let mut size = 0;
+        loop {
+            let read = file.read(&mut buffer).map_err(unreadable)?;
+            if read == 0 {
+                break;
             }
-            if size > MAX_KERNEL || crate::hex(&digest.finalize()) != pinned {
-                return Err(format!(
-                    "{path} is not the kernel this command was built with"
-                ));
-            }
+            digest.update(&buffer[..read]);
+            size += read as u64;
         }
+        match size <= MAX_KERNEL && crate::hex(&digest.finalize()) == pinned {
+            true => Ok(()),
+            false => Err(format!(
+                "{path} is not the kernel this command was built with"
+            )),
+        }
+    }
+
+    fn run(&self, command: &str, input: &[u8], timeout: Duration) -> Result<Vec<u8>, String> {
+        self.verify()?;
         process::run(&self.path, command, input, timeout)
+    }
+
+    /// Starts a kernel that decides the changes of one fleet as they are sent.
+    pub fn follow(&self, sources: &[String], sinks: &[String]) -> Result<Session, String> {
+        self.verify()?;
+        Session::start(&self.path, sources, sinks)
     }
 
     pub fn pinned() -> bool {

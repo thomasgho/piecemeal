@@ -1,7 +1,9 @@
 mod args;
 mod report;
+mod serve;
 
 use args::{Command, Format, Input, Template};
+use piecemeal::admission::Grant;
 use piecemeal::catalog::Catalog;
 use piecemeal::ledger::{self, History, Ledger, Replay};
 use piecemeal::openshell::{self, Failure, Policy};
@@ -37,6 +39,12 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode, String> {
         } => explain(revision, &ledger, format),
         Command::Export { ledger, out } => export(&ledger, &out),
         Command::Replay { bundle, head } => replay(&bundle, &head),
+        Command::Serve {
+            config,
+            state,
+            mode,
+            trace,
+        } => serve::serve(&config, &state, mode, trace.as_deref()),
         Command::Doctor => doctor(),
         Command::Init(template) => init(template),
         Command::Version => print(format!("piecemeal {}", env!("CARGO_PKG_VERSION"))),
@@ -150,14 +158,22 @@ fn load(input: &Input) -> Result<Loaded, String> {
     let classified = named(catalog, open(catalog).and_then(Catalog::read))?;
     let document = named(policy, open(policy).and_then(Policy::read))?;
     let title = format!("{} as {sandbox}", policy.display());
-    match openshell::plan(&classified, sandbox, presence, &document) {
-        Ok((_, Some(plan))) => Ok(Loaded::Plan(plan, title)),
-        Ok((origin, None)) => Ok(Loaded::Nothing(origin, title)),
-        Err(Failure::Invalid(error)) => named(policy, Err(error)),
+    let grant = match openshell::edges(&classified, sandbox, &document) {
+        Ok(edges) => Grant {
+            subject: sandbox.clone(),
+            presence,
+            typed: true,
+            edges: edges.into_iter().collect(),
+        },
+        Err(Failure::Invalid(error)) => return named(policy, Err(error)),
         Err(Failure::Unresolved(reason)) => {
             eprintln!("piecemeal: {}: unresolved: {reason}", policy.display());
-            Ok(Loaded::Unresolved)
+            return Ok(Loaded::Unresolved);
         }
+    };
+    match named(policy, grant.plan(&classified))? {
+        (_, Some(plan)) => Ok(Loaded::Plan(plan, title)),
+        (origin, None) => Ok(Loaded::Nothing(origin, title)),
     }
 }
 
@@ -178,7 +194,7 @@ fn nothing(
 ) -> Result<ExitCode, String> {
     let recorded = match ledger {
         None if origin.presence == Presence::New => None,
-        None => return Err(unknown(&origin.sandbox)),
+        None => return Err(unknown(&origin.subject)),
         Some(ledger) => {
             let (history, _) = verified(ledger)?;
             named(&ledger.path, history.accepts(Some(origin)))?;
@@ -220,7 +236,7 @@ fn check(input: &Input, ledger: Option<&Ledger>, format: Format) -> Result<ExitC
                 .origin()
                 .filter(|origin| origin.presence != Presence::New)
             {
-                return Err(unknown(&origin.sandbox));
+                return Err(unknown(&origin.subject));
             }
             (None, kernel.check(&plan)?.decisions)
         }

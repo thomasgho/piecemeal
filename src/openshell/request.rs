@@ -43,6 +43,9 @@ const SPEC: [&str; 10] = [
     "providerAttachmentEpoch",
     "restartPolicy",
 ];
+/// What of a template is known to change nothing a sandbox can reach. A driver's own
+/// settings can mount storage that other sandboxes share.
+const TEMPLATE: [&str; 3] = ["image", "resources", "userNamespaces"];
 const UPDATE: [&str; 11] = [
     "workspaceScope",
     "policy",
@@ -64,7 +67,7 @@ const POLICY: [&str; 5] = [
     "networkPolicies",
 ];
 const RULE: [&str; 3] = ["name", "endpoints", "binaries"];
-const ENDPOINT: [&str; 26] = [
+const ENDPOINT: [&str; 27] = [
     "host",
     "port",
     "ports",
@@ -91,6 +94,7 @@ const ENDPOINT: [&str; 26] = [
     "credentialBinding",
     "allowUninspectedCredentials",
     "providerCredentialed",
+    "tokenGrantOwner",
 ];
 /// Changes to a policy that leave where it leads as it was or take from it.
 const NARROWING: [&str; 5] = [
@@ -120,7 +124,7 @@ fn set<'a>(fields: &'a Fields, name: &str) -> Option<&'a Value> {
     let unset = |value: &Value| match value {
         Value::Null => true,
         Value::Bool(flag) => !flag,
-        Value::Number(number) => number.as_f64() == Some(0.0),
+        Value::Number(_) => false,
         Value::String(text) => text.is_empty(),
         Value::Array(items) => items.is_empty(),
         Value::Object(fields) => fields.is_empty(),
@@ -223,6 +227,9 @@ fn create(value: &Value) -> Result<Proposal, Failure> {
     if set(spec, "providers").is_some() {
         return unresolved("a provider adds network rules of its own");
     }
+    if let Some(template) = spec.get("template") {
+        fields(template, "the sandbox template", &TEMPLATE)?;
+    }
     let Some(stated) = spec.get("policy") else {
         return unresolved("a sandbox created without a policy takes one later, from inside");
     };
@@ -230,7 +237,10 @@ fn create(value: &Value) -> Result<Proposal, Failure> {
     policy(stated, &mut endpoints)?;
     Ok(Proposal::Grant {
         sandbox,
-        presence: Presence::New,
+        // A name the ledger holds is a sandbox that was deleted, or one whose creation the
+        // gateway refused after it was approved here. Either way it keeps what it was
+        // granted, which can only reject more.
+        presence: Presence::Any,
         policy: Policy {
             endpoints,
             unmodelled: None,
@@ -249,9 +259,15 @@ fn update(value: &Value) -> Result<Proposal, Failure> {
     }
     let sandbox = sandbox(operation, "sandbox")?;
     let mut endpoints = Vec::new();
-    if let Some(stated) = operation.get("policy") {
-        policy(stated, &mut endpoints)?;
-    }
+    // A whole policy says everything the sandbox may reach. A change to a policy says so
+    // only together with the policy it changes, which the ledger must then hold.
+    let presence = match operation.get("policy") {
+        Some(stated) => {
+            policy(stated, &mut endpoints)?;
+            Presence::Any
+        }
+        None => Presence::Known,
+    };
     for merge in list(operation, "mergeOperations", "UpdateConfig")? {
         let merge = merge.as_object().filter(|merge| merge.len() == 1);
         match merge.and_then(|merge| merge.iter().next()) {
@@ -268,8 +284,7 @@ fn update(value: &Value) -> Result<Proposal, Failure> {
     }
     Ok(Proposal::Grant {
         sandbox,
-        // The gateway refuses an update to a sandbox it does not have.
-        presence: Presence::Any,
+        presence,
         policy: Policy {
             endpoints,
             unmodelled: None,

@@ -109,4 +109,56 @@ def check (input : String) : Except String String := do
         line "exposed" (fleet.paths.reverse.map Trail.node)]
   return render request ++ "\n" ++ "\n".intercalate answer ++ "\n"
 
+/-- A worker that is sent a plan's changes one at a time. It holds what the changes so far
+have granted and exposed. -/
+structure Session where
+  sinks : List Node
+  indexed : Indexed
+
+/-- Starts a session from the first three lines of a request. The answer repeats them as
+understood. -/
+def Session.start (version sources sinks : String) : Except String (Session × String) := do
+  unless version == protocol do throw "unsupported protocol"
+  let sources ← named "sources" sources
+  let sinks ← named "sinks" sinks
+  unless (sources ++ sinks).all validName do throw "invalid node name"
+  unless distinct sources && distinct sinks do throw "duplicate source or sink"
+  unless sinks.all (!sources.contains ·) do throw "sources and sinks overlap"
+  return (⟨sinks, .start sources⟩,
+    "\n".intercalate [protocol, line "sources" sources, line "sinks" sinks] ++ "\n")
+
+private def readChange (text : String) : Except String Change := do
+  let change ← match text.splitOn " " with
+    | "add" :: names@(_ :: _) => pure (Change.add (← pairs names))
+    | "remove" :: names@(_ :: _) => pure (Change.remove (← pairs names))
+    | _ => throw s!"unexpected line: {text}"
+  unless (names (change, none)).all validName do throw "invalid node name"
+  unless renderChange change == text do throw "the change is not written as the kernel writes it"
+  return change
+
+/-- Whether every one of the edges is in force, for a line that asks so. -/
+private def readGranted (fleet : Fleet) (text : String) : Except String String := do
+  let edges ← match text.splitOn " " with
+    | "granted" :: names@(_ :: _) => pairs names
+    | _ => throw s!"unexpected line: {text}"
+  unless (flat edges).all validName do throw "invalid node name"
+  unless line "granted" (flat edges) == text do
+    throw "the question is not written as the kernel writes it"
+  return text ++ "\n" ++ (if edges.all (fleet.edges.contains ·) then "yes" else "no") ++ "\n"
+
+/-- Answers one line. A change is decided by `stepFast`, as `followFast` decides it, and
+answered with the change as understood and the decision. `state` is answered with the grants
+in force and the exposed nodes, and `granted` with whether its edges are all in force. -/
+def Session.answer (session : Session) (text : String) : Except String (Session × String) := do
+  let fleet := session.indexed.fleet
+  if text == "state" then
+    return (session, line "grants" (flat fleet.edges) ++ "\n" ++
+      line "exposed" (fleet.paths.reverse.map Trail.node) ++ "\n")
+  if text.startsWith "granted " then
+    return (session, ← readGranted fleet text)
+  let change ← readChange text
+  let (next, decision) := stepFast session.indexed session.sinks change
+  return ({ session with indexed := next },
+    renderChange change ++ "\n" ++ renderDecision decision ++ "\n")
+
 end Worker

@@ -10,7 +10,7 @@ pub(super) struct Request<'a> {
     text: String,
 }
 
-fn line<'a>(kind: &str, names: impl IntoIterator<Item = &'a String>) -> String {
+pub(super) fn line<'a>(kind: &str, names: impl IntoIterator<Item = &'a String>) -> String {
     let mut line = kind.to_string();
     for name in names {
         line.push(' ');
@@ -27,7 +27,7 @@ fn decision_line(decision: &Decision) -> String {
     }
 }
 
-fn read_decision(words: &[&str]) -> Option<Decision> {
+pub(super) fn read_decision(words: &[&str]) -> Option<Decision> {
     let nodes = words
         .get(1..)?
         .iter()
@@ -37,6 +37,27 @@ fn read_decision(words: &[&str]) -> Option<Decision> {
         "approve" => Some(Decision::Approve(nodes)),
         "reject" => Some(Decision::Reject(nodes)),
         _ => None,
+    }
+}
+
+/// A route runs from a source to a sink, reaches no other sink and repeats no node. The
+/// kernel is proved to answer so. This catches a program that is not the kernel.
+pub(super) fn check_route(
+    sources: &[String],
+    sinks: &[String],
+    witness: &[String],
+) -> Result<(), String> {
+    let distinct: BTreeSet<_> = witness.iter().collect();
+    match witness {
+        [first, between @ .., last]
+            if sources.contains(first)
+                && sinks.contains(last)
+                && between.iter().all(|node| !sinks.contains(node))
+                && distinct.len() == witness.len() =>
+        {
+            Ok(())
+        }
+        _ => Err("invalid kernel witness".into()),
     }
 }
 
@@ -157,27 +178,10 @@ impl<'a> Request<'a> {
         }
         for decision in decisions {
             if let Decision::Reject(witness) = decision {
-                self.check_route(witness)?;
+                check_route(&self.plan.sources, &self.plan.sinks, witness)?;
             }
         }
         Ok(())
-    }
-
-    /// A route runs from a source to a sink, reaches no other sink and repeats no node. The
-    /// kernel is proved to answer so. This catches a program that is not the kernel.
-    fn check_route(&self, witness: &[String]) -> Result<(), String> {
-        let distinct: BTreeSet<_> = witness.iter().collect();
-        match witness {
-            [first, between @ .., last]
-                if self.plan.sources.contains(first)
-                    && self.plan.sinks.contains(last)
-                    && between.iter().all(|node| !self.plan.sinks.contains(node))
-                    && distinct.len() == witness.len() =>
-            {
-                Ok(())
-            }
-            _ => Err("invalid kernel witness".into()),
-        }
     }
 
     fn nodes(&self) -> BTreeSet<&'a str> {

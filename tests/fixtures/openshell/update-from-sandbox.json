@@ -1,0 +1,52 @@
+{
+  "method": "UpdateConfig",
+  "operation": {
+    "policy": {
+      "filesystem": {
+        "includeWorkdir": true,
+        "readOnly": [
+          "/usr",
+          "/lib",
+          "/etc",
+          "/var/log",
+          "/proc",
+          "/dev/urandom"
+        ],
+        "readWrite": [
+          "/tmp",
+          "/dev/null"
+        ]
+      },
+      "networkPolicies": {
+        "docs": {
+          "binaries": [
+            {
+              "path": "/usr/bin/git"
+            }
+          ],
+          "endpoints": [
+            {
+              "host": "docs.internal.test",
+              "port": 443.0,
+              "ports": [
+                443.0
+              ]
+            }
+          ],
+          "name": "docs"
+        }
+      },
+      "version": 1.0
+    },
+    "sandbox": "reader",
+    "workspaceScope": {
+      "workspace": "default"
+    }
+  },
+  "principal": {
+    "kind": "sandbox",
+    "sandbox_id": "1f436461-5cef-462b-8961-e19ba001fce2",
+    "source": "bootstrap_jwt",
+    "trust_domain": "openshell"
+  }
+}

@@ -2,6 +2,7 @@ use piecemeal::Kernel;
 use piecemeal::admission::{Gate, Ruling};
 use piecemeal::catalog::Catalog;
 use piecemeal::ledger::{self, Ledger};
+use piecemeal::openshell;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -61,7 +62,8 @@ const COLLECTOR: &str = "collector.public.test";
 fn a_gateway_s_operations_are_decided_against_those_before_them() {
     let ledger = scratch("gate");
     let gate = gate(&ledger);
-    let decide = |method: &str, operation: Value| gate.decide(method, &operation).unwrap();
+    let decide =
+        |method: &str, operation: Value| openshell::decide(&gate, method, &operation).unwrap();
 
     // Nothing is recorded, and no ledger started, until an operation grants something.
     let idle = decide("CreateSandbox", create("idle", &[]));
@@ -94,6 +96,10 @@ fn a_gateway_s_operations_are_decided_against_those_before_them() {
         }
     );
 
+    // Asking again is answered from the entry that refused it, and adds none.
+    let retried = decide("CreateSandbox", create("publisher", &[DOCS, COLLECTOR]));
+    assert_eq!(retried, publisher);
+
     // The rejected sandbox never began, so it can be created with less.
     let reader = decide("CreateSandbox", create("publisher", &[DOCS]));
     assert_eq!(
@@ -124,11 +130,19 @@ fn a_gateway_s_operations_are_decided_against_those_before_them() {
         "UpdateConfig",
         update("publisher", json!({"policy": policy(&[DOCS])})),
     );
+    // A gateway sends a whole policy again when part of it changes. What is already in
+    // force is not decided or recorded twice.
+    assert_eq!(replaced, Ruling::Unaffected);
+    let leaked = decide(
+        "UpdateConfig",
+        update("writer", json!({"policy": policy(&[DOCS, COLLECTOR])})),
+    );
+    let route = ["customer-data", "default/writer", "release-collector"];
     assert_eq!(
-        replaced,
-        Ruling::Approved {
+        leaked,
+        Ruling::Rejected {
             revision: 5,
-            newly_exposed: vec![],
+            route: names(&route),
         }
     );
 
@@ -139,16 +153,28 @@ fn a_gateway_s_operations_are_decided_against_those_before_them() {
         Ruling::Unaffected
     );
 
+    // A create that is sent again, as after a timeout, is the same grant and is allowed.
+    // The gateway's names are taken exactly, so one like another is another sandbox.
+    let again = decide("CreateSandbox", create("writer", &[CUSTOMERS, DOCS]));
+    assert_eq!(again, Ruling::Unaffected);
+    let other = decide("CreateSandbox", create("Writer", &[]));
+    assert_eq!(other, Ruling::Unaffected);
+
+    let added = |host: &str| {
+        json!({"mergeOperations": [{"addRule": {"ruleName": "more", "rule":
+            {"name": "more", "endpoints": [{"host": host, "port": 443.0}]}}}]})
+    };
     for (method, operation, reason) in [
+        // A change to a policy the ledger never saw says nothing of what the sandbox has.
         (
-            "CreateSandbox",
-            create("writer", &[DOCS]),
-            "already in the ledger",
+            "UpdateConfig",
+            update("legacy", added(COLLECTOR)),
+            "default/legacy is not in the ledger",
         ),
         (
-            "CreateSandbox",
-            create("Writer", &[DOCS]),
-            "differs only in case",
+            "UpdateConfig",
+            update("Writer", added(COLLECTOR)),
+            "default/Writer is not in the ledger",
         ),
         (
             "UpdateConfig",
@@ -157,7 +183,7 @@ fn a_gateway_s_operations_are_decided_against_those_before_them() {
         ),
         ("AttachSandboxProvider", json!({}), "not an operation"),
     ] {
-        match gate.decide(method, &operation).unwrap() {
+        match openshell::decide(&gate, method, &operation).unwrap() {
             Ruling::Unresolved(found) => assert!(found.contains(reason), "{found}"),
             other => panic!("{reason}: {other:?}"),
         }
@@ -174,9 +200,7 @@ fn a_gateway_s_operations_are_decided_against_those_before_them() {
     // Another catalog would give the recorded names another meaning.
     let other = CATALOG.replace("  docs:", "  wiki:");
     let other = Gate::new(kernel(), Catalog::read(other.as_bytes()).unwrap(), ledger);
-    let stale = other
-        .decide("CreateSandbox", &create("late", &[DOCS]))
-        .unwrap();
+    let stale = openshell::decide(&other, "CreateSandbox", &create("late", &[DOCS])).unwrap();
     assert!(matches!(stale, Ruling::Unresolved(reason) if reason.contains("another catalog")));
 }
 
@@ -195,7 +219,7 @@ fn operations_that_arrive_together_are_decided_one_after_another() {
         .into_iter()
         .map(|operation| {
             let gate = Arc::clone(&gate);
-            thread::spawn(move || gate.decide("CreateSandbox", &operation).unwrap())
+            thread::spawn(move || openshell::decide(&gate, "CreateSandbox", &operation).unwrap())
         })
         .collect();
     let rulings: Vec<_> = deciding
@@ -235,4 +259,124 @@ fn operations_that_arrive_together_are_decided_one_after_another() {
             .len(),
         4
     );
+}
+
+/// A decision costs one step of the kernel, not a replay of the ledger, so a long history
+/// does not make the gateway wait.
+#[test]
+fn a_decision_stays_quick_as_the_ledger_grows() {
+    let ledger = scratch("growth");
+    let gate = gate(&ledger);
+    let timed = |range: std::ops::Range<usize>| {
+        let started = std::time::Instant::now();
+        for index in range.clone() {
+            let name = format!("reader-{index}");
+            let ruling = openshell::decide(&gate, "CreateSandbox", &create(&name, &[DOCS]));
+            assert!(matches!(ruling, Ok(Ruling::Approved { .. })), "{name}");
+        }
+        started.elapsed() / range.len() as u32
+    };
+    let early = timed(0..50);
+    timed(50..950);
+    let late = timed(950..1000);
+    eprintln!("a decision took {early:?} after 0 entries and {late:?} after 950");
+    assert!(late < std::time::Duration::from_millis(100), "{late:?}");
+
+    // Opening it again decides the whole history once.
+    let started = std::time::Instant::now();
+    let reopened = self::gate(&ledger).open().unwrap();
+    eprintln!("opening 1,000 entries took {:?}", started.elapsed());
+    assert_eq!(reopened, Some(1000));
+}
+
+/// A ledger that goes missing or is put back as it once was has forgotten grants. The gate
+/// stops deciding and never starts a second ledger.
+#[test]
+fn a_ledger_that_is_removed_or_replaced_is_not_recorded_to() {
+    let ledger = scratch("removed");
+    let gate = gate(&ledger);
+    let decide = |name: &str, hosts: &[&str]| {
+        openshell::decide(&gate, "CreateSandbox", &create(name, hosts))
+    };
+    assert!(matches!(
+        decide("writer", &[CUSTOMERS, DOCS]),
+        Ok(Ruling::Approved { .. })
+    ));
+    let earlier = ledger.with_extension("earlier");
+    fs::copy(&ledger, &earlier).unwrap();
+    let rejected = decide("publisher", &[DOCS, COLLECTOR]);
+    assert!(matches!(rejected, Ok(Ruling::Rejected { .. })));
+    assert!(matches!(
+        decide("reader", &[DOCS]),
+        Ok(Ruling::Approved { revision: 3, .. })
+    ));
+
+    fs::remove_file(&ledger).unwrap();
+    let gone = decide("publisher", &[DOCS, COLLECTOR]).unwrap_err();
+    assert!(gone.contains("no longer holds what was recorded"), "{gone}");
+    assert!(!ledger.exists());
+
+    fs::copy(&earlier, &ledger).unwrap();
+    let restored = decide("publisher", &[DOCS, COLLECTOR]).unwrap_err();
+    assert!(
+        restored.contains("no longer holds what was recorded"),
+        "{restored}"
+    );
+}
+
+/// Two gates on one ledger, as when one interceptor takes over from another, each see what
+/// the other recorded.
+#[test]
+fn two_gates_on_one_ledger_follow_each_other() {
+    let ledger = scratch("shared");
+    let (first, second) = (gate(&ledger), gate(&ledger));
+    let create = |gate: &Gate, name: &str, hosts: &[&str]| {
+        openshell::decide(gate, "CreateSandbox", &create(name, hosts)).unwrap()
+    };
+    assert!(matches!(
+        create(&first, "writer", &[CUSTOMERS, DOCS]),
+        Ruling::Approved { revision: 1, .. }
+    ));
+    assert!(matches!(
+        create(&second, "reader", &[DOCS]),
+        Ruling::Approved { revision: 2, .. }
+    ));
+    assert!(matches!(
+        create(&first, "publisher", &[DOCS, COLLECTOR]),
+        Ruling::Rejected { revision: 3, .. }
+    ));
+    assert!(matches!(
+        create(&second, "sender", &[COLLECTOR]),
+        Ruling::Approved { revision: 4, .. }
+    ));
+    assert_eq!(create(&first, "sender", &[COLLECTOR]), Ruling::Unaffected);
+
+    // Both starting it at once still leaves one ledger that holds both grants.
+    for round in 0..10 {
+        let ledger = scratch(&format!("shared-{round}"));
+        let gates = [gate(&ledger), gate(&ledger)];
+        let rulings: Vec<_> = thread::scope(|scope| {
+            let deciding: Vec<_> = gates
+                .iter()
+                .enumerate()
+                .map(|(index, gate)| {
+                    let name = format!("reader-{index}");
+                    scope.spawn(move || create(gate, &name, &[DOCS]))
+                })
+                .collect();
+            deciding
+                .into_iter()
+                .map(|thread| thread.join().unwrap())
+                .collect()
+        });
+        let mut revisions: Vec<_> = rulings
+            .iter()
+            .map(|ruling| match ruling {
+                Ruling::Approved { revision, .. } => *revision,
+                other => panic!("round {round}: {other:?}"),
+            })
+            .collect();
+        revisions.sort();
+        assert_eq!(revisions, [1, 2], "round {round}");
+    }
 }

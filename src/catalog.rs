@@ -13,12 +13,22 @@ pub const PUBLIC: &str = "public";
 
 /// What a listed host and port is, and for a node its name.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Class {
+pub enum Class {
     Source(String),
     Store(String),
     Sink(String),
     /// Approved to receive secrets and assumed to pass nothing on. Not a node.
     Trusted,
+}
+
+impl Class {
+    /// The node's name, where the place is a node.
+    pub fn name(&self) -> Option<&str> {
+        match self {
+            Self::Source(name) | Self::Store(name) | Self::Sink(name) => Some(name),
+            Self::Trusted => None,
+        }
+    }
 }
 
 /// What each destination of a fleet is. A catalog grants nothing.
@@ -60,7 +70,7 @@ struct Store {
 
 /// A host name in the one spelling it is compared in: lower case, without final dots.
 /// Anything but letters, digits, dots and hyphens is refused, and `*` only on request.
-pub(crate) fn hostname(text: &str, wildcard: bool) -> Option<String> {
+pub fn hostname(text: &str, wildcard: bool) -> Option<String> {
     let host = text.trim_end_matches('.').to_ascii_lowercase();
     let allowed =
         |c: u8| c.is_ascii_alphanumeric() || c == b'.' || c == b'-' || (wildcard && c == b'*');
@@ -69,7 +79,7 @@ pub(crate) fn hostname(text: &str, wildcard: bool) -> Option<String> {
 
 /// Whether a host is an address in some spelling, or a pattern that could match one. No
 /// registered name ends in a label of digits. Resolvers also read a `0x` label as a number.
-pub(crate) fn is_address(host: &str) -> bool {
+pub fn is_address(host: &str) -> bool {
     let last = host.rsplit('.').next().unwrap_or(host);
     let numeric = |c: u8| c.is_ascii_digit() || c == b'*';
     let starts = |start: &str| last.starts_with(start);
@@ -77,8 +87,61 @@ pub(crate) fn is_address(host: &str) -> bool {
 }
 
 /// An address is compared only as four decimal numbers, the spelling every reader agrees on.
-pub(crate) fn is_plain_address(host: &str) -> bool {
+pub fn is_plain_address(host: &str) -> bool {
     host.parse::<Ipv4Addr>().is_ok()
+}
+
+impl Document {
+    fn check(&self) -> Result<(), String> {
+        if self.version != 1 {
+            return Err(format!("unsupported catalog version {}", self.version));
+        }
+        if self.default.0 != PUBLIC {
+            return Err(format!("default must be {PUBLIC}"));
+        }
+        validate_name(&self.fleet.0)?;
+        if self.secret.is_empty() {
+            return Err("the catalog names no secret".into());
+        }
+        match self.stores.iter().find(|(_, store)| store.kind.0 != "git") {
+            Some((name, store)) => Err(format!("{name} has the unknown kind {}", store.kind.0)),
+            None => Ok(()),
+        }
+    }
+
+    /// Every entry with what it is and where.
+    fn listed(self) -> impl Iterator<Item = (Class, String)> {
+        let secrets = self.secret.into_iter();
+        let stores = self.stores.into_iter();
+        let sinks = self.sinks.into_iter();
+        let trusted = self.trusted.into_iter();
+        (secrets.map(|(name, at)| (Class::Source(name), at.endpoint.0)))
+            .chain(stores.map(|(name, at)| (Class::Store(name), at.endpoint.0)))
+            .chain(sinks.map(|(name, at)| (Class::Sink(name), at.endpoint.0)))
+            .chain(trusted.map(|Text(url)| (Class::Trusted, url)))
+    }
+}
+
+/// Takes a node's name, refusing one that could be mistaken for a name already taken.
+fn claim(names: &mut BTreeMap<String, String>, name: &str) -> Result<(), String> {
+    validate_name(name)?;
+    match names.insert(alike(name), name.to_string()) {
+        Some(other) if other == name => Err(format!("{name} is listed twice")),
+        Some(other) => Err(format!(
+            "{other} and {name} differ only in case or punctuation"
+        )),
+        None => Ok(()),
+    }
+}
+
+/// Maps keep their entries in order, so a catalog has one digest however it is laid out.
+fn digest(fleet: &str, places: &BTreeMap<(String, u16), Class>) -> String {
+    let mut digest = Sha256::new();
+    digest.update(format!("{fleet}\n"));
+    for ((host, port), class) in places {
+        digest.update(format!("{host}:{port} {class:?}\n"));
+    }
+    crate::hex(&digest.finalize())
 }
 
 fn origin(url: &str) -> Result<(String, u16), String> {
@@ -109,63 +172,24 @@ fn origin(url: &str) -> Result<(String, u16), String> {
 impl Catalog {
     pub fn read(input: impl Read) -> Result<Self, String> {
         let document: Document = yaml::read(input, MAX_INPUT)?;
-        if document.version != 1 {
-            return Err(format!("unsupported catalog version {}", document.version));
-        }
-        if document.default.0 != PUBLIC {
-            return Err(format!("default must be {PUBLIC}"));
-        }
-        let fleet = document.fleet.0;
-        validate_name(&fleet)?;
-        if document.secret.is_empty() {
-            return Err("the catalog names no secret".into());
-        }
-        for (name, store) in &document.stores {
-            if store.kind.0 != "git" {
-                return Err(format!("{name} has the unknown kind {}", store.kind.0));
-            }
-        }
-
-        let secrets = document.secret.into_iter();
-        let stores = document.stores.into_iter();
-        let sinks = document.sinks.into_iter();
-        let trusted = document.trusted.into_iter();
-        let listed = (secrets.map(|(name, at)| (Class::Source(name), at.endpoint)))
-            .chain(stores.map(|(name, at)| (Class::Store(name), at.endpoint)))
-            .chain(sinks.map(|(name, at)| (Class::Sink(name), at.endpoint)))
-            .chain(trusted.map(|url| (Class::Trusted, url)));
-
+        document.check()?;
+        let fleet = document.fleet.0.clone();
         let mut names = BTreeMap::from([(alike(PUBLIC), PUBLIC.to_string())]);
         let mut places = BTreeMap::new();
-        for (class, Text(url)) in listed {
-            if let Class::Source(name) | Class::Store(name) | Class::Sink(name) = &class {
-                validate_name(name)?;
-                match names.insert(alike(name), name.clone()) {
-                    Some(other) if other == *name => {
-                        return Err(format!("{name} is listed twice"));
-                    }
-                    Some(other) => {
-                        return Err(format!(
-                            "{other} and {name} differ only in case or punctuation"
-                        ));
-                    }
-                    None => {}
-                }
+        for (class, url) in document.listed() {
+            if let Some(name) = class.name() {
+                claim(&mut names, name)?;
             }
             let (host, port) = origin(&url)?;
             if places.insert((host.clone(), port), class).is_some() {
                 return Err(format!("{host}:{port} is listed twice"));
             }
         }
-        let mut digest = Sha256::new();
-        digest.update(format!("{fleet}\n"));
-        for ((host, port), class) in &places {
-            digest.update(format!("{host}:{port} {class:?}\n"));
-        }
+        let digest = digest(&fleet, &places);
         Ok(Self {
             fleet,
             places,
-            digest: crate::hex(&digest.finalize()),
+            digest,
         })
     }
 
@@ -174,30 +198,45 @@ impl Catalog {
     }
 
     /// Identifies the fleet and what the catalog says each place is.
-    pub(crate) fn digest(&self) -> &str {
+    pub fn digest(&self) -> &str {
         &self.digest
     }
 
-    pub(crate) fn find(&self, host: &str, port: u16) -> Option<&Class> {
+    pub fn find(&self, host: &str, port: u16) -> Option<&Class> {
         self.places.get(&(host.to_string(), port))
     }
 
-    pub(crate) fn hosts(&self) -> impl Iterator<Item = &str> {
+    pub fn hosts(&self) -> impl Iterator<Item = &str> {
         self.places.keys().map(|(host, _)| host.as_str())
     }
 
     /// The host itself, once for each port it is listed on.
-    pub(crate) fn hosts_named<'a>(&'a self, host: &str) -> impl Iterator<Item = &'a str> {
+    pub fn hosts_named<'a>(&'a self, host: &str) -> impl Iterator<Item = &'a str> {
         let ports = (host.to_string(), u16::MIN)..=(host.to_string(), u16::MAX);
         self.places.range(ports).map(|((host, _), _)| host.as_str())
     }
 
-    pub(crate) fn lists(&self, host: &str) -> bool {
+    pub fn lists(&self, host: &str) -> bool {
         self.hosts_named(host).next().is_some()
     }
 
-    pub(crate) fn classes(&self) -> impl Iterator<Item = &Class> {
-        self.places.values()
+    /// The names of the catalog's nodes of one kind.
+    fn names(&self, kind: fn(&Class) -> bool) -> Vec<String> {
+        let of_kind = self.places.values().filter(|class| kind(class));
+        of_kind.filter_map(Class::name).map(String::from).collect()
+    }
+
+    pub fn sources(&self) -> Vec<String> {
+        self.names(|class| matches!(class, Class::Source(_)))
+    }
+
+    pub fn stores(&self) -> Vec<String> {
+        self.names(|class| matches!(class, Class::Store(_)))
+    }
+
+    /// The named sinks. `PUBLIC` is a sink besides.
+    pub fn sinks(&self) -> Vec<String> {
+        self.names(|class| matches!(class, Class::Sink(_)))
     }
 }
 

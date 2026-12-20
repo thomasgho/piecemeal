@@ -1,0 +1,86 @@
+{
+  "method": "CreateSandbox",
+  "operation": {
+    "awaitMainProcessAttachment": true,
+    "name": "writer",
+    "spec": {
+      "command": [
+        "sleep",
+        "600"
+      ],
+      "policy": {
+        "networkPolicies": {
+          "customers": {
+            "binaries": [
+              {
+                "path": "/usr/bin/curl"
+              }
+            ],
+            "endpoints": [
+              {
+                "access": "NETWORK_ACCESS_PRESET_READ_ONLY",
+                "enforcement": "NETWORK_ENFORCEMENT_MODE_ENFORCE",
+                "host": "customers.internal.test",
+                "port": 443.0,
+                "ports": [
+                  443.0
+                ],
+                "protocol": "rest"
+              }
+            ],
+            "name": "customers"
+          },
+          "docs": {
+            "binaries": [
+              {
+                "path": "/usr/bin/git"
+              }
+            ],
+            "endpoints": [
+              {
+                "host": "docs.internal.test",
+                "port": 443.0,
+                "ports": [
+                  443.0
+                ]
+              }
+            ],
+            "name": "docs"
+          },
+          "inference": {
+            "binaries": [
+              {
+                "path": "/usr/bin/curl"
+              }
+            ],
+            "endpoints": [
+              {
+                "host": "inference.internal.test",
+                "port": 443.0,
+                "ports": [
+                  443.0
+                ]
+              }
+            ],
+            "name": "inference"
+          }
+        },
+        "version": 1.0
+      },
+      "restartPolicy": "SANDBOX_RESTART_POLICY_NEVER",
+      "template": {
+        "image": "docker.io/library/fedora:43"
+      }
+    },
+    "workspaceScope": {
+      "workspace": "default"
+    }
+  },
+  "principal": {
+    "display_name": "openshell-client",
+    "kind": "user",
+    "provider": "mtls",
+    "roles": "openshell-user",
+    "subject": "openshell-client"
+  }
+}

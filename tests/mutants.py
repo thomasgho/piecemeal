@@ -48,6 +48,8 @@ MUTANTS = [
      "if fresh.all (enabledFast indexed.known) then"),
     ("history starts with a decision", "History.lean",
      "(initialFleet sources, [])", "(initialFleet sources, [.approve []])"),
+    ("a session forgets a change", "Fast.lean",
+     "followFast sinks (stepFast indexed sinks change).1 rest", "followFast sinks indexed rest"),
     ("changes are decided backwards", "History.lean",
      "changes.foldl (advance sinks) start", "changes.reverse.foldl (advance sinks) start"),
 ]

@@ -1,7 +1,8 @@
 use super::super::{Failure, Policy};
-use super::{edges, matches, plan};
+use super::{edges, matches};
+use crate::admission::Grant;
 use crate::catalog::{Catalog, Class, PUBLIC};
-use crate::plan::{Edge, Presence};
+use crate::plan::{Edge, Origin, Plan, Presence};
 use std::collections::BTreeSet;
 
 const CATALOG: &str = include_str!("../../../examples/release/piecemeal.yaml");
@@ -10,6 +11,21 @@ const PUBLISHER: &str = include_str!("../../../examples/release/publisher.yaml")
 
 fn catalog() -> Catalog {
     Catalog::read(CATALOG.as_bytes()).unwrap()
+}
+
+fn plan(
+    catalog: &Catalog,
+    sandbox: &str,
+    presence: Presence,
+    policy: &Policy,
+) -> Result<(Origin, Option<Plan>), Failure> {
+    let grant = Grant {
+        subject: sandbox.to_string(),
+        presence,
+        typed: true,
+        edges: edges(catalog, sandbox, policy)?.into_iter().collect(),
+    };
+    grant.plan(catalog).map_err(Failure::Invalid)
 }
 
 fn policy(endpoints: &str) -> Policy {
@@ -50,7 +66,7 @@ fn the_release_policies_become_the_edges_of_the_release_plan() {
     assert_eq!(built.sources, ["customer-data"]);
     assert_eq!(built.sinks, ["release-collector", PUBLIC]);
     assert_eq!(built.origin(), Some(&origin));
-    assert_eq!(origin.sandbox, "writer");
+    assert_eq!(origin.subject, "writer");
     assert_eq!(origin.catalog, catalog().digest());
     let (_, idle) = plan(&catalog(), "idle", Presence::Known, &read("version: 1")).unwrap();
     assert!(idle.is_none());
@@ -155,17 +171,20 @@ fn a_destination_that_cannot_be_classified_is_never_guessed() {
             "{host: example.com, port: 443, allowed_ips: [203.0.113.7]}",
             "sets allowed_ips",
         ),
+        ("{host: 10.0.5.20, port: 443}", "could match an address"),
+        ("{host: '167772180', port: 443}", "could match an address"),
+        ("{host: '0x0a000514', port: 443}", "could match an address"),
+        ("{host: '10.0.0.*', port: 443}", "could match an address"),
+        ("{host: '*.*.*.*', port: 443}", "could match an address"),
+        ("{host: '**.0.5', port: 443}", "could match an address"),
+        ("{host: '1*.0.0.5', port: 443}", "could match an address"),
+        ("{host: '10.0.0.2*', port: 443}", "could match an address"),
+        ("{host: 'x.0*f', port: 443}", "could match an address"),
+        ("{host: 'x.*f', port: 443}", "could match an address"),
         (
-            "{host: 10.0.5.20, port: 443}",
-            "an address the catalog does not list",
+            "{host: 'api.example.*', port: 443}",
+            "could match an address",
         ),
-        ("{host: '167772180', port: 443}", "could be an address"),
-        ("{host: '0x0a000514', port: 443}", "could be an address"),
-        ("{host: '10.0.0.*', port: 443}", "could be an address"),
-        ("{host: '*.*.*.*', port: 443}", "could be an address"),
-        ("{host: '**.0.5', port: 443}", "could be an address"),
-        ("{host: '1*.0.0.5', port: 443}", "could be an address"),
-        ("{host: 'api.example.*', port: 443}", "could be an address"),
         (
             "{host: host.openshell.internal, port: 443}",
             "the gateway's own machine",

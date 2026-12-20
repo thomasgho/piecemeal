@@ -1,0 +1,136 @@
+#!/usr/bin/env bash
+# Runs the installed piecemeal as the interceptor of a real OpenShell gateway.
+#
+# The gateway is started for this test on port 17690 with its own configuration, state and
+# certificates, apart from any gateway already installed. Needs openshell 0.1.12, podman
+# and a built bundle (make build). It is not part of make check.
+#
+#   openshell.sh         run the scenario, then stop the gateway and the interceptor
+#   openshell.sh up      start both and leave them running
+#   openshell.sh env     print the exports that point the openshell command at this gateway
+#   openshell.sh scenario  run the scenario against what up started
+#   openshell.sh down    stop both
+set -euo pipefail
+
+root=$(cd "$(dirname "$0")/../.." && pwd)
+run=${PIECEMEAL_E2E_RUN:-/tmp/piecemeal-e2e}
+piecemeal=$root/dist/bin/piecemeal
+example=$root/examples/release
+ledger=$run/piecemeal/ledger.sqlite
+image=${PIECEMEAL_E2E_IMAGE:-docker.io/library/fedora:43}
+export XDG_CONFIG_HOME=$run/config XDG_STATE_HOME=$run/state
+export OPENSHELL_LOCAL_TLS_DIR=$run/state/openshell/tls
+
+pids() { # those recorded at start that are still alive
+  for pid in $(cat "$run/pids" 2> /dev/null); do
+    kill -0 "$pid" 2> /dev/null && echo "$pid"
+  done
+  return 0
+}
+
+up() {
+  [[ -z $(pids) ]] || { echo 'already running; use openshell.sh down' >&2; exit 1; }
+  mkdir -p "$run/config/openshell/gateways/openshell/mtls"
+  rm -rf "$run/piecemeal" "$run/pids" "$run/trace.jsonl"
+  "$piecemeal" serve --enforce --config "$example/piecemeal.yaml" --state "$run/piecemeal" \
+    --trace "$run/trace.jsonl" > "$run/interceptor.out" 2> "$run/interceptor.log" < /dev/null &
+  echo $! >> "$run/pids"
+  for _ in $(seq 50); do
+    grep -q 'phases' "$run/interceptor.out" 2> /dev/null && break
+    sleep 0.1
+  done
+  [[ -e $OPENSHELL_LOCAL_TLS_DIR/ca.crt ]] || openshell-gateway generate-certs \
+    --output-dir "$OPENSHELL_LOCAL_TLS_DIR" --server-san host.openshell.internal > /dev/null
+  {
+    printf '[openshell]\nversion = 2\n\n[openshell.gateway]\n'
+    printf 'bind_address = "127.0.0.1:17690"\ncompute_driver = "podman"\n\n'
+    printf '[openshell.drivers.podman]\nhealth_check_interval_secs = 10\n\n'
+    # The interceptor prints its own registration. The gateway is given exactly that.
+    sed -n '/^\[\[openshell.gateway.interceptors\]\]/,$p' "$run/interceptor.out"
+  } > "$run/config/openshell/gateway.toml"
+  openshell-gateway config preflight > /dev/null
+  (cd "$run" && exec nohup openshell-gateway --name piecemeal-e2e \
+    > "$run/gateway.log" 2>&1 < /dev/null) &
+  echo $! >> "$run/pids"
+  sleep 5
+  openshell gateway add https://127.0.0.1:17690 --name openshell --local > /dev/null 2>&1 || true
+  cp "$OPENSHELL_LOCAL_TLS_DIR/ca.crt" "$OPENSHELL_LOCAL_TLS_DIR"/client/tls.{crt,key} \
+    "$run/config/openshell/gateways/openshell/mtls/"
+  openshell status | grep -q 17690 || { echo 'the openshell command is not on the test gateway' >&2; exit 1; }
+}
+
+down() {
+  local running
+  running=$(pids)
+  # shellcheck disable=SC2086
+  [[ -z $running ]] || kill $running
+}
+
+revision() {
+  "$piecemeal" status --ledger "$ledger" --json 2> /dev/null | sed -n 's/.*"revision":\([0-9]*\).*/\1/p'
+}
+
+await_revision() { # the gateway asks the interceptor before the create returns
+  for _ in $(seq 300); do
+    [[ $(revision) == "$1" ]] && return
+    sleep 0.2
+  done
+  echo "the ledger did not reach revision $1" >&2
+  exit 1
+}
+
+denied() { # code command...
+  local code=$1 output; shift
+  if output=$("$@" 2>&1 < /dev/null); then
+    echo "expected $code, but this was allowed: $*" >&2
+    exit 1
+  fi
+  grep -q "$code" <<< "$output" || { echo "expected $code in: $output" >&2; exit 1; }
+  echo "$output" | grep "$code" | head -1
+}
+
+create() { # name policy
+  openshell sandbox create --name "$1" --policy "$2" --from "$image" -- sleep 600 \
+    > "$run/$1.log" 2>&1 < /dev/null &
+}
+
+scenario() {
+  local reader=$run/reader.yaml
+  sed '/^  collector:/,$d' "$example/publisher.yaml" > "$reader"
+
+  create writer "$example/writer.yaml"
+  await_revision 1
+  denied PM001 openshell sandbox create --name publisher --policy "$example/publisher.yaml" \
+    --from "$image" -- sleep 600
+  await_revision 2
+  create reader "$reader"
+  await_revision 3
+  denied PM001 openshell policy update reader --add-endpoint example.com:443 \
+    --binary /usr/bin/curl
+  await_revision 4
+  denied PM002 openshell sandbox create --name bare --from "$image" -- sleep 600
+  [[ $(revision) == 4 ]]
+
+  "$piecemeal" status --ledger "$ledger"
+  "$piecemeal" explain 2 --ledger "$ledger"
+  for name in writer reader; do
+    openshell sandbox delete "$name" > /dev/null 2>&1 || true
+  done
+  echo 'The gateway refused what the interceptor refused.'
+}
+
+case ${1:-run} in
+  up) up ;;
+  env) printf 'export XDG_CONFIG_HOME=%q XDG_STATE_HOME=%q\n' "$XDG_CONFIG_HOME" "$XDG_STATE_HOME" ;;
+  down) down ;;
+  scenario) scenario ;;
+  run)
+    up
+    trap down EXIT
+    scenario
+    ;;
+  *)
+    sed -n '2,12p' "$0" >&2
+    exit 2
+    ;;
+esac

@@ -1,6 +1,6 @@
 use super::{Endpoint, Failure, Policy};
-use crate::catalog::{Catalog, Class, PUBLIC, hostname, is_address, is_plain_address};
-use crate::plan::{Edge, Origin, Plan, Presence, alike, validate_name};
+use crate::catalog::{Catalog, Class, PUBLIC, hostname, is_address};
+use crate::plan::Edge;
 use std::collections::BTreeSet;
 
 /// Names OpenShell resolves to the machine the gateway runs on.
@@ -38,52 +38,75 @@ fn unresolved<T>(reason: String) -> Result<T, Failure> {
     Err(Failure::Unresolved(reason))
 }
 
+/// A host as a policy writes it, once it is known to lead only where names can tell.
+struct Pattern(String);
+
+impl Pattern {
+    fn read(endpoint: &Endpoint) -> Result<Self, Failure> {
+        if endpoint.host.is_empty() {
+            return unresolved("an endpoint names no host, so it leads to any name".into());
+        }
+        let Some(pattern) = hostname(&endpoint.host, true).map(Self) else {
+            return unresolved(format!("the host {:?} is not understood", endpoint.host));
+        };
+        let Self(host) = &pattern;
+        if endpoint.addresses {
+            // OpenShell then resolves the name with the sandbox's own hosts file.
+            return unresolved(format!(
+                "{host} sets allowed_ips, so the sandbox chooses which address there it reaches"
+            ));
+        }
+        Ok(pattern)
+    }
+
+    fn is_wildcard(&self) -> bool {
+        self.0.contains('*')
+    }
+
+    fn admits(&self, host: &str) -> bool {
+        match self.is_wildcard() {
+            true => matches(self.0.as_bytes(), host.as_bytes()),
+            false => self.0 == host,
+        }
+    }
+
+    /// The catalog's hosts the pattern admits.
+    fn listed<'a>(&self, catalog: &'a Catalog) -> Result<BTreeSet<&'a str>, Failure> {
+        let unlisted = |host: &&&str| self.admits(host) && !catalog.lists(host);
+        if let Some(host) = GATEWAY.iter().find(unlisted) {
+            return unresolved(format!(
+                "{host} is the gateway's own machine, which the catalog does not list"
+            ));
+        }
+        Ok(match self.is_wildcard() {
+            true => catalog.hosts().filter(|host| self.admits(host)).collect(),
+            false => catalog.hosts_named(&self.0).collect(),
+        })
+    }
+}
+
+/// The edges that reaching a classified place gives a sandbox.
+fn granted(class: &Class, sandbox: &str) -> Vec<Edge> {
+    let sandbox = || sandbox.to_string();
+    match class {
+        Class::Source(name) => vec![[name.clone(), sandbox()]],
+        Class::Sink(name) => vec![[sandbox(), name.clone()]],
+        // A store can be read back by anyone who reaches it, so what is sent to it counts
+        // even where the policy allows reading only.
+        Class::Store(name) => vec![[name.clone(), sandbox()], [sandbox(), name.clone()]],
+        Class::Trusted => vec![],
+    }
+}
+
+/// Adds the edges one endpoint gives a sandbox.
 fn reach(
     catalog: &Catalog,
     sandbox: &str,
     endpoint: &Endpoint,
     edges: &mut BTreeSet<Edge>,
 ) -> Result<(), Failure> {
-    if endpoint.host.is_empty() {
-        return unresolved("an endpoint names no host, so it leads to any name".into());
-    }
-    let Some(pattern) = hostname(&endpoint.host, true) else {
-        return unresolved(format!("the host {:?} is not understood", endpoint.host));
-    };
-    if endpoint.addresses {
-        // OpenShell then resolves the name with the sandbox's own hosts file.
-        return unresolved(format!(
-            "{pattern} sets allowed_ips, so the sandbox chooses which address there it reaches"
-        ));
-    }
-    let wildcard = pattern.contains('*');
-    if is_address(&pattern) && (wildcard || !is_plain_address(&pattern)) {
-        return unresolved(format!(
-            "{pattern} could be an address, and is not four decimal numbers"
-        ));
-    }
-    let admits = |host: &str| {
-        if wildcard {
-            matches(pattern.as_bytes(), host.as_bytes())
-        } else {
-            pattern == host
-        }
-    };
-    if let Some(host) = GATEWAY
-        .iter()
-        .find(|host| admits(host) && !catalog.lists(host))
-    {
-        return unresolved(format!(
-            "{host} is the gateway's own machine, which the catalog does not list"
-        ));
-    }
-
-    let sandbox = || sandbox.to_string();
-    let listed: BTreeSet<&str> = if wildcard {
-        catalog.hosts().filter(|host| admits(host)).collect()
-    } else {
-        catalog.hosts_named(&pattern).collect()
-    };
+    let pattern = Pattern::read(endpoint)?;
+    let listed = pattern.listed(catalog)?;
     for host in &listed {
         for port in &endpoint.ports {
             let Some(class) = catalog.find(host, *port) else {
@@ -92,43 +115,37 @@ fn reach(
                     "{host}:{port} is a host the catalog lists, on a port it does not"
                 ));
             };
-            match class {
-                Class::Source(name) => _ = edges.insert([name.clone(), sandbox()]),
-                Class::Sink(name) => _ = edges.insert([sandbox(), name.clone()]),
-                // A store can be read back by anyone who reaches it, so what is sent to it
-                // counts even where the policy allows reading only.
-                Class::Store(name) => {
-                    edges.insert([name.clone(), sandbox()]);
-                    edges.insert([sandbox(), name.clone()]);
-                }
-                Class::Trusted => {}
-            }
+            edges.extend(granted(class, sandbox));
         }
     }
-    if wildcard || listed.is_empty() {
+    if pattern.is_wildcard() || listed.is_empty() {
         // An unlisted name is taken to be public. An unlisted address is more likely another
         // way to a host the catalog does list.
-        if is_address(&pattern) {
-            return unresolved(format!("{pattern} is an address the catalog does not list"));
+        let Pattern(host) = &pattern;
+        if is_address(host) {
+            return unresolved(format!(
+                "{host} is or could match an address the catalog does not list"
+            ));
         }
-        edges.insert([sandbox(), PUBLIC.to_string()]);
+        edges.insert([sandbox.to_string(), PUBLIC.to_string()]);
     }
     Ok(())
 }
 
-pub(crate) fn edges(
-    catalog: &Catalog,
-    sandbox: &str,
-    policy: &Policy,
-) -> Result<BTreeSet<Edge>, Failure> {
+/// What a policy grants a sandbox: an edge for everything it lets the sandbox reach. The
+/// edges are added to those in force. What a new policy leaves out stays in force until its
+/// removal is confirmed.
+pub fn edges(catalog: &Catalog, sandbox: &str, policy: &Policy) -> Result<BTreeSet<Edge>, Failure> {
     if let Some(reason) = &policy.unmodelled {
         return unresolved(reason.clone());
     }
     let endpoints: BTreeSet<&Endpoint> = policy.endpoints.iter().collect();
-    let wildcards = endpoints
+    let hosts: BTreeSet<&str> = endpoints
         .iter()
-        .filter(|endpoint| endpoint.host.contains('*'));
-    if wildcards.count() > MAX_WILDCARDS {
+        .map(|endpoint| endpoint.host.as_str())
+        .collect();
+    // Each wildcard host is matched against every host of the catalog.
+    if hosts.iter().filter(|host| host.contains('*')).count() > MAX_WILDCARDS {
         let limit = format!("the policy has more than {MAX_WILDCARDS} wildcard hosts");
         return Err(Failure::Invalid(limit));
     }
@@ -137,55 +154,6 @@ pub(crate) fn edges(
         reach(catalog, sandbox, endpoint, &mut edges)?;
     }
     Ok(edges)
-}
-
-/// The plan that grants a sandbox what its policy lets it reach, or none if that is nothing.
-/// The grants are added to those in force. What a new policy leaves out stays in force
-/// until its removal is confirmed.
-pub fn plan(
-    catalog: &Catalog,
-    sandbox: &str,
-    presence: Presence,
-    policy: &Policy,
-) -> Result<(Origin, Option<Plan>), Failure> {
-    let named = |pick: fn(&Class) -> Option<&String>| -> Vec<String> {
-        catalog.classes().filter_map(pick).cloned().collect()
-    };
-    let sources = named(|class| match class {
-        Class::Source(name) => Some(name),
-        _ => None,
-    });
-    let mut sinks = named(|class| match class {
-        Class::Sink(name) => Some(name),
-        _ => None,
-    });
-    sinks.push(PUBLIC.to_string());
-    let mut nodes = named(|class| match class {
-        Class::Store(name) => Some(name),
-        _ => None,
-    });
-
-    validate_name(sandbox).map_err(Failure::Invalid)?;
-    let taken = sources.iter().chain(&sinks).chain(&nodes);
-    if let Some(other) = taken.into_iter().find(|name| alike(name) == alike(sandbox)) {
-        return Err(Failure::Invalid(format!(
-            "the sandbox name {sandbox} is too close to {other}, which the catalog names"
-        )));
-    }
-    nodes.push(sandbox.to_string());
-
-    let origin = Origin {
-        catalog: catalog.digest().to_string(),
-        sandbox: sandbox.to_string(),
-        presence,
-    };
-    let edges = edges(catalog, sandbox, policy)?;
-    if edges.is_empty() {
-        return Ok((origin, None));
-    }
-    let edges = edges.into_iter().collect();
-    let plan = Plan::adding(sources, sinks, nodes, edges, origin.clone());
-    Ok((origin, Some(plan.map_err(Failure::Invalid)?)))
 }
 
 #[cfg(test)]

@@ -57,4 +57,14 @@ def runHistoryFast (sources sinks : List Node) (changes : List Change) : History
 def Plan.runFast (plan : Plan) : History :=
   runHistoryFast plan.sources plan.sinks plan.changes
 
+def Indexed.start (sources : List Node) : Indexed :=
+  ⟨initialFleet sources, Std.HashSet.ofList sources⟩
+
+/-- The decisions made when the changes arrive one at a time, each answered before the next
+is known. -/
+def followFast (sinks : List Node) : Indexed → List Change → List Decision
+  | _, [] => []
+  | indexed, change :: rest =>
+    (stepFast indexed sinks change).2 :: followFast sinks (stepFast indexed sinks change).1 rest
+
 end Piecemeal

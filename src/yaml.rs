@@ -51,7 +51,7 @@ fn bounded<E: Error>(text: &str) -> Result<String, E> {
 }
 
 /// A short string that was written as one. A YAML alias can repeat a long value without
-/// repeating its text, and a bare `null` or `1e3` is not a string to OpenShell.
+/// repeating its text, and a bare `null` or `1e3` is not a name anyone meant.
 pub(crate) struct Text(pub(crate) String);
 
 impl<'de> Deserialize<'de> for Text {

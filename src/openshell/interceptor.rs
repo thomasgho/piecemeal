@@ -1,0 +1,355 @@
+//! The service an OpenShell gateway asks before it commits an operation.
+
+use super::routes;
+use super::wire::{
+    DescribeRequest, InterceptorBinding, InterceptorEvaluation, InterceptorManifest,
+    InterceptorResult, InterceptorSelector, PeerMetadata, Phase, ProtocolVersion, SERVICE,
+    VALIDATE, json,
+};
+use crate::admission::{Gate, Ruling};
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixStream;
+use std::path::Path;
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, PoisonError};
+use tokio::net::{UnixListener, UnixStream as Connection};
+use tokio::signal::unix::{SignalKind, signal};
+use tonic::codegen::tokio_stream::Stream;
+use tonic::codegen::{Body, BoxFuture, Context, Poll, StdError, http};
+use tonic::server::{NamedService, UnaryService};
+
+/// The service whose operations are decided.
+const DECIDED: &str = "openshell.v1.OpenShell";
+const CONTRACT: &str = "openshell.gateway-interceptor.contract";
+const UNSAFE_FLOW: &str = "PM001";
+const UNRESOLVED: &str = "PM002";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Mode {
+    /// Every operation is allowed. What would have been refused is logged and recorded.
+    Advisory,
+    /// An operation that is rejected or unresolved is denied.
+    Enforcing,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Advisory => "advisory",
+            Self::Enforcing => "enforcing",
+        }
+    }
+
+    /// What the gateway should do when this service cannot answer.
+    pub fn failure_policy(self) -> &'static str {
+        match self {
+            Self::Advisory => "fail_open",
+            Self::Enforcing => "fail_closed",
+        }
+    }
+}
+
+pub struct Interceptor {
+    gate: Gate,
+    mode: Mode,
+    trace: Option<Mutex<File>>,
+}
+
+impl Interceptor {
+    /// With a trace, every evaluation and its answer is appended to it as a line of JSON.
+    pub fn new(gate: Gate, mode: Mode, trace: Option<File>) -> Self {
+        Self {
+            gate,
+            mode,
+            trace: trace.map(Mutex::new),
+        }
+    }
+
+    /// Notes what was asked and answered: a line for the operator, and the whole of it in
+    /// the trace, where an operation that was not understood can be read.
+    fn note(&self, evaluation: &InterceptorEvaluation, result: &Result<InterceptorResult, String>) {
+        let (decision, detail) = match result {
+            Ok(answer) => {
+                let noted = &answer.log_annotations;
+                let reason = noted.get("piecemeal.reason").cloned().unwrap_or_default();
+                (noted["piecemeal.decision"].clone(), reason)
+            }
+            Err(error) => ("failed".to_string(), error.clone()),
+        };
+        eprintln!("piecemeal: {} {decision} {detail}", evaluation.method);
+        let Some(trace) = &self.trace else { return };
+        let (phase, operation) = match &evaluation.phase {
+            Some(Phase::Validate(asked)) => ("validate", asked.proposed_operation.as_ref()),
+            Some(Phase::ModifyOperation(asked)) => {
+                ("modify_operation", asked.proposed_operation.as_ref())
+            }
+            Some(Phase::PostCommit(seen)) => ("post_commit", seen.committed_response.as_ref()),
+            None => ("", None),
+        };
+        let line = serde_json::json!({
+            "service": evaluation.service,
+            "method": evaluation.method,
+            "principal": evaluation.principal,
+            "phase": phase,
+            "operation": operation.map(json),
+            "decision": decision,
+            "detail": detail,
+            "allowed": result.as_ref().map(|answer| answer.allowed).ok(),
+        });
+        let mut trace = trace.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(error) = writeln!(trace, "{line}") {
+            eprintln!("piecemeal: cannot write the trace: {error}");
+        }
+    }
+
+    pub fn manifest(&self) -> InterceptorManifest {
+        let failure_policy = self.mode.failure_policy().to_string();
+        let binding = |route: &str| InterceptorBinding {
+            id: route.rsplit('/').next().unwrap_or(route).to_string(),
+            selector: Some(InterceptorSelector {
+                rpc: route.to_string(),
+            }),
+            phases: vec![VALIDATE],
+            failure_policy: failure_policy.clone(),
+        };
+        InterceptorManifest {
+            name: "piecemeal".into(),
+            bindings: routes::bound().map(binding).collect(),
+            failure_policy: failure_policy.clone(),
+            extension: Some(PeerMetadata {
+                protocol_version: Some(ProtocolVersion { major: 1, minor: 0 }),
+                implementation_name: "piecemeal".into(),
+                implementation_version: env!("CARGO_PKG_VERSION").into(),
+                supported_capabilities: vec![CONTRACT.into()],
+                required_capabilities: Vec::new(),
+            }),
+        }
+    }
+
+    /// Answers one evaluation. An error means no decision could be made, which the gateway
+    /// treats by its failure policy.
+    pub fn evaluate(
+        &self,
+        evaluation: &InterceptorEvaluation,
+    ) -> Result<InterceptorResult, String> {
+        let Some(Phase::Validate(asked)) = &evaluation.phase else {
+            // Only validation is bound. The other phases cannot refuse a grant.
+            return Ok(self.answer("not-asked", None, None));
+        };
+        let (service, method) = (evaluation.service.as_str(), evaluation.method.as_str());
+        let ruling = match routes::unresolved(service, method) {
+            Some(reason) => Ruling::Unresolved(reason.to_string()),
+            None if service == DECIDED => {
+                let operation = asked.proposed_operation.clone().unwrap_or_default();
+                super::decide(&self.gate, method, &json(&operation))?
+            }
+            None => Ruling::Unresolved(format!("{service} is not a service this version decides")),
+        };
+        // A sandbox asking about itself learns that it was refused, not what else exists.
+        let detailed = evaluation.principal.get("kind").map(String::as_str) != Some("sandbox");
+        Ok(match ruling {
+            Ruling::Unaffected => self.answer("unaffected", None, None),
+            Ruling::Approved { revision, .. } => self.answer("approve", Some(revision), None),
+            Ruling::Rejected { revision, route } => {
+                let reason = match (detailed, route.as_slice()) {
+                    (true, [source, .., sink]) => format!(
+                        "{UNSAFE_FLOW}: this would let {source} reach {sink}: {}",
+                        route.join(" → ")
+                    ),
+                    _ => format!("{UNSAFE_FLOW}: refused by the fleet's information-flow rules"),
+                };
+                self.answer(
+                    "reject",
+                    Some(revision),
+                    Some(("PERMISSION_DENIED", reason)),
+                )
+            }
+            Ruling::Unresolved(reason) => {
+                let reason = match detailed {
+                    true => format!("{UNRESOLVED}: {reason}"),
+                    false => format!("{UNRESOLVED}: the change cannot be classified"),
+                };
+                self.answer("unresolved", None, Some(("FAILED_PRECONDITION", reason)))
+            }
+        })
+    }
+
+    fn answer(
+        &self,
+        decision: &str,
+        revision: Option<usize>,
+        refusal: Option<(&str, String)>,
+    ) -> InterceptorResult {
+        let mut log_annotations = BTreeMap::from([
+            ("piecemeal.decision".to_string(), decision.to_string()),
+            ("piecemeal.mode".to_string(), self.mode.name().to_string()),
+        ]);
+        if let Some(revision) = revision {
+            log_annotations.insert("piecemeal.revision".into(), revision.to_string());
+        }
+        let (status_code, reason) = refusal.unwrap_or_default();
+        let allowed = reason.is_empty() || self.mode == Mode::Advisory;
+        if !reason.is_empty() {
+            log_annotations.insert("piecemeal.reason".into(), reason.clone());
+        }
+        InterceptorResult {
+            allowed,
+            // The gateway shows these to the caller only with a denial.
+            reason: if allowed { String::new() } else { reason },
+            status_code: if allowed {
+                String::new()
+            } else {
+                status_code.to_string()
+            },
+            log_annotations,
+        }
+    }
+}
+
+struct Describe(Arc<Interceptor>);
+
+impl UnaryService<DescribeRequest> for Describe {
+    type Response = InterceptorManifest;
+    type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+
+    fn call(&mut self, _request: tonic::Request<DescribeRequest>) -> Self::Future {
+        let manifest = self.0.manifest();
+        Box::pin(async move { Ok(tonic::Response::new(manifest)) })
+    }
+}
+
+struct Evaluate(Arc<Interceptor>);
+
+impl UnaryService<InterceptorEvaluation> for Evaluate {
+    type Response = InterceptorResult;
+    type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
+
+    fn call(&mut self, request: tonic::Request<InterceptorEvaluation>) -> Self::Future {
+        let interceptor = Arc::clone(&self.0);
+        Box::pin(async move {
+            // A decision runs the kernel and writes the ledger, neither of which may hold
+            // up the other connections.
+            let deciding = tokio::task::spawn_blocking(move || {
+                let evaluation = request.into_inner();
+                let result = interceptor.evaluate(&evaluation);
+                interceptor.note(&evaluation, &result);
+                result
+            });
+            match deciding.await {
+                Ok(Ok(answer)) => Ok(tonic::Response::new(answer)),
+                Ok(Err(error)) => Err(tonic::Status::internal(error)),
+                Err(_) => Err(tonic::Status::internal("the decision was abandoned")),
+            }
+        })
+    }
+}
+
+/// Routes the two calls of the interceptor contract, as generated code for it would.
+#[derive(Clone)]
+struct Service(Arc<Interceptor>);
+
+impl NamedService for Service {
+    const NAME: &'static str = SERVICE;
+}
+
+impl<B> tonic::codegen::Service<http::Request<B>> for Service
+where
+    B: Body + Send + 'static,
+    B::Error: Into<StdError> + Send + 'static,
+{
+    type Response = http::Response<tonic::body::Body>;
+    type Error = std::convert::Infallible;
+    type Future = BoxFuture<Self::Response, Self::Error>;
+
+    fn poll_ready(&mut self, _context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, request: http::Request<B>) -> Self::Future {
+        let interceptor = Arc::clone(&self.0);
+        let call = request.uri().path().strip_prefix('/').and_then(|path| {
+            let (service, method) = path.split_once('/')?;
+            (service == SERVICE).then(|| method.to_string())
+        });
+        Box::pin(async move {
+            Ok(match call.as_deref() {
+                Some("Describe") => {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                    grpc.unary(Describe(interceptor), request).await
+                }
+                Some("Evaluate") => {
+                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
+                    grpc.unary(Evaluate(interceptor), request).await
+                }
+                _ => {
+                    let mut response = http::Response::new(tonic::body::Body::default());
+                    let headers = response.headers_mut();
+                    let unimplemented = tonic::Code::Unimplemented as i32;
+                    headers.insert(tonic::Status::GRPC_STATUS, unimplemented.into());
+                    headers.insert(
+                        http::header::CONTENT_TYPE,
+                        tonic::metadata::GRPC_CONTENT_TYPE,
+                    );
+                    response
+                }
+            })
+        })
+    }
+}
+
+/// The connections a Unix socket accepts.
+struct Incoming(UnixListener);
+
+impl Stream for Incoming {
+    type Item = std::io::Result<Connection>;
+
+    fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let accepted = self.0.poll_accept(context);
+        accepted.map(|result| Some(result.map(|(connection, _)| connection)))
+    }
+}
+
+/// Serves the interceptor on a Unix socket until the process is told to stop. `ready` runs
+/// once the socket accepts connections.
+pub fn serve(interceptor: Interceptor, socket: &Path, ready: impl FnOnce()) -> Result<(), String> {
+    let named = |error: std::io::Error| format!("{}: {error}", socket.display());
+    if UnixStream::connect(socket).is_ok() {
+        return Err(format!(
+            "{}: another interceptor is serving here",
+            socket.display()
+        ));
+    }
+    // Nothing answered, so a socket file here is left over from a run that was killed.
+    match fs::remove_file(socket) {
+        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(named(error)),
+        _ => {}
+    }
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+        .map_err(|error| error.to_string())?;
+    let served = runtime.block_on(async {
+        let listener = UnixListener::bind(socket).map_err(named)?;
+        // Whoever can reach the socket can ask for decisions and so write to the ledger.
+        fs::set_permissions(socket, fs::Permissions::from_mode(0o600)).map_err(named)?;
+        let mut interrupt = signal(SignalKind::interrupt()).map_err(named)?;
+        let mut terminate = signal(SignalKind::terminate()).map_err(named)?;
+        let stop = async move {
+            tokio::select! {
+                _ = interrupt.recv() => {}
+                _ = terminate.recv() => {}
+            }
+        };
+        ready();
+        tonic::transport::Server::builder()
+            .add_service(Service(Arc::new(interceptor)))
+            .serve_with_incoming_shutdown(Incoming(listener), stop)
+            .await
+            .map_err(|error| error.to_string())
+    });
+    let _ = fs::remove_file(socket);
+    served
+}

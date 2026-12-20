@@ -2,8 +2,11 @@
 //! fields of a policy, a rule and an endpoint are those of OpenShell v0.1.12, and another
 //! field there is an error. What lies inside a field that is not read is not checked.
 
+pub mod interceptor;
 mod normalize;
 pub mod request;
+pub mod routes;
+pub mod wire;
 
 use crate::yaml::{self, Text, counted, counted_map};
 use serde::Deserialize;
@@ -12,17 +15,48 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::io::Read;
 
-pub use normalize::plan;
+use crate::admission::{Gate, Grant, Ruling};
+use request::Proposal;
+
+pub use normalize::edges;
 
 const MAX_INPUT: u64 = 4 * 1024 * 1024;
 
-/// Why a policy was not turned into a plan.
+/// Why a policy was not turned into a grant.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Failure {
-    /// The file or the sandbox name is not valid.
+    /// The policy is not one this version reads.
     Invalid(String),
     /// The policy reaches something the catalog cannot classify. Nothing is assumed.
     Unresolved(String),
+}
+
+/// Decides one operation as a gateway hands it to an interceptor before committing it:
+/// reads it, works out what it would grant and puts that to the gate.
+pub fn decide(gate: &Gate, method: &str, operation: &serde_json::Value) -> Result<Ruling, String> {
+    let (sandbox, presence, policy) = match request::read(method, operation) {
+        Ok(Proposal::Unaffected) => return Ok(Ruling::Unaffected),
+        Ok(Proposal::Grant {
+            sandbox,
+            presence,
+            policy,
+        }) => (sandbox, presence, policy),
+        Err(Failure::Unresolved(reason) | Failure::Invalid(reason)) => {
+            return Ok(Ruling::Unresolved(reason));
+        }
+    };
+    match edges(gate.catalog(), &sandbox, &policy) {
+        // The gateway keeps the sandbox's name, so it is taken exactly.
+        Ok(edges) => gate.decide(&Grant {
+            subject: sandbox,
+            presence,
+            typed: false,
+            edges: edges.into_iter().collect(),
+        }),
+        Err(Failure::Unresolved(reason) | Failure::Invalid(reason)) => {
+            Ok(Ruling::Unresolved(reason))
+        }
+    }
 }
 
 #[derive(Debug)]

@@ -144,4 +144,24 @@ theorem runHistoryFast_eq (sources sinks : List Node) (changes : List Change)
 theorem Plan.runFast_eq (plan : Plan) : plan.runFast = plan.run :=
   runHistoryFast_eq plan.sources plan.sinks plan.changes plan.separate
 
+theorem foldFast_follow (sinks : List Node) (changes : List Change) (indexed : Indexed)
+    (decisions : List Decision) :
+    (changes.foldl (advanceFast sinks) (indexed, decisions)).2.reverse =
+      decisions.reverse ++ followFast sinks indexed changes := by
+  induction changes generalizing indexed decisions with
+  | nil => simp [followFast]
+  | cons change rest next =>
+    have step : advanceFast sinks (indexed, decisions) change =
+        ((stepFast indexed sinks change).1, (stepFast indexed sinks change).2 :: decisions) :=
+      rfl
+    rw [List.foldl_cons, step, next]
+    simp [followFast]
+
+/-- A worker that answers each change as it arrives decides as the plan run in one go. -/
+theorem Plan.followFast_eq (plan : Plan) :
+    followFast plan.sinks (Indexed.start plan.sources) plan.changes = plan.run.2 := by
+  have folded := foldFast_follow plan.sinks plan.changes (Indexed.start plan.sources) []
+  rw [← Plan.runFast_eq]
+  simpa [Plan.runFast, runHistoryFast, Indexed.start] using folded.symm
+
 end Piecemeal

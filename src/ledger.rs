@@ -1,10 +1,12 @@
+mod live;
+
 use crate::kernel::{Answer, Decision, Kernel, Outcome, PROTOCOL};
 use crate::plan::{Change, Origin, Plan, Presence, alike};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::ErrorKind;
 use std::io::Read;
 use std::os::unix::fs::OpenOptionsExt;
@@ -62,6 +64,8 @@ pub struct History {
     /// Chains the fleet and every entry in order.
     pub head: String,
 }
+
+pub use live::Live;
 
 /// What a plan's steps were decided to be on top of a ledger.
 #[derive(Debug)]
@@ -176,8 +180,20 @@ impl History {
         Ok(())
     }
 
+    /// The rejection of this very change that still stands: one recorded after the last
+    /// approved entry, since when nothing in force has changed.
+    pub fn rejection(&self, change: &Change) -> Option<(usize, &[String])> {
+        let recent = self.entries.iter().enumerate().rev();
+        let rejected = recent.map_while(|(index, entry)| match &entry.decision {
+            Decision::Reject(route) => Some((index + 1, &entry.change, route.as_slice())),
+            Decision::Approve(_) => None,
+        });
+        let mut same = rejected.filter(|(_, recorded, _)| *recorded == change);
+        same.next().map(|(revision, _, route)| (revision, route))
+    }
+
     /// Whether the history can be continued from there. What a destination is must not
-    /// change under a history, and a sandbox is the node it was when first recorded, so a
+    /// change under a history, and a node is the one it was when first recorded, so a
     /// misspelt name must not pass for a new one.
     pub fn accepts(&self, origin: Option<&Origin>) -> Result<(), String> {
         let origin = match (origin, &self.catalog) {
@@ -191,21 +207,23 @@ impl History {
                 );
             }
         };
-        let sandbox = &origin.sandbox;
-        self.distinct([sandbox.as_str()].into_iter())?;
-        // A change that was rejected was never made, so it began no sandbox.
+        let subject = &origin.subject;
+        if origin.typed {
+            self.distinct([subject.as_str()].into_iter())?;
+        }
+        // A change that was rejected was never made, so it began nothing.
         let held = self.entries.iter().any(|entry| {
             let (Change::Add(edges) | Change::Remove(edges)) = &entry.change;
             matches!(entry.decision, Decision::Approve(_))
-                && edges.iter().flatten().any(|name| name == sandbox)
+                && edges.iter().flatten().any(|name| name == subject)
         });
         match (origin.presence, held) {
             (Presence::New, true) => Err(format!(
-                "{sandbox} is already in the ledger, so it is not a new sandbox"
+                "{subject} is already in the ledger, so it is not new"
             )),
-            (Presence::Known, false) => Err(format!(
-                "{sandbox} is not in the ledger, so it is a new sandbox"
-            )),
+            (Presence::Known, false) => {
+                Err(format!("{subject} is not in the ledger, so it is new"))
+            }
             _ => Ok(()),
         }
     }
@@ -222,20 +240,24 @@ impl History {
 
     /// Decides `steps` after the recorded entries. The whole history goes through the kernel
     /// again, so a recorded decision the kernel would not make now is reported.
-    fn decide(&self, kernel: &Kernel, steps: &[Change]) -> Result<Replay, String> {
+    /// Why the history cannot be replayed at all, if so: a format this version does not
+    /// read, or entries that do not chain to the head it states.
+    fn unreadable(&self) -> Result<Option<String>, String> {
         if self.version != FORMAT || self.protocol != PROTOCOL {
             let found = format!("format {} for {:?}", self.version, self.protocol);
-            return Ok(Replay::Diverged(format!("unsupported {found}")));
+            return Ok(Some(format!("unsupported {found}")));
         }
         let mut head = self.genesis()?;
         for entry in &self.entries {
             head = Self::next(&head, entry)?;
         }
-        if head != self.head {
-            return Ok(Replay::Diverged(format!(
-                "the entries chain to head {head}, not {}",
-                self.head
-            )));
+        Ok((head != self.head)
+            .then(|| format!("the entries chain to head {head}, not {}", self.head)))
+    }
+
+    fn decide(&self, kernel: &Kernel, steps: &[Change]) -> Result<Replay, String> {
+        if let Some(reason) = self.unreadable()? {
+            return Ok(Replay::Diverged(reason));
         }
         let changes = self.entries.iter().map(|entry| entry.change.clone());
         let plan = Plan {
@@ -268,7 +290,9 @@ impl History {
         self.decide(kernel, &[])
     }
 
-    fn admit(&self, kernel: &Kernel, plan: &Plan) -> Result<Vec<Decision>, String> {
+    /// Whether the plan continues this history: the same fleet, the same catalog and no
+    /// name that could be mistaken for a recorded one.
+    fn admissible(&self, plan: &Plan) -> Result<(), String> {
         self.accepts(plan.origin.as_ref())?;
         let endpoints = |nodes: &[String]| {
             let mut sorted = nodes.to_vec();
@@ -280,8 +304,16 @@ impl History {
         {
             return Err("the plan and the ledger name different sources or sinks".into());
         }
-        // A plan declares its own nodes, so it could spell a recorded name another way.
-        self.distinct(plan.names())?;
+        // A plan written by hand declares its own nodes, so it could spell a recorded name
+        // another way. A plan made from a grant names its subject and the catalog's nodes.
+        match &plan.origin {
+            None => self.distinct(plan.names()),
+            Some(_) => Ok(()),
+        }
+    }
+
+    fn admit(&self, kernel: &Kernel, plan: &Plan) -> Result<Vec<Decision>, String> {
+        self.admissible(plan)?;
         match self.decide(kernel, &plan.steps)? {
             Replay::Consistent(outcome) => Ok(outcome.decisions),
             Replay::Diverged(reason) => Err(format!("the ledger does not replay: {reason}")),
@@ -301,7 +333,8 @@ fn connect(path: &Path, flags: OpenFlags) -> Result<Connection, String> {
 }
 
 /// Reads the history, or nothing from a database that has not been set up.
-fn load(connection: &Connection) -> Result<Option<History>, String> {
+/// Whether the file holds a ledger. A file that holds something else is refused.
+fn is_ledger(connection: &Connection) -> Result<bool, String> {
     let pragma = |name: &str| {
         connection
             .query_row(&format!("PRAGMA {name}"), [], |row| row.get::<_, i64>(0))
@@ -312,11 +345,17 @@ fn load(connection: &Connection) -> Result<Option<History>, String> {
         .map_err(text)?;
     let identity = (pragma("application_id")?, pragma("user_version")?);
     if identity == (0, 0) && tables == 0 {
-        return Ok(None);
+        return Ok(false);
     }
     if identity != (APPLICATION_ID, i64::from(FORMAT)) {
         return Err("not a ledger this version can read".into());
     }
+    Ok(true)
+}
+
+/// Refuses a ledger whose tables or triggers are not exactly the ones a ledger is made
+/// with. A dropped trigger would let an entry be rewritten.
+fn check_schema(connection: &Connection) -> Result<(), String> {
     let objects: Vec<(String, Option<String>)> = connection
         .prepare("SELECT name, sql FROM sqlite_schema")
         .and_then(|mut statement| {
@@ -337,6 +376,11 @@ fn load(connection: &Connection) -> Result<Option<History>, String> {
     if schema != expected {
         return Err("the ledger's tables or triggers were changed".into());
     }
+    Ok(())
+}
+
+/// The history a ledger was started with, before any entry.
+fn fleet(connection: &Connection) -> Result<History, String> {
     let (protocol, sources, sinks, catalog): (String, String, String, Option<String>) = connection
         .query_row(
             "SELECT protocol, sources, sinks, catalog FROM fleet",
@@ -354,6 +398,16 @@ fn load(connection: &Connection) -> Result<Option<History>, String> {
         head: String::new(),
     };
     history.head = history.genesis()?;
+    Ok(history)
+}
+
+/// Reads a ledger, checking that each entry chains to the head stored with it.
+fn load(connection: &Connection) -> Result<Option<History>, String> {
+    if !is_ledger(connection)? {
+        return Ok(None);
+    }
+    check_schema(connection)?;
+    let mut history = fleet(connection)?;
     let mut statement = connection
         .prepare("SELECT revision, change, decision, head FROM entry ORDER BY revision")
         .map_err(text)?;
@@ -435,6 +489,19 @@ fn initialize(transaction: &Connection, plan: &Plan) -> Result<History, String> 
     Ok(history)
 }
 
+/// Makes the file a new ledger is kept in, unless there is one. A ledger describes who can
+/// reach what, so it is readable by its owner only.
+///
+/// The file is never removed again. An empty one is a ledger that was not started, and
+/// removing it could remove the ledger another process started in it meanwhile.
+fn create_private(path: &Path) -> Result<(), String> {
+    let mut options = OpenOptions::new();
+    match options.write(true).create_new(true).mode(0o600).open(path) {
+        Err(error) if error.kind() != ErrorKind::AlreadyExists => Err(text(error)),
+        _ => Ok(()),
+    }
+}
+
 /// Decides the plan's steps after the recorded entries and records them, all or none. A new
 /// ledger is started only with `create`, so a mistyped path does not begin a second history.
 pub fn record(
@@ -450,24 +517,27 @@ pub fn record(
     if !create && !path.exists() {
         return Err("there is no ledger here; pass --create to start one".into());
     }
-    // A ledger describes who can reach what, so a new one is readable by its owner only.
-    let made = create && {
-        let private = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .mode(0o600)
-            .open(path);
-        match private {
-            Ok(_) => true,
-            Err(error) if error.kind() == ErrorKind::AlreadyExists => false,
-            Err(error) => return Err(text(error)),
-        }
-    };
-    let admission = append(kernel, ledger, plan, create);
-    if admission.is_err() && made {
-        let _ = fs::remove_file(path);
+    if create {
+        create_private(path)?;
     }
-    admission
+    append(kernel, ledger, plan, create)
+}
+
+/// Adds an entry to the history and to the ledger's file, with the head it chains to.
+fn store(transaction: &Connection, history: &mut History, entry: Entry) -> Result<(), String> {
+    let (change, decision) = (json(&entry.change)?, json(&entry.decision)?);
+    history.push(entry)?;
+    let revision = history.entries.len() as i64;
+    let inserted = transaction
+        .execute(
+            "INSERT INTO entry (revision, change, decision, head) VALUES (?1, ?2, ?3, ?4)",
+            (revision, change, decision, &history.head),
+        )
+        .map_err(text)?;
+    match inserted {
+        1 => Ok(()),
+        _ => Err("the entry was not stored".into()),
+    }
 }
 
 fn append(
@@ -495,22 +565,7 @@ fn append(
             change: change.clone(),
             decision: decision.clone(),
         };
-        let stored = (json(&entry.change)?, json(&entry.decision)?);
-        history.push(entry)?;
-        let inserted = transaction
-            .execute(
-                "INSERT INTO entry (revision, change, decision, head) VALUES (?1, ?2, ?3, ?4)",
-                (
-                    history.entries.len() as i64,
-                    stored.0,
-                    stored.1,
-                    &history.head,
-                ),
-            )
-            .map_err(text)?;
-        if inserted != 1 {
-            return Err("the entry was not stored".into());
-        }
+        store(&transaction, &mut history, entry)?;
     }
     transaction.commit().map_err(text)?;
     Ok(Admission {

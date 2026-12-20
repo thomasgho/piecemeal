@@ -1,95 +1,212 @@
-use crate::catalog::Catalog;
+use crate::catalog::{Catalog, PUBLIC};
 use crate::kernel::{Decision, Kernel};
-use crate::ledger::{self, Ledger};
-use crate::openshell::request::{self, Proposal};
-use crate::openshell::{self, Failure};
-use serde_json::Value;
+use crate::ledger::Live;
+use crate::plan::{Edge, Origin, Plan, Presence, alike, validate_name};
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
-/// What was decided about one operation of a gateway.
+/// What an operation would grant, in the kernel's terms. An adapter makes one from the
+/// requests of the system it adapts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Grant {
+    /// The node the edges are granted to.
+    pub subject: String,
+    pub presence: Presence,
+    /// Whether a person typed the subject's name, as opposed to a system that keeps it.
+    pub typed: bool,
+    pub edges: Vec<Edge>,
+}
+
+impl Grant {
+    /// The plan that adds the edges to those in force, or none if there are none. The
+    /// subject joins the nodes the catalog names and must not be mistaken for one.
+    pub fn plan(&self, catalog: &Catalog) -> Result<(Origin, Option<Plan>), String> {
+        let sources = catalog.sources();
+        let mut sinks = catalog.sinks();
+        sinks.push(PUBLIC.to_string());
+        let mut nodes = catalog.stores();
+
+        let subject = &self.subject;
+        validate_name(subject)?;
+        let same = |name: &&String| match self.typed {
+            true => alike(name) == alike(subject),
+            false => *name == subject,
+        };
+        if let Some(other) = sources.iter().chain(&sinks).chain(&nodes).find(same) {
+            return Err(format!(
+                "{subject} is too close to {other}, which the catalog names"
+            ));
+        }
+        nodes.push(subject.clone());
+
+        let origin = Origin {
+            catalog: catalog.digest().to_string(),
+            subject: subject.clone(),
+            presence: self.presence,
+            typed: self.typed,
+        };
+        if self.edges.is_empty() {
+            return Ok((origin, None));
+        }
+        let plan = Plan::adding(sources, sinks, nodes, self.edges.clone(), origin.clone())?;
+        Ok((origin, Some(plan)))
+    }
+}
+
+/// What was decided about one grant.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Ruling {
-    /// The operation widens nothing, so nothing was recorded.
+    /// Nothing new would be granted, so nothing was recorded.
     Unaffected,
     Approved {
         revision: usize,
         newly_exposed: Vec<String>,
     },
-    /// A route from a source to a sink that the operation would complete.
+    /// A route from a source to a sink that the grant would complete.
     Rejected { revision: usize, route: Vec<String> },
-    /// The operation reaches something that cannot be classified. Nothing is assumed and
-    /// nothing was recorded.
+    /// The grant cannot be put to the ledger as it stands. Nothing is assumed and nothing
+    /// was recorded.
     Unresolved(String),
 }
 
-/// Decides a gateway's operations against one ledger.
+/// The gate's hold on its ledger.
+#[derive(Default)]
+struct Held {
+    live: Option<Live>,
+    /// How many entries the ledger last held here, and their head. A file that no longer
+    /// holds them has forgotten grants, so it is not recorded to.
+    seen: Option<(usize, String)>,
+}
+
+impl Held {
+    fn keep(&mut self, live: Option<Live>) {
+        if let Some(live) = &live {
+            let history = live.history();
+            self.seen = Some((history.entries.len(), history.head.clone()));
+        }
+        self.live = live;
+    }
+}
+
+/// Decides grants against one ledger, one at a time.
 pub struct Gate {
     kernel: Kernel,
     catalog: Catalog,
-    ledger: Ledger,
-    writer: Mutex<()>,
+    ledger: PathBuf,
+    /// Holding the ledger is what makes the gate its one writer in this process.
+    held: Mutex<Held>,
 }
 
 impl Gate {
-    /// The ledger is started by the first operation that grants something.
+    /// The ledger is started by the first grant that is recorded.
     pub fn new(kernel: Kernel, catalog: Catalog, ledger: PathBuf) -> Self {
         Self {
             kernel,
             catalog,
-            ledger: Ledger {
-                path: ledger,
-                head: None,
-            },
-            writer: Mutex::new(()),
+            ledger,
+            held: Mutex::default(),
         }
     }
 
-    /// Decides one operation before the gateway commits it, and records the decision. A
-    /// gateway asks about several at once. Each is decided after the one before it was
-    /// recorded, which the lock sees to.
-    ///
-    /// The grant is recorded although the gateway may still refuse the operation. The
-    /// ledger then holds a grant that is not in force, which can only reject more.
-    pub fn decide(&self, method: &str, operation: &Value) -> Result<Ruling, String> {
-        let unresolved = |failure| {
-            let (Failure::Unresolved(reason) | Failure::Invalid(reason)) = failure;
-            Ok(Ruling::Unresolved(reason))
-        };
-        let (sandbox, presence, policy) = match request::read(method, operation) {
-            Ok(Proposal::Unaffected) => return Ok(Ruling::Unaffected),
-            Ok(Proposal::Grant {
-                sandbox,
-                presence,
-                policy,
-            }) => (sandbox, presence, policy),
-            Err(failure) => return unresolved(failure),
-        };
-        let (origin, plan) = match openshell::plan(&self.catalog, &sandbox, presence, &policy) {
-            Ok(planned) => planned,
-            Err(failure) => return unresolved(failure),
-        };
+    pub fn catalog(&self) -> &Catalog {
+        &self.catalog
+    }
 
+    /// Opens the ledger and has the kernel decide its history again. The number of entries
+    /// it holds, or none if it has not been started.
+    pub fn open(&self) -> Result<Option<usize>, String> {
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        let live = self.reopen(&held)?;
+        let entries = live.as_ref().map(|live| live.history().entries.len());
+        held.keep(live);
+        Ok(entries)
+    }
+
+    /// Opens the ledger from its file, which must still hold what it held here before.
+    fn reopen(&self, held: &Held) -> Result<Option<Live>, String> {
+        let live = Live::open(&self.kernel, &self.ledger)?;
+        let Some((entries, head)) = &held.seen else {
+            return Ok(live);
+        };
+        match &live {
+            Some(live) if live.holds(*entries, head)? => {}
+            _ => return Err("the ledger no longer holds what was recorded to it".into()),
+        }
+        Ok(live)
+    }
+
+    /// Decides a grant and records the decision. Callers may ask about several at once.
+    /// Each is decided after the one before it was recorded, which the lock sees to.
+    ///
+    /// The grant is recorded when it is approved here, though whoever asked may not go on
+    /// to make it. The ledger then holds a grant that is not in force, which can only
+    /// reject more.
+    pub fn decide(&self, grant: &Grant) -> Result<Ruling, String> {
+        let (origin, plan) = match grant.plan(&self.catalog) {
+            Ok(planned) => planned,
+            Err(reason) => return Ok(Ruling::Unresolved(reason)),
+        };
         // A panic while the lock was held left the ledger as its last transaction did.
-        let _writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
-        let started = self.ledger.path.exists();
-        if started {
-            let (history, _) = ledger::verified(&self.kernel, &self.ledger)?;
-            if let Err(reason) = history.accepts(Some(&origin)) {
-                return Ok(Ruling::Unresolved(reason));
+        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
+        // What is held is dropped on an error and when someone else wrote to the file, since
+        // it may then no longer match the file. The ledger is opened again from the file.
+        for _ in 0..2 {
+            let mut live = match held.live.take() {
+                Some(live) if live.is_in_place(&self.ledger) => Some(live),
+                _ => self.reopen(&held)?,
+            };
+            if let Some(ruling) = self.put(&mut live, &origin, plan.as_ref())? {
+                held.keep(live);
+                return Ok(ruling);
             }
         }
+        Err("the ledger is being written to by someone else".into())
+    }
+
+    /// Puts a planned grant to the open ledger, starting the ledger if there is none. None
+    /// if the ledger has to be opened again first.
+    fn put(
+        &self,
+        live: &mut Option<Live>,
+        origin: &Origin,
+        plan: Option<&Plan>,
+    ) -> Result<Option<Ruling>, String> {
+        let accepted = live
+            .as_ref()
+            .map(|live| live.history().accepts(Some(origin)));
+        if let Some(Err(reason)) = accepted {
+            return Ok(Some(Ruling::Unresolved(reason)));
+        }
         let Some(plan) = plan else {
-            return Ok(Ruling::Unaffected);
+            return Ok(Some(Ruling::Unaffected));
         };
-        let admission = ledger::record(&self.kernel, &self.ledger, &plan, !started)?;
+        let live = match live {
+            Some(live) => live,
+            None => live.insert(Live::create(&self.kernel, &self.ledger, plan)?),
+        };
+        // The same grant is often asked for again. What is already in force needs no
+        // decision and no entry.
+        if live.granted(&plan.added())? {
+            return Ok(Some(Ruling::Unaffected));
+        }
+        // A caller that is refused tends to ask again. The refusal stands while nothing has
+        // been approved since, and asking again adds no entry.
+        if let [change] = plan.steps.as_slice() {
+            if let Some((revision, route)) = live.history().rejection(change) {
+                let route = route.to_vec();
+                return Ok(Some(Ruling::Rejected { revision, route }));
+            }
+        }
+        let Some(admission) = live.record(plan)? else {
+            return Ok(None);
+        };
         let revision = admission.baseline + 1;
         match admission.decisions.into_iter().next() {
-            Some(Decision::Approve(newly_exposed)) => Ok(Ruling::Approved {
+            Some(Decision::Approve(newly_exposed)) => Ok(Some(Ruling::Approved {
                 revision,
                 newly_exposed,
-            }),
-            Some(Decision::Reject(route)) => Ok(Ruling::Rejected { revision, route }),
+            })),
+            Some(Decision::Reject(route)) => Ok(Some(Ruling::Rejected { revision, route })),
             None => Err("the kernel decided nothing".into()),
         }
     }

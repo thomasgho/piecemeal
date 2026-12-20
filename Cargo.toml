@@ -7,12 +7,28 @@ publish = false
 [lints.rust]
 unsafe_code = "forbid"
 
+# The core decides plans against a ledger. An adapter turns another system's requests
+# into grants. The core builds without any adapter, which make check verifies.
+[features]
+default = ["openshell"]
+openshell = ["dep:prost", "dep:prost-types", "dep:tokio", "dep:tonic", "dep:tonic-prost"]
+
+[[bin]]
+name = "piecemeal"
+path = "src/main.rs"
+required-features = ["openshell"]
+
 [dependencies]
+prost = { version = "0.14", optional = true }
+prost-types = { version = "0.14", optional = true }
 rusqlite = { version = "0.40", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 serde_yaml_ng = "0.10"
 sha2 = "0.11"
+tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync"], optional = true }
+tonic = { version = "0.14", default-features = false, features = ["transport", "router", "codegen"], optional = true }
+tonic-prost = { version = "0.14", optional = true }
 
 # The installation tests require a freshly built native bundle.
 [[test]]
@@ -26,3 +42,13 @@ test = false
 [[test]]
 name = "admission"
 test = false
+required-features = ["openshell"]
+
+[dev-dependencies]
+hyper-util = { version = "0.1", features = ["tokio"] }
+tower = { version = "0.5", features = ["util"] }
+
+[[test]]
+name = "serve"
+test = false
+required-features = ["openshell"]

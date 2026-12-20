@@ -17,6 +17,12 @@ fn recorded(name: &str) -> (String, Value) {
             include_str!("../../../tests/fixtures/openshell/update-remove-endpoint.json")
         }
         "update-policy" => include_str!("../../../tests/fixtures/openshell/update-policy.json"),
+        "create-with-policy" => {
+            include_str!("../../../tests/fixtures/openshell/create-with-policy.json")
+        }
+        "update-from-sandbox" => {
+            include_str!("../../../tests/fixtures/openshell/update-from-sandbox.json")
+        }
         _ => panic!("{name}"),
     };
     let call: Value = serde_json::from_str(text).unwrap();
@@ -57,7 +63,7 @@ fn what_a_gateway_sent_is_read() {
         granted(read(&method, &operation).unwrap()),
         (
             "default/spike-n".into(),
-            Presence::Any,
+            Presence::Known,
             vec![host("example.com")]
         )
     );
@@ -83,6 +89,29 @@ fn what_a_gateway_sent_is_read() {
         );
     }
 
+    let (method, operation) = recorded("create-with-policy");
+    let (sandbox, presence, mut reached) = granted(read(&method, &operation).unwrap());
+    reached.sort();
+    let expected = [
+        "customers.internal.test",
+        "docs.internal.test",
+        "inference.internal.test",
+    ];
+    assert_eq!(
+        (sandbox.as_str(), presence),
+        ("default/writer", Presence::Any)
+    );
+    assert_eq!(reached, expected.map(host));
+
+    // A running sandbox sends its own policy back, with the defaults it was given.
+    let (method, operation) = recorded("update-from-sandbox");
+    let (sandbox, presence, reached) = granted(read(&method, &operation).unwrap());
+    assert_eq!(
+        (sandbox.as_str(), presence),
+        ("default/reader", Presence::Any)
+    );
+    assert_eq!(reached, [host("docs.internal.test")]);
+
     let (method, operation) = recorded("create-without-policy");
     assert!(reason(read(&method, &operation)).contains("created without a policy"));
 }
@@ -104,7 +133,7 @@ fn a_new_sandbox_is_granted_what_its_policy_reaches() {
         granted(created.unwrap()),
         (
             "team/writer".into(),
-            Presence::New,
+            Presence::Any,
             vec![("docs.internal.test".into(), vec![443, 8443], true)]
         )
     );
@@ -251,4 +280,73 @@ fn an_operation_that_means_more_than_is_read_is_never_passed_over() {
     ] {
         assert!(reason(read(method, &json!({}))).contains("not an operation this version decides"));
     }
+}
+
+#[test]
+fn what_could_bring_reach_from_outside_the_policy_is_unresolved() {
+    let policy = rules(json!({"host": "a.test", "port": 443.0}));
+    let created = |change: fn(&mut Value)| {
+        let mut operation = create(json!({"policy": policy.clone()}));
+        change(&mut operation);
+        reason(read("CreateSandbox", &operation))
+    };
+    for (found, expected) in [
+        (
+            created(|o| o["workspaceScope"] = json!({"allWorkspaces": {}})),
+            "the field allWorkspaces",
+        ),
+        // A driver's settings can mount a volume that other sandboxes share.
+        (
+            created(|o| o["spec"]["template"] = json!({"driverConfig": {"podman": {}}})),
+            "the field driverConfig",
+        ),
+        (
+            created(|o| o["spec"]["template"] = json!({"agentSocket": "/run/agent.sock"})),
+            "the field agentSocket",
+        ),
+        (
+            created(|o| o["spec"]["policy"]["cedarPolicy"] = json!({"text": "permit"})),
+            "the field cedarPolicy",
+        ),
+        (
+            created(|o| o["spec"]["policy"]["endpointSettings"] = json!([])),
+            "the field endpointSettings",
+        ),
+        (
+            created(|o| o["serviceExposures"] = json!([{}])),
+            "exposed service",
+        ),
+        (
+            created(|o| o["workloadTemplate"] = json!(7.0)),
+            "workload template",
+        ),
+    ] {
+        assert!(found.contains(expected), "{expected}: {found}");
+    }
+    let plain = json!({"policy": {"version": 1.0}, "template": {"image": "fedora:43"}});
+    assert!(read("CreateSandbox", &create(plain)).is_ok());
+
+    let updated = |fields: Value| {
+        let mut operation = json!({"sandbox": "writer", "workspaceScope": {"workspace": "team"}});
+        let fields = fields.as_object().unwrap().clone();
+        operation.as_object_mut().unwrap().extend(fields);
+        read("UpdateConfig", &operation)
+    };
+    let setting = updated(json!({"settingValue": {"stringValue": "auto"}}));
+    assert!(reason(setting).contains("a setting"));
+    let global = updated(json!({"global": 1.0, "policy": policy}));
+    assert!(reason(global).contains("global policy"));
+
+    // A change to a policy is decided only on top of a policy the ledger holds. A whole
+    // policy stands by itself.
+    let added = json!({"mergeOperations": [{"addRule": {"rule": {"endpoints":
+        [{"host": "a.test", "port": 443.0}]}}}]});
+    assert_eq!(granted(updated(added.clone()).unwrap()).1, Presence::Known);
+    let mut both = added;
+    both["policy"] = policy.clone();
+    assert_eq!(granted(updated(both).unwrap()).1, Presence::Any);
+    assert_eq!(
+        granted(updated(json!({"policy": policy})).unwrap()).1,
+        Presence::Any
+    );
 }

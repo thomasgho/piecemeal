@@ -1,6 +1,7 @@
 use super::{DEFAULT_CATALOG, DEFAULT_PLAN};
 use piecemeal::Presence;
 use piecemeal::ledger::Ledger;
+use piecemeal::openshell::interceptor::Mode;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
@@ -21,6 +22,8 @@ pub(super) const HELP: &str = "Piecemeal · Offline information-flow checks
                                     Write the recorded history and print its head
   audit replay FILE --expected-head HEAD
                                     Verify an exported history against that head
+  serve --state DIR [--config FILE] [--enforce] [--trace FILE]
+                                    Decide an OpenShell gateway's operations as it asks
 
 Read plan.yaml by default or use - for stdin.
 Add --json to check, record, status or explain for a single JSON result.
@@ -33,12 +36,16 @@ the catalog it was started with.
 Rejected steps change nothing. No live permissions are modified.
 A ledger is replayed through the kernel every time it is opened. With
 --expected-head HEAD a command stops unless the ledger still has that head.
+serve answers a gateway as an interceptor, on a socket in DIR, and keeps its
+ledger there. It reads the catalog, piecemeal.yaml by default. Without --enforce
+it allows every operation and logs what it would have refused. With --trace
+each operation it was asked about is appended to FILE with its answer.
 Exit 0 means approved or verified, 1 a rejected step or a failed audit replay,
 2 an error, 3 a policy that reaches something the catalog cannot classify.
 A ledger that no longer replays is an error.";
 
 const UNKNOWN: &str = "Unknown arguments. Run piecemeal --help.";
-const VALUED: [&str; 8] = [
+const VALUED: [&str; 11] = [
     "--ledger",
     "--out",
     "--expected-head",
@@ -47,6 +54,9 @@ const VALUED: [&str; 8] = [
     "--new-sandbox",
     "--policy",
     "--catalog",
+    "--config",
+    "--state",
+    "--trace",
 ];
 
 #[derive(Debug, PartialEq)]
@@ -81,6 +91,12 @@ pub(super) enum Command {
         bundle: PathBuf,
         head: String,
     },
+    Serve {
+        config: PathBuf,
+        state: PathBuf,
+        mode: Mode,
+        trace: Option<PathBuf>,
+    },
     Help,
     Version,
 }
@@ -114,6 +130,7 @@ struct Arguments {
     options: Vec<(&'static str, OsString)>,
     json: bool,
     create: bool,
+    enforce: bool,
 }
 
 impl Arguments {
@@ -123,6 +140,7 @@ impl Arguments {
             options: Vec::new(),
             json: false,
             create: false,
+            enforce: false,
         };
         while let Some(arg) = args.next() {
             if let Some(name) = VALUED.into_iter().find(|name| arg == *name) {
@@ -138,6 +156,8 @@ impl Arguments {
                 read.json = true;
             } else if arg == "--create" && !read.create {
                 read.create = true;
+            } else if arg == "--enforce" && !read.enforce {
+                read.enforce = true;
             } else if arg == "-" || !arg.as_encoded_bytes().starts_with(b"-") {
                 read.words.push(arg);
             } else {
@@ -284,9 +304,21 @@ impl Command {
                 },
                 _ => return Err(UNKNOWN.into()),
             },
+            Some("serve") => Self::Serve {
+                config: given
+                    .option("--config")
+                    .map_or_else(|| DEFAULT_CATALOG.into(), PathBuf::from),
+                state: given.required("--state")?,
+                mode: match std::mem::take(&mut given.enforce) {
+                    true => Mode::Enforcing,
+                    false => Mode::Advisory,
+                },
+                trace: given.option("--trace").map(PathBuf::from),
+            },
             _ => return Err(UNKNOWN.into()),
         };
-        if given.words.is_empty() && given.options.is_empty() && !given.json && !given.create {
+        let flagged = given.json || given.create || given.enforce;
+        if given.words.is_empty() && given.options.is_empty() && !flagged {
             Ok(parsed)
         } else {
             Err(UNKNOWN.into())
@@ -296,7 +328,7 @@ impl Command {
 
 #[cfg(test)]
 mod tests {
-    use super::{Command, Format, Input, Ledger, Presence, Template};
+    use super::{Command, Format, Input, Ledger, Mode, Presence, Template};
     use std::ffi::OsString;
 
     fn parse(line: &str) -> Result<Command, String> {
@@ -367,6 +399,24 @@ mod tests {
                     format: Format::Json,
                 },
             ),
+            (
+                "serve --state s",
+                Command::Serve {
+                    config: "piecemeal.yaml".into(),
+                    state: "s".into(),
+                    mode: Mode::Advisory,
+                    trace: None,
+                },
+            ),
+            (
+                "serve --enforce --config c.yaml --state s --trace t",
+                Command::Serve {
+                    config: "c.yaml".into(),
+                    state: "s".into(),
+                    mode: Mode::Enforcing,
+                    trace: Some("t".into()),
+                },
+            ),
             ("record p.yaml --json --ledger f", record(false, None)),
             (
                 "record --create --ledger f p.yaml --json",
@@ -415,6 +465,10 @@ mod tests {
         for line in [
             "unknown",
             "check --sandbox writer",
+            "serve",
+            "serve --state s --json",
+            "serve --state s --ledger f",
+            "check --enforce",
             "check --sandbox writer --new-sandbox writer --policy w.yaml",
             "check --policy w.yaml",
             "check --catalog c.yaml",

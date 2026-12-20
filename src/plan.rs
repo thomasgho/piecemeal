@@ -15,23 +15,27 @@ pub struct Plan {
     pub(crate) origin: Option<Origin>,
 }
 
-/// Where a plan made from a sandbox's policy came from. A ledger holds its history to it.
+/// Where a plan made from a grant came from. A ledger holds its history to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
-    /// Identifies the catalog the policy was read against.
+    /// Identifies the catalog that gave the grant's destinations their names.
     pub(crate) catalog: String,
-    pub sandbox: String,
+    /// The node the grant is for.
+    pub subject: String,
     pub presence: Presence,
+    /// Whether a person typed the subject's name. One that could be mistaken for a recorded
+    /// name is then refused. A name another system keeps is taken exactly.
+    pub typed: bool,
 }
 
-/// What the ledger must already hold of a sandbox for a plan to continue it.
+/// What the ledger must already hold of a grant's subject.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Presence {
-    /// No approved entry names it. A name with a history is not a new sandbox.
+    /// No approved entry names it. A name with a history is not a new node.
     New,
-    /// An approved entry names it. A misspelt name is not a sandbox with no history.
+    /// An approved entry names it. A misspelt name is not a node with no history.
     Known,
-    /// Either, where the gateway vouches for the name.
+    /// Either. A name with a history keeps it, which can only reject more.
     Any,
 }
 
@@ -74,6 +78,15 @@ impl Plan {
         endpoints
             .map(String::as_str)
             .find(|name| !used.contains(name))
+    }
+
+    /// Every edge the plan's steps add.
+    pub(crate) fn added(&self) -> Vec<Edge> {
+        let added = self.steps.iter().filter_map(|change| match change {
+            Change::Add(edges) => Some(edges),
+            Change::Remove(_) => None,
+        });
+        added.flatten().cloned().collect()
     }
 
     pub fn origin(&self) -> Option<&Origin> {

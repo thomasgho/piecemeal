@@ -241,7 +241,9 @@ fn nothing_is_recorded_unless_every_step_is_decided() {
     );
 
     assert_eq!(status(&ledger), before);
-    assert!(!fresh.exists());
+    // The file that was made for the ledger stays, since removing it could remove a ledger
+    // another process started in it meanwhile. It holds none and can still be started.
+    refused(&cli(&["status"], &fresh, ""), "the ledger is empty");
     assert_eq!(
         cli(&["record", "-", "--create"], &fresh, RELEASE)
             .status
@@ -562,7 +564,7 @@ fn a_policy_is_decided_against_what_earlier_policies_were_granted() {
     // A sandbox is the node it was when first approved. One that was rejected never began.
     refused(
         &decide("check", known("writr"), &publisher, &[]),
-        "writr is not in the ledger, so it is a new sandbox",
+        "writr is not in the ledger, so it is new",
     );
     refused(
         &decide("check", known("publisher"), &publisher, &[]),
@@ -570,7 +572,7 @@ fn a_policy_is_decided_against_what_earlier_policies_were_granted() {
     );
     refused(
         &decide("check", new("writer"), &publisher, &[]),
-        "writer is already in the ledger, so it is not a new sandbox",
+        "writer is already in the ledger, so it is not new",
     );
     refused(
         &decide("check", new("Writer"), &publisher, &[]),
@@ -631,7 +633,7 @@ fn a_policy_is_decided_against_what_earlier_policies_were_granted() {
         assert_eq!(output.status.code(), Some(3), "{message}");
         assert!(output.stdout.is_empty());
         assert!(
-            message.contains("unresolved: 10.0.5.20 is an address"),
+            message.contains("unresolved: 10.0.5.20 is or could match an address"),
             "{message}"
         );
     }
@@ -685,7 +687,7 @@ fn a_policy_is_decided_against_what_earlier_policies_were_granted() {
 
     refused(
         &decide("check", new("docs"), &writer, &[]),
-        "the sandbox name docs is too close to docs",
+        "docs is too close to docs, which the catalog names",
     );
     refused(
         &decide(
@@ -710,6 +712,42 @@ fn a_policy_is_decided_against_what_earlier_policies_were_granted() {
         .unwrap();
     refused(&alone, "writer is not known without a ledger");
     assert_eq!(status(&ledger)["revision"], 2);
+
+    // The history is chained to the catalog it was decided with.
+    let exported = scratch.file("policies.pma");
+    let out = exported.to_str().unwrap();
+    assert!(
+        cli(&["audit", "export", "--out", out], &ledger, "")
+            .status
+            .success()
+    );
+    let head = status(&ledger)["head"].as_str().unwrap().to_string();
+    let replay = |file: &Path| {
+        cli(
+            &[
+                "audit",
+                "replay",
+                file.to_str().unwrap(),
+                "--expected-head",
+                &head,
+            ],
+            &ledger,
+            "",
+        )
+    };
+    assert!(replay(&exported).status.success());
+    let bundle: Value = serde_json::from_slice(&fs::read(&exported).unwrap()).unwrap();
+    assert!(bundle["catalog"].is_string());
+    for change in [json!("0".repeat(64)), Value::Null] {
+        let mut other = bundle.clone();
+        other["catalog"] = change;
+        let altered = scratch.file("altered.pma");
+        fs::write(&altered, other.to_string()).unwrap();
+        let output = replay(&altered);
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(1), "{message}");
+        assert!(message.contains("the entries chain to head"), "{message}");
+    }
 }
 
 // A ledger or bundle is not a plan, so its names reach the kernel without a plan's checks.
@@ -774,6 +812,29 @@ fn a_recorded_name_that_would_be_read_as_something_else_is_refused() {
             &head,
         ];
         refused(&cli(&args, &file, ""), "invalid node name");
+    }
+}
+
+/// Whoever loses the race to start a ledger must leave the winner's ledger alone.
+#[test]
+fn two_processes_starting_one_ledger_leave_one_ledger() {
+    let scratch = Scratch::new("starting");
+    for round in 0..25 {
+        let ledger = scratch.file(&format!("{round}.sqlite"));
+        let starting: Vec<_> = (0..2)
+            .map(|_| {
+                let ledger = ledger.clone();
+                std::thread::spawn(move || cli(&["record", "-", "--create"], &ledger, RELEASE))
+            })
+            .collect();
+        let mut codes: Vec<_> = starting
+            .into_iter()
+            .map(|process| process.join().unwrap().status.code())
+            .collect();
+        codes.sort();
+        // The release plan ends in a rejected step, which is exit 1.
+        assert_eq!(codes, [Some(1), Some(2)], "round {round}");
+        assert_eq!(status(&ledger)["revision"], 4, "round {round}");
     }
 }
 
