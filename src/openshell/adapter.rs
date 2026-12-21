@@ -3,7 +3,7 @@
 use super::events::{Basis, Event, RecordedEndpoint};
 use super::reports::{self, Report};
 use super::requests::{self, Request};
-use super::state::GatewayState;
+use super::state::{GatewayState, NameUse};
 use super::{Policy, edges, unlisted_destinations};
 use crate::catalog::Catalog;
 use crate::decider::{Decider, Grant, Ruling, Transaction};
@@ -56,6 +56,9 @@ pub enum Caller<'a> {
 /// Assumed for `Adapter::time_to_carry_out`.
 const TIME_TO_CARRY_OUT: Duration = Duration::from_secs(60);
 
+/// Only one adapter may decide for a gateway at a time, since only it knows which changes may
+/// still be on their way. The command holds a lock for that. Others may record beside it that
+/// sandboxes are gone, or releases.
 pub struct Adapter {
     decider: Decider,
     mode: Mode,
@@ -75,7 +78,10 @@ impl Adapter {
     /// operations that were refused or could not be decided, so the ledger holds less than
     /// the sandboxes can reach, and nothing could be enforced from it later.
     pub fn start(kernel: Kernel, catalog: Catalog, path: PathBuf, mode: Mode) -> Result<Self> {
-        let started = Event::LedgerStarted { mode };
+        // Without it two gateways with the same history would have the same head, by which
+        // `prune` tells them apart.
+        let id = uuid::Uuid::new_v4().to_string();
+        let started = Event::LedgerStarted { mode, id };
         let first = |transaction: &mut Transaction| record_for_fleet(transaction, started);
         let (decider, _) = Decider::create(kernel, catalog, path, first)?;
         Ok(Self::new(decider, mode, GatewayState::default()))
@@ -375,14 +381,14 @@ impl Adapter {
         self.transaction(|state, transaction| record_deletion(state, transaction, id.to_string()))
     }
 
-    /// Records that the gateway has no sandbox under a name, if no creation was allowed since
-    /// the given number of them. The revision this has.
+    /// Records that the gateway has no sandbox under a name, if the name is still used as it was
+    /// then. The revision this has.
     ///
     /// The caller has made sure that no earlier creation, or report of one, is still on its
     /// way: see `time_to_carry_out`.
-    pub fn free_name(&self, name: &str, allowed_creations: usize) -> Result<Option<usize>> {
+    pub fn free_name(&self, name: &str, then: &NameUse) -> Result<Option<usize>> {
         self.transaction(|state, transaction| {
-            if state.allowed_creations(name) != allowed_creations {
+            if state.name_use(name) != *then {
                 return Ok(None);
             }
             let basis = Basis {
@@ -425,9 +431,8 @@ pub struct Snapshot {
     pub head: String,
     /// The name of each sandbox that is not known to be deleted, by its id.
     pub sandboxes: BTreeMap<String, String>,
-    /// The names that may be of any number of sandboxes, or none, each with how many
-    /// creations were allowed under it.
-    pub uncertain_names: BTreeMap<String, usize>,
+    /// The names that may be of any number of sandboxes, or none.
+    pub uncertain_names: BTreeMap<String, NameUse>,
 }
 
 /// Records an event that is not about one sandbox. The revision it has.

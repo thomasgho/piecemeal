@@ -473,6 +473,8 @@ fn a_provider_s_type_and_its_profile_are_read_by_workspace_or_platform() {
         "expectedResourceVersion": "3"});
     let replaced = read("UpdateProviderProfiles", &replaced);
     assert_eq!(replaced, Ok(expected("team/github")));
+    let other = json!({"workspaceScope": team, "id": "gitlab", "profile": item});
+    assert!(reason(read("UpdateProviderProfiles", &other)).contains("another id than the one"));
 
     // The gateway does not report the workspace, so an import has to say it, and says no other.
     for label in [

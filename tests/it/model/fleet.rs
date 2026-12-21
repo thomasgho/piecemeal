@@ -20,7 +20,7 @@ use piecemeal::catalog::Catalog;
 use piecemeal::decider::Ruling;
 use piecemeal::ledger::{self};
 use piecemeal::openshell::Caller;
-use piecemeal::openshell::{self, Adapter, Mode};
+use piecemeal::openshell::{self, Adapter, Mode, NameUse};
 use piecemeal::{Change, Decision};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -357,12 +357,18 @@ impl Model {
     }
 
     /// The names that no deletion of one sandbox can end, with their allowed creations.
-    fn uncertain(&self) -> BTreeMap<String, usize> {
+    fn uncertain(&self) -> BTreeMap<String, NameUse> {
         let uncertain = self.names.iter().filter(|(_, name)| {
             name.creations > 1 || (name.creations == 1 && name.reported.is_empty())
         });
         uncertain
-            .map(|(name, state)| (format!("default/{name}"), state.creations))
+            .map(|(name, state)| {
+                let name_use = NameUse {
+                    node: self.node(name),
+                    allowed_creations: state.creations,
+                };
+                (format!("default/{name}"), name_use)
+            })
             .collect()
     }
 }
@@ -837,7 +843,7 @@ fn play(seed: u64) -> BTreeMap<&'static str, usize> {
         if random.below(12) == 0 {
             let uncertain = adapter.snapshot().unwrap().uncertain_names;
             assert_eq!(uncertain, model.uncertain(), "seed {seed} step {step}");
-            for (name, creations) in uncertain {
+            for (name, then) in uncertain {
                 let short = name.strip_prefix("default/").unwrap();
                 let coming = gateway.pending.iter().any(|(name, ..)| name == short);
                 let late =
@@ -845,9 +851,11 @@ fn play(seed: u64) -> BTreeMap<&'static str, usize> {
                 if gateway.live.contains_key(short) || coming || gateway.late.iter().any(late) {
                     continue;
                 }
-                assert_eq!(adapter.free_name(&name, creations + 1).unwrap(), None);
+                let mut other = then.clone();
+                other.allowed_creations += 1;
+                assert_eq!(adapter.free_name(&name, &other).unwrap(), None);
                 let (revision, _) = model.end(short);
-                let freed = adapter.free_name(&name, creations).unwrap();
+                let freed = adapter.free_name(&name, &then).unwrap();
                 assert_eq!(freed, Some(revision), "seed {seed} step {step}: {name}");
                 *counts.entry("freed").or_insert(0) += 1;
             }

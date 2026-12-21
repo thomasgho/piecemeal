@@ -72,8 +72,8 @@ impl OpenshellCommand<'_> {
             return Ok(());
         }
         error::invalid(format!(
-            "the gateway {} does not ask the interceptor of this ledger, so nothing was \
-             changed. Check that it is the right gateway and that piecemeal serve is running",
+            "the gateway {} does not ask the interceptor of this ledger, so its list of \
+             sandboxes was not used. Check that it is the right gateway and that piecemeal serve is running",
             self.gateway
         ))
     }
@@ -211,10 +211,15 @@ pub fn prune(
     let mut names = ledger.uncertain_names.keys();
     if names.any(|name| is_missing(&existing, name)) {
         wait(adapter.time_to_carry_out());
-        let existing = openshell.list_checked(&ledger)?;
-        for (name, creations) in &ledger.uncertain_names {
+        let existing = openshell.list_checked(&ledger).map_err(|error| {
+            let recorded = report.deleted.len();
+            error.context(format!(
+                "the deletion of {recorded} sandboxes was recorded, but no name was freed"
+            ))
+        })?;
+        for (name, then) in &ledger.uncertain_names {
             if is_missing(&existing, name) {
-                let freed = adapter.free_name(name, *creations)?;
+                let freed = adapter.free_name(name, then)?;
                 report
                     .freed_names
                     .extend(freed.map(|revision| (name.clone(), revision)));

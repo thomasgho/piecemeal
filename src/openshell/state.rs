@@ -37,6 +37,14 @@ impl NameState {
     }
 }
 
+/// What a name stood for at some moment. If it is the same later, no creation was allowed under
+/// the name in between, not even one for a new node.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NameUse {
+    pub node: String,
+    pub allowed_creations: usize,
+}
+
 #[derive(Debug, Default)]
 pub struct GatewayState {
     names: HashMap<String, NameState>,
@@ -82,7 +90,7 @@ impl GatewayState {
         }
         let name = self.names.entry(basis.sandbox_name.clone()).or_default();
         match &basis.event {
-            Event::LedgerStarted { mode } => self.mode = Some(*mode),
+            Event::LedgerStarted { mode, .. } => self.mode = Some(*mode),
             Event::AccessRequested { creating, .. } => {
                 name.allowed_creations += usize::from(*creating && took_effect);
             }
@@ -172,22 +180,24 @@ impl GatewayState {
 }
 
 impl GatewayState {
-    /// The names whose nodes do not end with the deletion of one sandbox, each with how many
-    /// creations were allowed: the gateway may have carried out any of them, or none.
-    pub fn uncertain_names(&self) -> BTreeMap<String, usize> {
+    /// The names whose nodes do not end with the deletion of one sandbox: the gateway may have
+    /// carried out any of the creations that were allowed, or none.
+    pub fn uncertain_names(&self) -> BTreeMap<String, NameUse> {
         let is_certain =
             |state: &NameState| state.allowed_creations == 1 && state.live_ids.len() == 1;
         let uncertain = (self.names.iter())
             .filter(|(_, state)| state.allowed_creations > 0 && !is_certain(state));
         uncertain
-            .map(|(name, state)| (name.clone(), state.allowed_creations))
+            .map(|(name, _)| (name.clone(), self.name_use(name)))
             .collect()
     }
 
-    pub fn allowed_creations(&self, name: &str) -> usize {
-        self.names
-            .get(name)
-            .map_or(0, |state| state.allowed_creations)
+    pub fn name_use(&self, name: &str) -> NameUse {
+        let state = self.names.get(name);
+        NameUse {
+            node: self.node(name),
+            allowed_creations: state.map_or(0, |state| state.allowed_creations),
+        }
     }
 }
 
@@ -207,7 +217,7 @@ pub fn current_node(history: &History, name: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::GatewayState;
+    use super::{GatewayState, NameUse};
     use crate::kernel::Decision;
     use crate::ledger::Entry;
     use crate::openshell::Mode;
@@ -239,6 +249,13 @@ mod tests {
             creating,
             endpoints: hosts.iter().map(endpoint).collect(),
             providers: vec![],
+        }
+    }
+
+    fn used(node: &str, allowed_creations: usize) -> NameUse {
+        NameUse {
+            node: node.into(),
+            allowed_creations,
         }
     }
 
@@ -295,7 +312,7 @@ mod tests {
             (again.node("team/a"), again.revision),
             ("team/a:2".into(), 4)
         );
-        assert_eq!(again.allowed_creations("team/a"), 1);
+        assert_eq!(again.name_use("team/a"), used("team/a:2", 1));
     }
 
     #[test]
@@ -306,7 +323,14 @@ mod tests {
         assert!(!state.is_new_report("a", "id-1"));
         // In advisory mode the gateway carries out what was rejected.
         let mode = Mode::Advisory;
-        let start = entry("", Event::LedgerStarted { mode }, true);
+        let start = entry(
+            "",
+            Event::LedgerStarted {
+                mode,
+                id: "l".into(),
+            },
+            true,
+        );
         assert!(state_of(&[start, rejected]).is_new_report("a", "id-1"));
     }
 
@@ -331,7 +355,7 @@ mod tests {
         assert!(state.is_shared("a") && !state.is_new_report("a", "id-1"));
 
         // Once the gateway has neither, the name is free. A late report does not take it.
-        assert_eq!(state.uncertain_names(), [("a".to_string(), 2)].into());
+        assert_eq!(state.uncertain_names(), [("a".into(), used("a", 2))].into());
         entries.push(entry("a", Event::NameFreed, true));
         entries.push(entry("a", requested(true, &[]), true));
         let state = state_of(&entries);
@@ -339,7 +363,10 @@ mod tests {
         assert!(!state.is_shared("a") && !state.is_live("a", "id-2"));
         assert!(!state.is_new_report("a", "id-2") && state.is_new_report("a", "id-3"));
         // A creation that nobody reported may not have been carried out.
-        assert_eq!(state.uncertain_names(), [("a".to_string(), 1)].into());
+        assert_eq!(
+            state.uncertain_names(),
+            [("a".into(), used("a:2", 1))].into()
+        );
         entries.push(entry("a", created("id-3"), true));
         assert_eq!(state_of(&entries).uncertain_names(), [].into());
     }

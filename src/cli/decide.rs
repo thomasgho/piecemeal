@@ -8,7 +8,7 @@ use piecemeal::error::{self, Error, Result};
 use piecemeal::ledger::{self, LedgerFile};
 use piecemeal::openshell::{self, Basis, Policy};
 use piecemeal::{Decision, ExpectedNode, GrantContext, Kernel, Plan};
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::path::Path;
 use std::process::ExitCode;
@@ -169,7 +169,8 @@ fn find_node(name: &str, ledger: Option<LedgerFile>) -> Result<(String, Option<L
     let Some(mut ledger) = ledger else {
         return Ok((name.to_string(), None));
     };
-    if !ledger.path.exists() {
+    // An empty file is left by a `record --create` that was cut short.
+    if !fs::metadata(&ledger.path).is_ok_and(|file| file.len() > 0) {
         return Ok((name.to_string(), Some(ledger)));
     }
     let history = in_file(&ledger.path, ledger::read_unverified(&ledger))?;

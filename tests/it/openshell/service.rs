@@ -407,6 +407,16 @@ fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
     assert_eq!(unlisted.log_annotations["piecemeal.decision"], "unresolved");
 
     let state = served.stop();
+    // A trace holds what sandboxes are given, so one that others can read is not added to.
+    fs::set_permissions(&trace, fs::Permissions::from_mode(0o644)).unwrap();
+    let flags = [
+        "--catalog",
+        "examples/release/piecemeal.yaml",
+        "--trace",
+        trace.to_str().unwrap(),
+    ];
+    assert!(refuses_with(&state, &flags).contains("open to other users"));
+    fs::set_permissions(&trace, fs::Permissions::from_mode(0o600)).unwrap();
     // A state that was lost does not pass for a new one.
     let catalog = "examples/release/piecemeal.yaml";
     let lost = refuses_to_serve(&state.join("elsewhere"), catalog);
@@ -497,6 +507,11 @@ fn a_served_ledger_is_decided_again_under_another_catalog() {
     let blocked = String::from_utf8_lossy(&blocked.stderr).into_owned();
     assert!(blocked.contains(&backup), "{blocked}");
     let before = fs::read(&ledger).unwrap();
+    fs::remove_file(state.join(&backup)).unwrap();
+    // Nor is a link, which would lead to the new ledger once that is in its place.
+    std::os::unix::fs::symlink("ledger.sqlite", state.join(&backup)).unwrap();
+    assert_eq!(rebase(&state).status.code(), Some(2));
+    assert_eq!(fs::read(&ledger).unwrap(), before);
     fs::remove_file(state.join(&backup)).unwrap();
     let decided = rebase(&state);
     let said = String::from_utf8_lossy(&decided.stdout);

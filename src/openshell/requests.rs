@@ -439,7 +439,8 @@ struct ImportProfiles {
 struct UpdateProfile {
     workspace_scope: WorkspaceScope,
     profile: ProfileItem,
-    _id: IgnoredAny,
+    /// The profile to replace. The gateway refuses one that is not that of `profile`.
+    id: String,
     _expected_resource_version: IgnoredAny,
     _request_id: IgnoredAny,
 }
@@ -533,7 +534,11 @@ impl ImportProfiles {
 impl UpdateProfile {
     fn request(self) -> Result<Request> {
         let profile = self.profile.profile;
-        let name = profile_name(&self.workspace_scope.workspace, &profile.id)?;
+        let workspace = &self.workspace_scope.workspace;
+        let name = profile_name(workspace, &profile.id)?;
+        if !self.id.is_empty() && profile_name(workspace, &self.id)? != name {
+            return error::unresolved("the profile has another id than the one it is to replace");
+        }
         Ok(Request::Profiles(vec![(
             name,
             profile.recorded_endpoints()?,

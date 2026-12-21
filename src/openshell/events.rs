@@ -40,10 +40,20 @@ pub fn places(endpoints: &[RecordedEndpoint]) -> impl Iterator<Item = Place> {
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
     /// The ledger was created, for a gateway served in this mode.
-    LedgerStarted { mode: Mode },
+    LedgerStarted {
+        mode: Mode,
+        /// Random, so that no two ledgers have a head in common.
+        id: String,
+    },
     /// The ledger was made by deciding another one, with this head, under a new catalog. The
     /// entries before this one are from there.
-    LedgerRebased { previous_head: String, by: String },
+    LedgerRebased {
+        previous_head: String,
+        by: String,
+        /// The places that may have held a secret by then. The catalog may list one as a secret
+        /// of its own now, which nothing else shows to have been a store.
+        exposed: Vec<RecordedEndpoint>,
+    },
     /// Someone asked to create a sandbox with a policy, or to add to a sandbox's policy. The
     /// entry's decision says whether that was allowed.
     AccessRequested {
@@ -180,8 +190,12 @@ fn list(endpoints: &[RecordedEndpoint]) -> String {
 impl fmt::Display for Basis {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         let text = match &self.event {
-            Event::LedgerStarted { mode } => format!("the start of the ledger, {}", mode.name()),
-            Event::LedgerRebased { previous_head, by } => format!(
+            Event::LedgerStarted { mode, .. } => {
+                format!("the start of the ledger, {}", mode.name())
+            }
+            Event::LedgerRebased {
+                previous_head, by, ..
+            } => format!(
                 "a rebase by {by}: the entries before are those of the ledger with the head \
                  {previous_head}, decided again under this catalog"
             ),

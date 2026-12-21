@@ -6,7 +6,6 @@ use piecemeal::error::{Error, Result};
 use piecemeal::ledger::{self, History, LedgerFile};
 use piecemeal::openshell;
 use std::fs;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -23,11 +22,11 @@ pub(super) fn in_state(
     catalog: &Path,
     expected_head: Option<String>,
 ) -> Result<ExitCode> {
+    let state = StateDirectory::open(state)?;
     let ledger = LedgerFile {
-        path: StateDirectory::ledger_in(state),
+        path: state.ledger(),
         expected_head,
     };
-    let state = StateDirectory::open(state)?;
     let _lock: Lock = state.lock_for_serving()?;
     let (history, _) = read_verified(&ledger)?;
     let out = state.rebased_ledger();
@@ -60,8 +59,9 @@ fn replace(ledger: &LedgerFile, history: &History, new: &Path) -> Result<PathBuf
                 path: backup.clone(),
                 expected_head: Some(history.head.clone()),
             };
-            let exists = error.kind() == io::ErrorKind::AlreadyExists;
-            if !exists || ledger::read_unverified(&same).is_err() {
+            // A link would lead to the new ledger from here on.
+            let is_file = fs::symlink_metadata(&backup).is_ok_and(|found| found.is_file());
+            if !is_file || ledger::read_unverified(&same).is_err() {
                 return Err(Error::ledger(error).context(backup.display()));
             }
         }

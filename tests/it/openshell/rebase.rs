@@ -392,6 +392,30 @@ fn no_catalog_makes_a_place_clean_that_may_hold_a_secret() {
     );
     rebase(&history(&between), "kept", &kept).unwrap();
 
+    // Nor does it come clean by being a secret of its own for a while, which no policy reached
+    // under any name.
+    let split = CATALOG
+        .replace(
+            docs,
+            "docs:\n    kind: git\n    endpoint: https://docs.internal.test",
+        )
+        .replace(
+            "secret:\n",
+            "secret:\n  archive:\n    endpoint: https://mirror.test\n",
+        );
+    let apart = rebase(&recorded, "apart", &split).unwrap();
+    let archive = split
+        .replace("  archive:\n    endpoint: https://mirror.test\n", "")
+        .replace(
+            "stores:\n",
+            "stores:\n  archive:\n    kind: git\n    endpoint: https://mirror.test\n",
+        );
+    let error = rebase(&history(&apart), "clean", &archive).unwrap_err();
+    assert!(
+        error.contains("may hold a secret at mirror.test:443"),
+        "{error}"
+    );
+
     // A history that was exported is the same history.
     let agent = with_catalog(&ledger, Catalog::read(mirrored.as_bytes()).unwrap());
     let ruling = agent

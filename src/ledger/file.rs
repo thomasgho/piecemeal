@@ -23,7 +23,7 @@ const SCHEMA: [&str; 6] = [
   catalog TEXT
 ) STRICT",
     "CREATE TABLE entry (
-  revision INTEGER PRIMARY KEY,
+  revision INTEGER PRIMARY KEY CHECK (revision > 0),
   change TEXT NOT NULL,
   decision TEXT NOT NULL,
   basis TEXT,
@@ -154,12 +154,13 @@ pub fn with_lock_at_head<T>(
     head: &str,
     action: impl FnOnce() -> Result<T>,
 ) -> Result<T> {
+    let file = file_id(path)?;
     let mut connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(Error::ledger)?;
     match last_entry(&transaction)? {
-        Some((_, last)) if last == head => action(),
+        Some((_, last)) if last == head && file_id(path)? == file => action(),
         _ => error::ledger("the ledger was written to meanwhile. Try again"),
     }
 }

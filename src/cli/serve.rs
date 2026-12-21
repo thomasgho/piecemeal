@@ -5,7 +5,7 @@ use piecemeal::Kernel;
 use piecemeal::error::{self, Error, Result};
 use piecemeal::openshell::{self, Adapter, Interceptor, Mode};
 use std::fs::{self, File, OpenOptions};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -22,7 +22,10 @@ pub(super) fn serve(served: &ServedArgs, options: &Options) -> Result<ExitCode> 
     // A kernel that does not work is noticed now and not at the gateway's first operation.
     let kernel = Kernel::bundled()?;
     kernel.self_test()?;
-    let state = StateDirectory::open(&served.state)?;
+    let state = match options.create {
+        true => StateDirectory::create(&served.state)?,
+        false => StateDirectory::open(&served.state)?,
+    };
     let _lock = state.lock_for_serving()?;
     let (ledger, socket) = (state.ledger(), state.socket());
     let adapter = match options.create {
@@ -106,5 +109,13 @@ fn check_mode(started_in: Mode, requested: Mode) -> Result<()> {
 fn open_trace(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
     let opened = options.append(true).create(true).mode(0o600).open(path);
-    in_file(path, opened.map_err(Error::invalid))
+    let file = in_file(path, opened.map_err(Error::invalid))?;
+    let mode = file.metadata().map(|found| found.permissions().mode());
+    match in_file(path, mode.map_err(Error::invalid))? & 0o077 {
+        0 => Ok(file),
+        _ => in_file(
+            path,
+            error::invalid("it is open to other users. Make it 0600"),
+        ),
+    }
 }

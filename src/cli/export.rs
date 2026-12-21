@@ -24,7 +24,7 @@ pub(super) fn prepare(
         let unknown = error::invalid(format!("{store} is not a store"));
         return in_file(&served.catalog, unknown);
     }
-    let state = StateDirectory::open(&served.state)?;
+    let state = StateDirectory::create(&served.state)?;
     let exports = state.exports();
     let manifest = export::prepare(&exports, store, repository, commit, &[path.to_string()])?;
     let (id, digest) = (manifest.id(), manifest.digest());

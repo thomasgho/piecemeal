@@ -21,12 +21,18 @@ impl StateDirectory {
         directory.join(LEDGER)
     }
 
-    /// Opens the directory, or creates it. It must be closed to other users: they could put
-    /// back an older ledger.
-    pub(super) fn open(path: &Path) -> Result<Self> {
+    /// Creates the directory, if it is not there, and opens it.
+    pub(super) fn create(path: &Path) -> Result<Self> {
         let created = DirBuilder::new().recursive(true).mode(0o700).create(path);
-        let found = created.and_then(|()| path.canonicalize());
-        let directory = in_file(path, found.map_err(Error::invalid))?;
+        in_file(path, created.map_err(Error::invalid))?;
+        Self::open(path)
+    }
+
+    /// Opens the directory. It must be closed to other users: they could put back an older
+    /// ledger. Links in the path are followed now and not again, so that all that is used of it
+    /// is in one place.
+    pub(super) fn open(path: &Path) -> Result<Self> {
+        let directory = in_file(path, path.canonicalize().map_err(Error::invalid))?;
         let mode = fs::metadata(&directory).map(|found| found.permissions().mode());
         if in_file(path, mode.map_err(Error::invalid))? & 0o077 != 0 {
             let open = error::invalid("it is open to other users. Make it 0700");
@@ -76,7 +82,10 @@ impl StateDirectory {
 
     fn lock(&self, name: &str, busy: &str) -> Result<Lock> {
         let path = self.0.join(name);
-        let file = in_file(&path, File::create(&path).map_err(Error::ledger))?;
+        // Never cut to nothing: whatever the name leads to may be of use.
+        let mut options = File::options();
+        let opened = options.write(true).create(true).truncate(false).open(&path);
+        let file = in_file(&path, opened.map_err(Error::ledger))?;
         match file.try_lock() {
             Ok(()) => Ok(Lock { _file: file }),
             Err(TryLockError::WouldBlock) => in_file(&self.0, error::ledger(busy)),

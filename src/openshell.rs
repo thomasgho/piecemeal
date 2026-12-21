@@ -41,4 +41,4 @@ pub use registration::registration;
 pub use release::{Release, release};
 pub use requests::import_annotations;
 pub use server::serve;
-pub use state::current_node;
+pub use state::{NameUse, current_node};

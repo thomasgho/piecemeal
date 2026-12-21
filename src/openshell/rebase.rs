@@ -6,7 +6,7 @@
 
 use super::adapter::{Mode, end_node, record_for_fleet};
 use super::edges;
-use super::events::{Basis, Event};
+use super::events::{self, Basis, Event, RecordedEndpoint};
 use crate::catalog::{Catalog, Place, Role};
 use crate::decider::{Decider, Grant, Ruling, Transaction};
 use crate::error::{self, Error, Result};
@@ -31,24 +31,22 @@ pub fn rebase(
 ) -> Result<usize> {
     // What an advisory ledger rejected took effect. Leaving it out would be wrong, and
     // deciding it again would reject it again.
-    let advisory = Event::LedgerStarted {
-        mode: Mode::Advisory,
-    };
     let bases = history
         .entries
         .iter()
         .filter_map(|entry| entry.basis.as_ref());
-    if bases
-        .filter_map(Basis::read)
-        .any(|basis| basis.event == advisory)
-    {
+    let events: Vec<Event> = (bases.filter_map(Basis::read))
+        .map(|basis| basis.event)
+        .collect();
+    let is_advisory = |event: &Event| matches!(event, Event::LedgerStarted { mode, .. } if *mode == Mode::Advisory);
+    if events.iter().any(is_advisory) {
         return error::invalid(
             "this ledger was started in advisory mode, when operations that were refused went \
              ahead. Serve the new catalog from an empty state directory, on a fleet whose \
-             sandboxes are new",
+             sandboxes are new. List a store that may hold a secret by now as a secret",
         );
     }
-    let exposed_places = exposed_places(&kernel, history)?;
+    let exposed_places = exposed_places(&kernel, history, &events)?;
     let replay = |transaction: &mut Transaction| {
         let mut count = 0;
         for (index, entry) in history.entries.iter().enumerate() {
@@ -60,6 +58,12 @@ pub fn rebase(
         let rebased = Event::LedgerRebased {
             previous_head: history.head.clone(),
             by: by.to_string(),
+            exposed: (exposed_places.iter())
+                .map(|((host, port), _)| RecordedEndpoint {
+                    host: host.clone(),
+                    ports: vec![*port],
+                })
+                .collect(),
         };
         record_for_fleet(transaction, rebased)?;
         check_still_exposed(transaction, &exposed_places)?;
@@ -71,9 +75,13 @@ pub fn rebase(
 
 /// The places that may hold a secret by a history, each with the node its catalog makes it.
 ///
-/// A secret that no policy ever reached is not among them. It has passed nothing on, so
-/// another catalog may leave it out.
-fn exposed_places(kernel: &Kernel, history: &History) -> Result<Vec<(Place, String)>> {
+/// A secret that no policy ever reached is not among them, unless it was exposed under an
+/// earlier catalog. It has passed nothing on, so another catalog may leave it out.
+fn exposed_places(
+    kernel: &Kernel,
+    history: &History,
+    events: &[Event],
+) -> Result<Vec<(Place, String)>> {
     let Some(text) = history.catalog() else {
         return error::invalid(
             "this ledger was not started with a catalog, so there is none to replace",
@@ -92,12 +100,20 @@ fn exposed_places(kernel: &Kernel, history: &History) -> Result<Vec<(Place, Stri
             edges
         });
     let reached: BTreeSet<&String> = approved.flatten().collect();
-    let is_exposed = |node: &String| outcome.exposed.contains(node) && reached.contains(node);
+    let mut before = BTreeSet::new();
+    for event in events {
+        if let Event::LedgerRebased { exposed, .. } = event {
+            before.extend(events::places(exposed));
+        }
+    }
+    let is_exposed = |(place, node): &(Place, String)| {
+        before.contains(place) || (outcome.exposed.contains(node) && reached.contains(node))
+    };
     let catalog = Catalog::from_recorded(text)?;
     let places = catalog
         .places()
         .filter_map(|(place, role)| Some((place.clone(), role.node()?.to_string())));
-    Ok(places.filter(|(_, node)| is_exposed(node)).collect())
+    Ok(places.filter(is_exposed).collect())
 }
 
 /// Fails if one of the places is no longer exposed under the transaction's catalog.

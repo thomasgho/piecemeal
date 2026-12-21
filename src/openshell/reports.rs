@@ -134,15 +134,20 @@ struct Diagnostic {
 
 impl ProfilesImported {
     fn report(self) -> Option<Report> {
-        // The gateway has one warning for an import: that the profile hides another.
-        let hides = |id: &str| self.diagnostics.iter().any(|found| found.profile_id == id);
+        // The gateway has one warning for an import: that the profile hides another. One whose
+        // profile cannot be told is taken to be about each.
+        let hides = |id: &String| {
+            let mut warned = self.diagnostics.iter();
+            warned
+                .any(|found| profile_name("", &found.profile_id).map_or(true, |found| found == *id))
+        };
         // The response does not name the workspace. The annotation does, which this
         // interceptor had the gateway add to the request.
         let imported = |profile: &ImportedProfile| {
             let name = profile.annotations.get(PROFILE_ANNOTATION)?;
             let id = profile_name("", &profile.id).ok()?;
             let is_same = name.rsplit('/').next() == Some(&id);
-            is_same.then(|| (name.clone(), hides(&profile.id)))
+            is_same.then(|| (name.clone(), hides(&id)))
         };
         let profiles = self.profiles.iter().filter_map(imported).collect();
         self.imported.then_some(Report::ProfilesImported(profiles))
@@ -174,6 +179,14 @@ mod tests {
         assert_eq!(import(json!({})), imported(false));
         let warning = json!([{"field": "id", "severity": "warning", "profileId": "GitHub"}]);
         assert_eq!(import(json!({"diagnostics": warning})), imported(true));
+        for (id, hides) in [("github", true), ("", true), ("other", false)] {
+            let warning = json!([{"profileId": id}]);
+            assert_eq!(
+                import(json!({"diagnostics": warning})),
+                imported(hides),
+                "{id}"
+            );
+        }
         for other in [profile(json!({})), annotated("team/other")] {
             let read = import(json!({"profiles": [other]}));
             assert_eq!(read, Report::ProfilesImported(vec![]));

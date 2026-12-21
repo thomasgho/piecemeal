@@ -55,6 +55,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync"]
 tokio-stream = { version = "0.1", features = ["net"], optional = true }
 tonic = { version = "0.14", default-features = false, features = ["transport", "router", "codegen"], optional = true }
 tonic-prost = { version = "0.14", optional = true }
+uuid = { version = "1.29.3", default-features = false, features = ["v4"] }
 wildmatch = "2"
 
 # These run what is in dist/, so they come after make build and not with a plain cargo test.

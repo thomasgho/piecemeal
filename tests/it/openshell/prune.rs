@@ -200,3 +200,36 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
     make("leaves", "id-4");
     assert_eq!(grants("default/leaves:2"), 2);
 }
+
+/// Another `prune` may free the name first. What it finds then is not the next sandbox's.
+#[test]
+fn a_name_that_was_freed_and_used_again_is_not_freed_twice() {
+    let adapter = adapter(&scratch_ledger("freed"));
+    let make = || {
+        let made = adapter.decide("CreateSandbox", &create("a", &[DOCS]), Caller::Person);
+        assert!(matches!(made.unwrap(), Ruling::Approved { .. }));
+    };
+    make();
+    let then = adapter.snapshot().unwrap().uncertain_names["default/a"].clone();
+    assert!(adapter.free_name("default/a", &then).unwrap().is_some());
+    make();
+    let report = created("a", "id-1");
+    adapter.observe("CreateSandbox", &report).unwrap();
+    assert_eq!(adapter.free_name("default/a", &then).unwrap(), None);
+    let live = adapter.snapshot().unwrap().sandboxes;
+    assert_eq!(live["id-1"], "default/a");
+}
+
+/// By its head an interceptor is told from every other, also from one that was asked the same.
+#[test]
+fn two_ledgers_never_have_a_head_in_common() {
+    let ledgers = ["one", "two"].map(|name| adapter(&scratch_ledger(name)));
+    let heads = ledgers.map(|adapter| {
+        adapter
+            .decide("CreateSandbox", &create("a", &[DOCS]), Caller::Person)
+            .unwrap();
+        [1, 2].map(|revision| adapter.head_at(revision).unwrap().unwrap())
+    });
+    assert_ne!(heads[0][0], heads[1][0]);
+    assert_ne!(heads[0][1], heads[1][1]);
+}

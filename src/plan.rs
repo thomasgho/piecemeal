@@ -97,9 +97,9 @@ impl Plan {
     }
 
     pub(crate) fn basis(&self) -> Option<serde_json::Value> {
-        self.context
-            .as_ref()
-            .and_then(|origin| origin.basis.clone())
+        let basis = self.context.as_ref()?.basis.clone();
+        // JSON cannot tell null from nothing, so a saved history would hash otherwise.
+        basis.filter(|basis| !basis.is_null())
     }
 
     pub fn context(&self) -> Option<&GrantContext> {
