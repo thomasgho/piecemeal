@@ -3,6 +3,16 @@ use crate::error::{ErrorKind, Result};
 use crate::openshell::events::RecordedEndpoint;
 use serde_json::{Value, json};
 
+const RECORDED: [&str; 7] = [
+    "create-without-policy",
+    "create-with-policy",
+    "update-bootstrap",
+    "update-add-rule",
+    "update-remove-endpoint",
+    "update-policy",
+    "update-from-sandbox",
+];
+
 /// Evaluations a v0.1.12 gateway sent, as its interceptor logged them.
 fn recorded(name: &str) -> (String, Value) {
     let text = match name {
@@ -108,6 +118,63 @@ fn what_a_gateway_sent_is_read() {
     assert!(reason(read(&method, &operation)).contains("name a policy with --policy"));
 }
 
+/// The place of every object in a value, as a JSON pointer.
+fn objects(value: &Value, at: String, found: &mut Vec<String>) {
+    match value {
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                objects(field, format!("{at}/{name}"), found);
+            }
+            found.push(at);
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                objects(item, format!("{at}/{index}"), found);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// A newer gateway may send a field that changes what the others mean. Wherever it is, the
+/// operation is not decided as if it were not there.
+#[test]
+fn a_field_that_is_not_known_is_noticed_wherever_it_is() {
+    let mut passed = std::collections::BTreeSet::new();
+    let mut tried = 0;
+    for name in RECORDED {
+        let (method, operation) = recorded(name);
+        let mut places = Vec::new();
+        objects(&operation, String::new(), &mut places);
+        for place in places {
+            let mut changed = operation.clone();
+            let object = changed.pointer_mut(&place).unwrap();
+            object["newField"] = json!({"any": 1.0});
+            tried += 1;
+            if read(&method, &changed).is_ok() {
+                passed.insert(place);
+            }
+        }
+    }
+    assert!(tried >= 60, "{tried}");
+    // Only what cannot change where a policy leads, and is not read, may hold anything.
+    let ignored = |place: &String| {
+        let parts = [
+            "filesystem",
+            "landlock",
+            "process",
+            "binaries",
+            "rules",
+            "labels",
+        ];
+        let merges = ["removeEndpoint", "removeRule", "removeBinary"];
+        let is_ignored = |part: &str| parts.contains(&part) || merges.contains(&part);
+        place.split('/').any(is_ignored)
+    };
+    let unexpected: Vec<_> = passed.iter().filter(|place| !ignored(place)).collect();
+    assert_eq!(unexpected, Vec::<&String>::new());
+}
+
 fn create(spec: Value) -> Value {
     json!({"name": "writer", "workspaceScope": {"workspace": "team"}, "spec": spec})
 }
@@ -152,7 +219,7 @@ fn an_operation_that_means_more_than_is_read_is_never_passed_over() {
         ),
         (
             with(|o| o["workspaceScope"] = json!({"id": "w"})),
-            "the field id",
+            "unknown field `id`",
         ),
         (
             with(|o| o["workloadTemplate"] = json!("t")),
@@ -170,35 +237,38 @@ fn an_operation_that_means_more_than_is_read_is_never_passed_over() {
             with(|o| o["spec"]["providers"] = json!(["a/b"])),
             "\"a/b\" is not a provider's name",
         ),
-        (with(|o| o["spec"]["gpu"] = json!(true)), "the field gpu"),
-        (with(|o| o["later"] = json!(1.0)), "the field later"),
+        (
+            with(|o| o["spec"]["gpu"] = json!(true)),
+            "unknown field `gpu`",
+        ),
+        (with(|o| o["later"] = json!(1.0)), "unknown field `later`"),
         (
             with(|o| o["spec"]["policy"]["networkMiddlewares"] = json!({"m": {}})),
-            "the field networkMiddlewares",
+            "unknown field `networkMiddlewares`",
         ),
         (
             with(|o| o["spec"]["policy"]["providerCredentialRules"] = json!({})),
-            "the field providerCredentialRules",
+            "unknown field `providerCredentialRules`",
         ),
         (
             with(|o| o["spec"]["policy"]["networkPolicies"] = json!([])),
-            "not a map of rules",
+            "expected a map",
         ),
         (
             with(|o| o["spec"]["policy"]["networkPolicies"]["r"]["egress"] = json!(1.0)),
-            "the field egress",
+            "unknown field `egress`",
         ),
         (
             with(|o| {
                 o["spec"]["policy"]["networkPolicies"]["r"]["endpoints"][0]["via"] = json!("x")
             }),
-            "the field via",
+            "unknown field `via`",
         ),
         (
             with(|o| {
                 o["spec"]["policy"]["networkPolicies"]["r"]["endpoints"][0]["host"] = json!(7.0)
             }),
-            "not a string",
+            "expected a string",
         ),
         (
             with(|o| {
@@ -219,8 +289,8 @@ fn an_operation_that_means_more_than_is_read_is_never_passed_over() {
             }),
             "is not a port",
         ),
-        (with(|o| o["spec"] = json!("x")), "not an object"),
-        (json!([]), "not an object"),
+        (with(|o| o["spec"] = json!("x")), "expected struct"),
+        (json!([]), "names no sandbox"),
     ] {
         let found = reason(read("CreateSandbox", &operation));
         assert!(found.contains(expected), "{expected}: {found}");
@@ -241,18 +311,18 @@ fn an_operation_that_means_more_than_is_read_is_never_passed_over() {
         (json!({"sandbox": "", "policy": policy}), "names no sandbox"),
         (
             json!({"mergeOperations": [{"replaceAll": {}}]}),
-            "a kind that is not known",
+            "unknown variant `replaceAll`",
         ),
         (
             json!({"mergeOperations": [{"addRule": {}, "removeRule": {}}]}),
-            "a kind that is not known",
+            "expected map with a single key",
         ),
         (
             json!({"mergeOperations": [{"addRule": {"rule": {"hosts": []}}}]}),
-            "the field hosts",
+            "unknown field `hosts`",
         ),
-        (json!({"mergeOperations": {}}), "not a list"),
-        (json!({"dryRun": true}), "the field dryRun"),
+        (json!({"mergeOperations": {}}), "expected a sequence"),
+        (json!({"dryRun": true}), "unknown field `dryRun`"),
     ] {
         let found = reason(read("UpdateConfig", &update(fields)));
         assert!(found.contains(expected), "{expected}: {found}");
@@ -284,24 +354,24 @@ fn what_could_bring_reach_from_outside_the_policy_is_unresolved() {
     for (found, expected) in [
         (
             created(|o| o["workspaceScope"] = json!({"allWorkspaces": {}})),
-            "the field allWorkspaces",
+            "unknown field `allWorkspaces`",
         ),
         // A driver's settings can mount a volume that other sandboxes share.
         (
             created(|o| o["spec"]["template"] = json!({"driverConfig": {"podman": {}}})),
-            "the field driverConfig",
+            "unknown field `driverConfig`",
         ),
         (
             created(|o| o["spec"]["template"] = json!({"agentSocket": "/run/agent.sock"})),
-            "the field agentSocket",
+            "unknown field `agentSocket`",
         ),
         (
             created(|o| o["spec"]["policy"]["cedarPolicy"] = json!({"text": "permit"})),
-            "the field cedarPolicy",
+            "unknown field `cedarPolicy`",
         ),
         (
             created(|o| o["spec"]["policy"]["endpointSettings"] = json!([])),
-            "the field endpointSettings",
+            "unknown field `endpointSettings`",
         ),
         (
             created(|o| o["serviceExposures"] = json!([{}])),
@@ -457,9 +527,9 @@ fn a_provider_s_type_and_its_profile_are_read_by_workspace_or_platform() {
     for (found, expected) in [
         (
             import(json!({"workspaceScope": {"allWorkspaces": {}}})),
-            "the field allWorkspaces",
+            "unknown field `allWorkspaces`",
         ),
-        (import(json!({"profiles": {}})), "not a list"),
+        (import(json!({"profiles": {}})), "expected a sequence"),
         (
             provider(json!({"metadata": {}})),
             "names no provider, so the gateway would choose one",
@@ -469,7 +539,7 @@ fn a_provider_s_type_and_its_profile_are_read_by_workspace_or_platform() {
             "of another workspace",
         ),
         (provider(json!({"type": ""})), "\"\" is not a name"),
-        (provider(json!({"via": 1.0})), "the field via"),
+        (provider(json!({"via": 1.0})), "unknown field `via`"),
     ] {
         let found = reason(found);
         assert!(found.contains(expected), "{expected}: {found}");
@@ -478,13 +548,13 @@ fn a_provider_s_type_and_its_profile_are_read_by_workspace_or_platform() {
     for (fields, expected) in [
         (
             json!({"credentials": [{"tokenGrant": {"tokenEndpoint": "https://sts.test"}}]}),
-            "the field tokenGrant",
+            "unknown field `tokenGrant`",
         ),
         (
             json!({"endpoints": [{"host": "a.test", "port": 1.0, "allowedIps": ["10.0.0.1"]}]}),
             "sets allowed_ips",
         ),
-        (json!({"middlewares": []}), "the field middlewares"),
+        (json!({"middlewares": []}), "unknown field `middlewares`"),
         (
             json!({"endpoints": [{"host": "a.test", "ports": (1..1002).collect::<Vec<_>>()}]}),
             "more than 1000 places",

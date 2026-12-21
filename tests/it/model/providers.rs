@@ -299,17 +299,18 @@ fn play(seed: u64, steps: usize) -> [usize; 2] {
                 let sandbox = random.pick(&["s", "t"]);
                 let due = |(_, operation): &(&str, Value)| operation["sandbox"] == sandbox;
                 let there = key(workspace, sandbox);
-                if random.below(3) == 0 && !waiting.iter().any(due) {
-                    if let Some(id) = gateway.ids.remove(&there) {
-                        gateway.sandboxes.remove(&there);
-                        let done = "DELETION_OUTCOME_COMPLETED";
-                        let response = json!({"sandboxId": id, "outcome": done});
-                        if random.below(3) > 0 {
-                            adapter.observe("DeleteSandbox", &response).unwrap();
-                        }
-                        sent.push(("DeleteSandbox", response));
-                        deleted += 1;
+                if random.below(3) == 0
+                    && !waiting.iter().any(due)
+                    && let Some(id) = gateway.ids.remove(&there)
+                {
+                    gateway.sandboxes.remove(&there);
+                    let done = "DELETION_OUTCOME_COMPLETED";
+                    let response = json!({"sandboxId": id, "outcome": done});
+                    if random.below(3) > 0 {
+                        adapter.observe("DeleteSandbox", &response).unwrap();
                     }
+                    sent.push(("DeleteSandbox", response));
+                    deleted += 1;
                 }
             }
             1 => adapter = open(),

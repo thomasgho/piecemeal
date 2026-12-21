@@ -822,7 +822,7 @@ fn play(seed: u64) -> BTreeMap<&'static str, usize> {
     model.note();
     model.took_effect.push(Effect::Noted);
     let mut gateway = Gateway::default();
-    if seed % 2 == 0 {
+    if seed.is_multiple_of(2) {
         let (id, granted) = ("before".to_string(), None);
         gateway.live.insert("box5".into(), Sandbox { id, granted });
     }

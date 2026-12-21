@@ -1,6 +1,6 @@
 use super::{Decision, Outcome, PROTOCOL, ReplayAnswer};
 use crate::error::{self, Error, Result};
-use crate::plan::{Change, Plan, validate_name};
+use crate::plan::{Change, Edge, Plan, validate_name};
 use std::collections::BTreeSet;
 
 /// A plan as text for the kernel: one line each for the protocol, the sources and the sinks,
@@ -37,6 +37,14 @@ pub(super) fn read_decision(words: &[&str]) -> Option<Decision> {
     match *words.first()? {
         "approve" => Some(Decision::Approve(nodes)),
         "reject" => Some(Decision::Reject(nodes)),
+        _ => None,
+    }
+}
+
+/// An edge from the two names it has in the kernel's answer.
+pub(super) fn edge<T: AsRef<str>>(names: &[T]) -> Option<Edge> {
+    match names {
+        [from, to] => Some([from.as_ref().to_string(), to.as_ref().to_string()]),
         _ => None,
     }
 }
@@ -126,15 +134,14 @@ impl<'a> Request<'a> {
             },
             [decisions @ .., grants, exposed] => match (grants.as_slice(), exposed.as_slice()) {
                 (["grants", granted @ ..], ["exposed", nodes @ ..])
-                    if granted.len() % 2 == 0
-                        && decisions.len() + self.recorded.len() == self.plan.steps.len() =>
+                    if decisions.len() + self.recorded.len() == self.plan.steps.len() =>
                 {
                     let decisions: Option<Vec<_>> =
                         decisions.iter().map(|line| read_decision(line)).collect();
-                    let pair = |pair: &[&str]| [pair[0].to_string(), pair[1].to_string()];
+                    let grants: Option<Vec<_>> = granted.chunks(2).map(edge).collect();
                     ReplayAnswer::Decided(Outcome {
                         decisions: decisions.ok_or_else(invalid)?,
-                        grants: granted.chunks(2).map(pair).collect(),
+                        grants: grants.ok_or_else(invalid)?,
                         exposed: nodes.iter().map(|node| node.to_string()).collect(),
                     })
                 }

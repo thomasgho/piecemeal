@@ -63,7 +63,13 @@ impl Providers {
                 let provider = self.providers.entry(provider.clone()).or_default();
                 provider.is_created = true;
             }
-            _ => {}
+            Event::LedgerStarted { .. }
+            | Event::LedgerRebased { .. }
+            | Event::AccessRequested { .. }
+            | Event::SandboxCreated { .. }
+            | Event::SandboxDeleted { .. }
+            | Event::NameFreed
+            | Event::ExportReleased { .. } => {}
         }
     }
 

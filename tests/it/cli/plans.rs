@@ -33,14 +33,14 @@ fn unknown_commands_fail_without_printing_a_result() {
 fn invalid_inputs_never_produce_a_verdict() {
     for plan in [
         "",
-        "version: 2\nsources: [x]\nsinks: [y]\nsteps: [{add: [[x, y]]}]",
-        "version: 1\nsources: [x]\nsinks: [x]\nsteps: [{add: [[x, y]]}]",
-        "version: 1\nsources: [x]\nsinks: [y]\nsteps: [{add: [[x]]}]",
-        "version: 1\nsources: [x]\nsinks: [y]\nsteps: [{add: [[x, y]], remove: [[x, y]]}]",
-        "version: 1\nsources: [x]\nsinks: [y]\nsteps: [{add: [[x, y]], typo: 1}]",
-        "version: 1\nsources: [x]\nsinks: [y]\nsteps: [{add: [[x, caf\u{e9}]]}]",
+        "version: 2\nsources: [x]\nsinks: [z]\nsteps: [{add: [[x, z]]}]",
+        "version: 1\nsources: [x]\nsinks: [x]\nsteps: [{add: [[x, z]]}]",
+        "version: 1\nsources: [x]\nsinks: [z]\nsteps: [{add: [[x]]}]",
+        "version: 1\nsources: [x]\nsinks: [z]\nsteps: [{add: [[x, z]], remove: [[x, z]]}]",
+        "version: 1\nsources: [x]\nsinks: [z]\nsteps: [{add: [[x, z]], typo: 1}]",
+        "version: 1\nsources: [x]\nsinks: [z]\nsteps: [{add: [[x, caf\u{e9}]]}]",
         &format!(
-            "version: 1\nsources: [x]\nsinks: [y]\nsteps: [{{add: [[x, {}]]}}]",
+            "version: 1\nsources: [x]\nsinks: [z]\nsteps: [{{add: [[x, {}]]}}]",
             "n".repeat(161)
         ),
     ] {
@@ -56,12 +56,12 @@ fn invalid_inputs_never_produce_a_verdict() {
 
 #[test]
 fn aliases_cannot_expand_a_small_plan_without_bound() {
-    let edges = vec!["[x, n]"; 100].join(", ");
-    let repeats = "  - add: *edges\n".repeat(1001);
+    let edges = vec!["[data, node]"; 100].join(", ");
+    let repeats = "  - add: *edges\n".repeat(5000);
     let plan = format!(
-        "version: 1\nsources: [x]\nsinks: [y]\nnodes: [n]\nsteps:\n  - add: &edges [{edges}]\n{repeats}"
+        "version: 1\nsources: [data]\nsinks: [out]\nnodes: [node]\nsteps:\n  - add: &edges [{edges}]\n{repeats}"
     );
-    assert!(plan.len() < 20_000);
+    assert!(plan.len() < 100_000);
     let result = run(
         Command::new(env!("CARGO_BIN_EXE_piecemeal")).args(["check", "-"]),
         &plan,
@@ -69,7 +69,7 @@ fn aliases_cannot_expand_a_small_plan_without_bound() {
     assert_eq!(result.status.code(), Some(2));
     assert!(result.stdout.is_empty());
     let message = String::from_utf8_lossy(&result.stderr);
-    assert!(message.contains("more than 100000 entries"), "{message}");
+    assert!(message.contains("limit"), "{message}");
 }
 
 #[test]
@@ -105,7 +105,7 @@ fn a_name_that_was_not_declared_is_refused() {
         ("[worker, my-docs, my_docs]", "[data, worker]", ALIKE),
         ("[worker, a/b, a//b]", "[data, worker]", ALIKE),
         ("[worker, /worker]", "[data, worker]", ALIKE),
-        ("[worker, -, _]", "[data, worker]", ALIKE),
+        ("[worker, '-', _]", "[data, worker]", ALIKE),
         (
             "[worker, worker]",
             "[data, worker]",

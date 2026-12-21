@@ -11,9 +11,10 @@
 
 use super::adapter::{Adapter, Snapshot};
 use crate::error::{self, Error, Result};
+use serde::Deserialize;
 use serde_json::Value;
 use std::collections::BTreeSet;
-use std::fs;
+use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
@@ -23,10 +24,10 @@ const PROBE_PREFIX: &str = "piecemeal:";
 
 /// The revision a probe asks the head of, if the operation is a probe.
 pub fn probed_revision(operation: &Value) -> Option<usize> {
-    let [item] = operation["profiles"].as_array()?.as_slice() else {
+    let [item] = operation.get("profiles")?.as_array()?.as_slice() else {
         return None;
     };
-    let id = item["profile"]["id"].as_str()?;
+    let id = item.pointer("/profile/id")?.as_str()?;
     id.strip_prefix(PROBE_PREFIX)?.parse().ok()
 }
 
@@ -54,15 +55,14 @@ impl OpenshellCommand<'_> {
 
     /// Fails unless the gateway asks the interceptor of the ledger that has this head at this
     /// revision.
-    fn check_interceptor(&self, revision: usize, head: &str, scratch: &Path) -> Result<()> {
+    fn check_interceptor(&self, revision: usize, head: &str) -> Result<()> {
         let profile = format!("id: \"{PROBE_PREFIX}{revision}\"\ndisplay_name: Piecemeal\n");
-        let file = scratch.join(format!(".probe-{}.yaml", std::process::id()));
-        fs::write(&file, profile)
-            .map_err(|error| Error::invalid(format!("{}: {error}", file.display())))?;
-        let path = file.to_string_lossy();
-        let output = self.run(&["provider", "profile", "import", "-f", &path]);
-        let _ = fs::remove_file(&file);
-        let output = output?;
+        let failed = |error: io::Error| Error::invalid(format!("cannot write a probe: {error}"));
+        let mut builder = tempfile::Builder::new();
+        let mut file = builder.suffix(".yaml").tempfile().map_err(failed)?;
+        file.write_all(profile.as_bytes()).map_err(failed)?;
+        let path = file.path().to_string_lossy();
+        let output = self.run(&["provider", "profile", "import", "-f", &path])?;
         // The command breaks long lines and draws a border before each, so only letters and
         // digits are compared. All heads are equally long, so none begins with another.
         let plain =
@@ -79,11 +79,11 @@ impl OpenshellCommand<'_> {
     }
 
     /// The sandboxes of the gateway that asks the interceptor of this ledger.
-    fn list_checked(&self, ledger: &Snapshot, scratch: &Path) -> Result<Existing> {
-        self.check_interceptor(ledger.revision, &ledger.head, scratch)?;
+    fn list_checked(&self, ledger: &Snapshot) -> Result<Existing> {
+        self.check_interceptor(ledger.revision, &ledger.head)?;
         let existing = self.list()?;
         // Once more, since the name may have been registered for another gateway meanwhile.
-        self.check_interceptor(ledger.revision, &ledger.head, scratch)?;
+        self.check_interceptor(ledger.revision, &ledger.head)?;
         Ok(existing)
     }
 
@@ -109,17 +109,17 @@ impl OpenshellCommand<'_> {
             }
             // A page that is only partly understood would make sandboxes look deleted.
             let unknown = || Error::invalid("the list of sandboxes is not one this version reads");
-            let page: Value = serde_json::from_slice(&output.stdout).map_err(|_| unknown())?;
-            for sandbox in page["sandboxes"].as_array().ok_or_else(unknown)? {
-                let field = |name: &str| {
-                    let text = sandbox[name].as_str().filter(|text| is_plain(text));
-                    text.ok_or_else(unknown)
-                };
-                existing.ids.insert(field("id")?.to_string());
-                let name = format!("{}/{}", field("workspace")?, field("name")?);
+            let page: Page = serde_json::from_slice(&output.stdout).map_err(|_| unknown())?;
+            for sandbox in page.sandboxes {
+                let fields = [&sandbox.id, &sandbox.workspace, &sandbox.name];
+                if !fields.into_iter().all(|field| is_plain(field)) {
+                    return Err(unknown());
+                }
+                let name = format!("{}/{}", sandbox.workspace, sandbox.name);
                 existing.names.insert(name);
+                existing.ids.insert(sandbox.id);
             }
-            token = page["next_page_token"].as_str().ok_or_else(unknown)?.into();
+            token = page.next_page_token;
             if token.is_empty() {
                 return Ok(existing);
             }
@@ -128,6 +128,20 @@ impl OpenshellCommand<'_> {
             }
         }
     }
+}
+
+/// What `openshell sandbox list --output json` prints, as far as it is read.
+#[derive(Deserialize)]
+struct Page {
+    sandboxes: Vec<ListedSandbox>,
+    next_page_token: String,
+}
+
+#[derive(Deserialize)]
+struct ListedSandbox {
+    id: String,
+    name: String,
+    workspace: String,
 }
 
 /// The sandboxes a gateway has.
@@ -167,12 +181,9 @@ pub struct DeletedSandbox {
 /// If a creation is retried, or its report is lost, no single deletion ends the grants under
 /// that name. They end once the gateway has no sandbox of that name, and has had time to
 /// carry out every creation it was allowed. Only then `wait` is called, with that time.
-///
-/// `scratch` is a directory only the caller can write to.
 pub fn prune(
     adapter: &Adapter,
     openshell: &OpenshellCommand,
-    scratch: &Path,
     wait: impl FnOnce(Duration),
 ) -> Result<PruneReport> {
     // Read before the gateway is asked: a sandbox created in between is not looked for. The
@@ -186,7 +197,7 @@ pub fn prune(
     if ledger.sandboxes.is_empty() && ledger.uncertain_names.is_empty() {
         return Ok(report);
     }
-    let existing = openshell.list_checked(&ledger, scratch)?;
+    let existing = openshell.list_checked(&ledger)?;
     for (id, name) in &ledger.sandboxes {
         if !existing.ids.contains(id) {
             report.deleted.push(DeletedSandbox {
@@ -200,7 +211,7 @@ pub fn prune(
     let mut names = ledger.uncertain_names.keys();
     if names.any(|name| is_missing(&existing, name)) {
         wait(adapter.time_to_carry_out());
-        let existing = openshell.list_checked(&ledger, scratch)?;
+        let existing = openshell.list_checked(&ledger)?;
         for (name, creations) in &ledger.uncertain_names {
             if is_missing(&existing, name) {
                 let freed = adapter.free_name(name, *creations)?;

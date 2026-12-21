@@ -140,11 +140,10 @@ impl Adapter {
             let entries = &transaction.history().entries;
             // Only the new entries are read, so a decision does not become slower as the
             // ledger grows.
-            let from = match state.revision <= entries.len() {
-                true => state.revision,
-                false => 0,
-            };
-            state.apply(from, &entries[from..])?;
+            match entries.get(state.revision..) {
+                Some(new) => state.apply(state.revision, new)?,
+                None => state.apply(0, entries)?,
+            }
             action(&state, transaction)
         })?;
         *shared = state;
@@ -341,13 +340,15 @@ impl Adapter {
         let report = reports::read(method, response);
         self.transaction(|state, transaction| {
             match report {
-                Report::SandboxCreated { name, id } if state.is_new_report(&name, &id) => {
-                    let basis = Basis {
-                        node: state.node(&name),
-                        sandbox_name: name,
-                        event: Event::SandboxCreated { id },
-                    };
-                    transaction.record_event(&basis.node, &basis.to_value())?;
+                Report::SandboxCreated { name, id } => {
+                    if state.is_new_report(&name, &id) {
+                        let basis = Basis {
+                            node: state.node(&name),
+                            sandbox_name: name,
+                            event: Event::SandboxCreated { id },
+                        };
+                        transaction.record_event(&basis.node, &basis.to_value())?;
+                    }
                 }
                 Report::SandboxDeleted { id } => return record_deletion(state, transaction, id),
                 Report::ProfilesImported(imports) => {
@@ -358,12 +359,12 @@ impl Adapter {
                         }
                     }
                 }
-                Report::ProviderCreated { provider }
-                    if state.providers.is_new_provider_report(&provider) =>
-                {
-                    record_for_fleet(transaction, Event::ProviderCreated { provider })?;
+                Report::ProviderCreated { provider } => {
+                    if state.providers.is_new_provider_report(&provider) {
+                        record_for_fleet(transaction, Event::ProviderCreated { provider })?;
+                    }
                 }
-                _ => {}
+                Report::Other => {}
             }
             Ok(None)
         })

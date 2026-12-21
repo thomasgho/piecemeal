@@ -117,18 +117,18 @@ impl Basis {
 
     /// The endpoints of an access request.
     pub fn endpoints(&self) -> &[RecordedEndpoint] {
-        match &self.event {
-            Event::AccessRequested { endpoints, .. } => endpoints,
-            _ => &[],
+        if let Event::AccessRequested { endpoints, .. } = &self.event {
+            return endpoints;
         }
+        &[]
     }
 
     /// The providers of an access request.
     pub fn providers(&self) -> &[String] {
-        match &self.event {
-            Event::AccessRequested { providers, .. } => providers,
-            _ => &[],
+        if let Event::AccessRequested { providers, .. } = &self.event {
+            return providers;
         }
+        &[]
     }
 
     /// A policy with the endpoints of an access request, to be decided under another catalog.

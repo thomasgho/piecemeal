@@ -108,13 +108,13 @@ impl History {
             return error::invalid("the exported history exceeds 1 GiB");
         }
         let mut history: Self = serde_json::from_slice(&data).map_err(Error::ledger)?;
-        for index in 0..history.entries.len() {
-            let entry = &history.entries[index];
+        let entries = std::mem::take(&mut history.entries);
+        for entry in &entries {
             if matches!(entry.decision, Decision::Approve(_)) {
-                let change = entry.change.clone();
-                history.apply(&change);
+                history.apply(&entry.change);
             }
         }
+        history.entries = entries;
         Ok(history)
     }
 
@@ -194,13 +194,12 @@ impl History {
         else {
             return None;
         };
-        let mut hops = route
-            .windows(2)
-            .map(|pair| [pair[0].clone(), pair[1].clone()]);
+        let ends = route.iter().zip(route.iter().skip(1));
+        let mut hops = ends.map(|(from, to)| [from.clone(), to.clone()]);
         let mut next = hops.next();
         let mut granted: BTreeMap<&Edge, usize> = BTreeMap::new();
         let mut steps = Vec::new();
-        for (index, earlier) in self.entries[..revision - 1].iter().enumerate() {
+        for (index, earlier) in self.entries.iter().enumerate().take(revision - 1) {
             match (&earlier.decision, &earlier.change) {
                 (Decision::Reject(_), _) => continue,
                 (_, Change::Add(edges)) => edges.iter().for_each(|edge| {
@@ -256,16 +255,13 @@ impl History {
         };
         // The history is searched only if the answer matters, so that an interceptor's
         // decisions do not become slower as it grows.
-        match context.expected_node {
-            ExpectedNode::New if is_recorded() => {
-                return error::invalid(format!(
-                    "{subject} is already in the ledger, so it is not new"
-                ));
-            }
-            ExpectedNode::Existing if !is_recorded() => {
-                return error::invalid(format!("{subject} is not in the ledger, so it is new"));
-            }
-            _ => {}
+        let mismatch = match context.expected_node {
+            ExpectedNode::New => is_recorded().then_some("already in the ledger, so it is not new"),
+            ExpectedNode::Existing => (!is_recorded()).then_some("not in the ledger, so it is new"),
+            ExpectedNode::Either => None,
+        };
+        if let Some(mismatch) = mismatch {
+            return error::invalid(format!("{subject} is {mismatch}"));
         }
         if context.release_points.is_empty() || added.is_empty() {
             return Ok(());
@@ -380,11 +376,16 @@ impl History {
         // chooses another of several routes would therefore not replay an old ledger.
         match kernel.replay(&plan, &recorded)? {
             ReplayAnswer::Decided(outcome) => Ok(Replay::Consistent(outcome)),
-            ReplayAnswer::Diverged { revision, decision } => Ok(Replay::Invalid(format!(
-                "revision {revision} was recorded as {} and replays as {}",
-                to_json(&recorded[revision - 1])?,
-                to_json(&decision)?
-            ))),
+            ReplayAnswer::Diverged { revision, decision } => {
+                let was = revision
+                    .checked_sub(1)
+                    .and_then(|index| recorded.get(index));
+                Ok(Replay::Invalid(format!(
+                    "revision {revision} was recorded as {} and replays as {}",
+                    to_json(&was)?,
+                    to_json(&decision)?
+                )))
+            }
         }
     }
 }

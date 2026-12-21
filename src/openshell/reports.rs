@@ -2,7 +2,10 @@
 //! JSON form.
 
 use super::requests::{PROFILE_ANNOTATION, profile_name};
+use serde::Deserialize;
+use serde::de::DeserializeOwned;
 use serde_json::Value;
+use std::collections::BTreeMap;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Report {
@@ -25,67 +28,125 @@ pub enum Report {
     Other,
 }
 
+/// Reads the response to an operation. One that lacks something is passed over: what it would
+/// have confirmed then stays unconfirmed, which can only lead to more refusals.
 pub fn read(method: &str, response: &Value) -> Report {
     let report = match method {
-        "CreateSandbox" => sandbox_created(response),
-        "DeleteSandbox" => sandbox_deleted(response),
-        "ImportProviderProfiles" => profiles_imported(response),
-        "CreateProvider" => provider_created(response),
+        "CreateSandbox" => parse(response).and_then(SandboxCreated::report),
+        "DeleteSandbox" => parse(response).and_then(SandboxDeleted::report),
+        "ImportProviderProfiles" => parse(response).and_then(ProfilesImported::report),
+        "CreateProvider" => parse(response).and_then(ProviderCreated::report),
         _ => None,
     };
     report.unwrap_or(Report::Other)
 }
 
-fn text(value: &Value) -> Option<&str> {
-    value.as_str().filter(|text| !text.is_empty())
+fn parse<T: DeserializeOwned>(response: &Value) -> Option<T> {
+    T::deserialize(response).ok()
 }
 
-/// `WORKSPACE/NAME` of what a response holds the metadata of.
-fn full_name(metadata: &Value) -> Option<String> {
-    let (workspace, name) = (text(&metadata["workspace"])?, text(&metadata["name"])?);
-    Some(format!("{workspace}/{name}"))
+#[derive(Deserialize)]
+struct Metadata {
+    workspace: String,
+    name: String,
+    #[serde(default)]
+    id: String,
 }
 
-fn sandbox_created(response: &Value) -> Option<Report> {
-    let metadata = &response["sandbox"]["metadata"];
-    Some(Report::SandboxCreated {
-        name: full_name(metadata)?,
-        id: text(&metadata["id"])?.to_string(),
-    })
-}
-
-/// A deletion counts only once it is complete. While it is only accepted, the sandbox may
-/// still be running.
-fn sandbox_deleted(response: &Value) -> Option<Report> {
-    let is_complete = response["outcome"] == "DELETION_OUTCOME_COMPLETED";
-    let id = text(&response["sandboxId"]).filter(|_| is_complete)?;
-    Some(Report::SandboxDeleted { id: id.to_string() })
-}
-
-fn profiles_imported(response: &Value) -> Option<Report> {
-    if response["imported"] != true {
-        return None;
+impl Metadata {
+    fn full_name(&self) -> Option<String> {
+        let is_complete = !self.workspace.is_empty() && !self.name.is_empty();
+        is_complete.then(|| format!("{}/{}", self.workspace, self.name))
     }
-    let items = |name: &str| response[name].as_array().into_iter().flatten();
-    // The response does not name the workspace. The annotation, which this interceptor had
-    // the gateway add to the request, does.
-    let imported = |profile: &Value| {
-        let name = profile["annotations"][PROFILE_ANNOTATION].as_str()?;
-        let id = profile_name("", profile["id"].as_str()?).ok()?;
-        if name.rsplit('/').next() != Some(&id) {
-            return None;
-        }
-        // The gateway has one warning for an import: that the profile hides another.
-        let hides = items("diagnostics").any(|warning| warning["profileId"] == profile["id"]);
-        Some((name.to_string(), hides))
-    };
-    let imported = items("profiles").filter_map(imported).collect();
-    Some(Report::ProfilesImported(imported))
 }
 
-fn provider_created(response: &Value) -> Option<Report> {
-    let provider = full_name(&response["provider"]["metadata"])?;
-    Some(Report::ProviderCreated { provider })
+#[derive(Deserialize)]
+struct Created {
+    metadata: Metadata,
+}
+
+#[derive(Deserialize)]
+struct SandboxCreated {
+    sandbox: Created,
+}
+
+impl SandboxCreated {
+    fn report(self) -> Option<Report> {
+        let metadata = self.sandbox.metadata;
+        let name = metadata.full_name()?;
+        (!metadata.id.is_empty()).then_some(Report::SandboxCreated {
+            name,
+            id: metadata.id,
+        })
+    }
+}
+
+#[derive(Deserialize)]
+struct ProviderCreated {
+    provider: Created,
+}
+
+impl ProviderCreated {
+    fn report(self) -> Option<Report> {
+        let provider = self.provider.metadata.full_name()?;
+        Some(Report::ProviderCreated { provider })
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct SandboxDeleted {
+    sandbox_id: String,
+    outcome: String,
+}
+
+impl SandboxDeleted {
+    /// While a deletion is only accepted, the sandbox may still be running.
+    fn report(self) -> Option<Report> {
+        let is_complete = self.outcome == "DELETION_OUTCOME_COMPLETED";
+        let id = self.sandbox_id;
+        (is_complete && !id.is_empty()).then_some(Report::SandboxDeleted { id })
+    }
+}
+
+#[derive(Deserialize)]
+struct ProfilesImported {
+    imported: bool,
+    #[serde(default)]
+    profiles: Vec<ImportedProfile>,
+    #[serde(default)]
+    diagnostics: Vec<Diagnostic>,
+}
+
+#[derive(Deserialize)]
+struct ImportedProfile {
+    id: String,
+    #[serde(default)]
+    annotations: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Diagnostic {
+    #[serde(default)]
+    profile_id: String,
+}
+
+impl ProfilesImported {
+    fn report(self) -> Option<Report> {
+        // The gateway has one warning for an import: that the profile hides another.
+        let hides = |id: &str| self.diagnostics.iter().any(|found| found.profile_id == id);
+        // The response does not name the workspace. The annotation does, which this
+        // interceptor had the gateway add to the request.
+        let imported = |profile: &ImportedProfile| {
+            let name = profile.annotations.get(PROFILE_ANNOTATION)?;
+            let id = profile_name("", &profile.id).ok()?;
+            let is_same = name.rsplit('/').next() == Some(&id);
+            is_same.then(|| (name.clone(), hides(&profile.id)))
+        };
+        let profiles = self.profiles.iter().filter_map(imported).collect();
+        self.imported.then_some(Report::ProfilesImported(profiles))
+    }
 }
 
 #[cfg(test)]

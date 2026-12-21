@@ -65,12 +65,15 @@ fn was_released(history: &History, release_point: &str, release: &Release) -> bo
         .filter(approved)
         .filter_map(|entry| entry.basis.as_ref())
         // Looked at before the whole basis is read, which keeps this quick for a long history.
-        .filter(|basis| basis["event"] == "export_released")
+        .filter(|basis| {
+            basis
+                .get("event")
+                .is_some_and(|event| event == "export_released")
+        })
         .filter_map(Basis::read);
-    bases.any(|basis| match &basis.event {
-        Event::ExportReleased { export, digest, .. } => {
-            basis.node == release_point && *export == release.export && *digest == release.digest
-        }
-        _ => false,
+    bases.any(|basis| {
+        basis.node == release_point
+            && matches!(&basis.event, Event::ExportReleased { export, digest, .. }
+                if *export == release.export && *digest == release.digest)
     })
 }

@@ -61,9 +61,9 @@ fn recording_continues_where_the_ledger_stopped() {
     // The route is followed through the history: the writer's access to the secret was
     // ended since, and the last step was granted after it.
     let came_from =
-        |from: &str, to: &str, revision: usize| json!({"edge": [from, to], "revision": revision});
+        |from: &str, to: &str, revision: usize| json!({"edge": [from, to], "granted_at": revision});
     assert_eq!(
-        rejected["route"],
+        rejected["route_edges"],
         json!([
             came_from("customer-data", "writer", 1),
             came_from("writer", "docs", 3),
@@ -81,7 +81,7 @@ fn recording_continues_where_the_ledger_stopped() {
         told.contains("         docs → fresh-publisher  requested here"),
         "{told}"
     );
-    assert!(report(&on_ledger(&["explain", "5", "--json"], &ledger, ""))["route"].is_null());
+    assert!(report(&on_ledger(&["explain", "5", "--json"], &ledger, ""))["route_edges"].is_null());
     assert_eq!(
         rejected["change"],
         json!({"add": [["docs", "fresh-publisher"]]})
@@ -250,8 +250,8 @@ steps:
 ";
     on_ledger(&["record", "-", "--create"], &ledger, plan);
     let explained = report(&on_ledger(&["explain", "6", "--json"], &ledger, ""));
-    let revisions: Vec<_> = (explained["route"].as_array().unwrap().iter())
-        .map(|step| step["revision"].as_u64().unwrap())
+    let revisions: Vec<_> = (explained["route_edges"].as_array().unwrap().iter())
+        .map(|step| step["granted_at"].as_u64().unwrap())
         .collect();
     assert_eq!(revisions, [5, 3, 6]);
 }

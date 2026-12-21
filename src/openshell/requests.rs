@@ -1,11 +1,17 @@
-//! What the operations ask for that an OpenShell gateway is about to carry out. Each comes as
-//! its request in protobuf's JSON form, with the fields of OpenShell v0.1.12. A field that is
-//! not known is an error, since it could change what the others mean.
+//! What the operations ask for that an OpenShell gateway is about to carry out.
+//!
+//! Each comes as its request in protobuf's JSON form. The structures here name every field
+//! that a request of OpenShell v0.1.12 may have. One that begins with an underscore cannot
+//! change what a sandbox reaches and is not read. A field that is not named is an error, as
+//! it could change what the others mean.
 
 use super::events::{RecordedEndpoint, recorded_endpoints};
 use super::{Endpoint, Policy};
-use crate::error::{self, Result};
-use serde_json::{Map, Value};
+use crate::error::{self, Error, Result};
+use serde::Deserialize;
+use serde::de::{DeserializeOwned, IgnoredAny};
+use serde_json::Value;
+use std::collections::BTreeMap;
 
 /// What an operation asks for, as far as it concerns what sandboxes can reach.
 #[derive(Debug, PartialEq, Eq)]
@@ -18,521 +24,535 @@ pub enum Request {
         creating: bool,
         policy: Policy,
     },
-    /// Provider profiles to import, or one to replace: the name of each and where its
-    /// endpoints lead.
+    /// Provider profiles to import, or one to replace, by name.
     Profiles(Vec<(String, Vec<RecordedEndpoint>)>),
-    /// A provider to create, and the profile its type names.
+    /// A provider to create, and the name of the profile it is to have.
     Provider { provider: String, profile: String },
     /// Nothing that a sandbox could reach by it that it cannot reach already.
     NothingNew,
 }
 
-type Fields = Map<String, Value>;
-
-const CREATE_SANDBOX_FIELDS: [&str; 9] = [
-    "workspaceScope",
-    "spec",
-    "name",
-    "labels",
-    "annotations",
-    "awaitMainProcessAttachment",
-    "workloadTemplate",
-    "requestId",
-    "serviceExposures",
-];
-const SANDBOX_SPEC_FIELDS: [&str; 10] = [
-    "logLevel",
-    "environment",
-    "template",
-    "policy",
-    "providers",
-    "resourceRequirements",
-    "command",
-    "tty",
-    "providerAttachmentEpoch",
-    "restartPolicy",
-];
-/// What of a template is known to change nothing a sandbox can reach. A driver's own
-/// settings can mount storage that other sandboxes share.
-const SANDBOX_TEMPLATE_FIELDS: [&str; 3] = ["image", "resources", "userNamespaces"];
-const UPDATE_CONFIG_FIELDS: [&str; 11] = [
-    "workspaceScope",
-    "policy",
-    "settingKey",
-    "settingValue",
-    "deleteSetting",
-    "global",
-    "mergeOperations",
-    "expectedResourceVersion",
-    "annotations",
-    "sandbox",
-    "requestId",
-];
-const POLICY_FIELDS: [&str; 5] = [
-    "version",
-    "filesystem",
-    "landlock",
-    "process",
-    "networkPolicies",
-];
-const RULE_FIELDS: [&str; 3] = ["name", "endpoints", "binaries"];
-const ENDPOINT_FIELDS: [&str; 27] = [
-    "host",
-    "port",
-    "ports",
-    "allowedIps",
-    "protocol",
-    "tls",
-    "enforcement",
-    "access",
-    "rules",
-    "denyRules",
-    "allowEncodedSlash",
-    "persistedQueries",
-    "graphqlPersistedQueries",
-    "graphqlMaxBodyBytes",
-    "path",
-    "websocketCredentialRewrite",
-    "requestBodyCredentialRewrite",
-    "advisorProposed",
-    "credentialSigning",
-    "signingService",
-    "signingRegion",
-    "jsonRpcMaxBodyBytes",
-    "mcp",
-    "credentialBinding",
-    "allowUninspectedCredentials",
-    "providerCredentialed",
-    "tokenGrantOwner",
-];
-const ATTACH_PROVIDER_FIELDS: [&str; 5] = [
-    "workspaceScope",
-    "sandbox",
-    "provider",
-    "expectedResourceVersion",
-    "requestId",
-];
-const IMPORT_PROFILES_FIELDS: [&str; 3] = ["workspaceScope", "profiles", "requestId"];
-const UPDATE_PROFILE_FIELDS: [&str; 5] = [
-    "workspaceScope",
-    "profile",
-    "expectedResourceVersion",
-    "id",
-    "requestId",
-];
-const PROFILE_FIELDS: [&str; 14] = [
-    "id",
-    "displayName",
-    "description",
-    "category",
-    "credentials",
-    "endpoints",
-    "binaries",
-    "inferenceCapable",
-    "discovery",
-    "resourceVersion",
-    "annotations",
-    "source",
-    "scope",
-    "files",
-];
-/// A credential may also have a `tokenGrant`, which has the sandbox's supervisor call a
-/// service that no endpoint names.
-const PROFILE_CREDENTIAL_FIELDS: [&str; 10] = [
-    "name",
-    "description",
-    "envVars",
-    "required",
-    "authStyle",
-    "headerName",
-    "queryParam",
-    "refresh",
-    "pathTemplate",
-    "stablePlaceholder",
-];
-/// Limits for a profile, which is recorded before the gateway checks it.
-const MAX_PROFILE_PLACES: usize = 1_000;
-const MAX_HOST_LENGTH: usize = 253;
-/// The annotation that names the profile on every import. See `import_annotations`.
-pub(super) const PROFILE_ANNOTATION: &str = "piecemeal/profile";
-const PROVIDER_FIELDS: [&str; 6] = [
-    "metadata",
-    "type",
-    "credentials",
-    "config",
-    "credentialExpirationTimes",
-    "profileWorkspace",
-];
-/// Changes to a policy that add no endpoint. `addAllowRules` adds methods and paths to an
-/// endpoint the policy has.
-const MERGES_WITHOUT_NEW_ENDPOINTS: [&str; 5] = [
-    "removeEndpoint",
-    "removeRule",
-    "removeBinary",
-    "addDenyRules",
-    "addAllowRules",
-];
-
-fn known_fields<'a>(value: &'a Value, what: &str, known: &[&str]) -> Result<&'a Fields> {
-    let Some(fields) = value.as_object() else {
-        return error::unresolved(format!("{what} is not an object"));
+/// Reads an operation by the name of its gRPC method. Any error means that it is not known
+/// what the operation would do.
+pub fn read(method: &str, operation: &Value) -> Result<Request> {
+    let request = match method {
+        "CreateSandbox" => parse(operation).and_then(CreateSandbox::request),
+        "UpdateConfig" => parse(operation).and_then(UpdateConfig::request),
+        "AttachSandboxProvider" => parse(operation).and_then(AttachProvider::request),
+        "ImportProviderProfiles" => parse(operation).and_then(ImportProfiles::request),
+        "UpdateProviderProfiles" => parse(operation).and_then(UpdateProfile::request),
+        "CreateProvider" => parse(operation).and_then(CreateProvider::request),
+        _ => {
+            return error::unresolved(format!("{method} is not an operation this version decides"));
+        }
     };
-    match fields.keys().find(|name| !known.contains(&name.as_str())) {
-        Some(name) => error::unresolved(format!("{what} has the field {name}, which is not known")),
-        None => Ok(fields),
-    }
+    request.map_err(Error::unresolved)
 }
 
-/// A field, if it is there with another value than its default. Protobuf's JSON form may leave
-/// a default out, so both mean the same.
-fn given<'a>(fields: &'a Fields, name: &str) -> Option<&'a Value> {
-    let is_default = |value: &Value| match value {
+fn parse<T: DeserializeOwned>(operation: &Value) -> Result<T> {
+    let parsed = T::deserialize(operation);
+    parsed.map_err(|error| Error::unresolved(format!("the request is not understood: {error}")))
+}
+
+/// Whether a field has its default value. Protobuf's JSON form may leave such a field out.
+fn is_default(value: &Value) -> bool {
+    match value {
         Value::Null => true,
         Value::Bool(flag) => !flag,
         Value::Number(_) => false,
         Value::String(text) => text.is_empty(),
         Value::Array(items) => items.is_empty(),
         Value::Object(fields) => fields.is_empty(),
-    };
-    fields.get(name).filter(|value| !is_default(value))
-}
-
-fn text_field<'a>(fields: &'a Fields, name: &str, what: &str) -> Result<&'a str> {
-    match fields.get(name) {
-        None => Ok(""),
-        Some(Value::String(text)) => Ok(text),
-        Some(_) => error::unresolved(format!("{what} has a {name} that is not a string")),
     }
 }
 
-fn list_field<'a>(fields: &'a Fields, name: &str, what: &str) -> Result<&'a [Value]> {
-    match fields.get(name) {
-        None => Ok(&[]),
-        Some(Value::Array(items)) => Ok(items),
-        Some(_) => error::unresolved(format!("{what} has a {name} that is not a list")),
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct WorkspaceScope {
+    workspace: String,
+}
+
+impl WorkspaceScope {
+    fn name(&self) -> Result<&str> {
+        match self.workspace.as_str() {
+            "" => error::unresolved("the operation names no workspace"),
+            workspace => dns_label(workspace),
+        }
+    }
+
+    fn sandbox(&self, name: &str) -> Result<String> {
+        match name {
+            "" => {
+                error::unresolved("the operation names no sandbox, so the gateway would choose one")
+            }
+            name => Ok(format!("{}/{}", self.name()?, dns_label(name)?)),
+        }
+    }
+
+    /// The gateway accepts almost any name for a provider.
+    fn provider(&self, name: &str) -> Result<String> {
+        let is_allowed = |c: u8| c.is_ascii_alphanumeric() || b"-_.".contains(&c);
+        if name.is_empty() {
+            return error::unresolved(
+                "the operation names no provider, so the gateway would choose one",
+            );
+        }
+        match name.len() <= 253 && name.bytes().all(is_allowed) {
+            true => Ok(format!("{}/{name}", self.name()?)),
+            false => error::unresolved(format!(
+                "{name:?} is not a provider's name this version reads"
+            )),
+        }
     }
 }
 
-fn read_port(value: &Value) -> Result<u16> {
-    let whole = value.as_f64().filter(|port| port.fract() == 0.0);
-    match whole.filter(|port| (0.0..=65535.0).contains(port)) {
-        Some(port) => Ok(port as u16),
-        None => error::unresolved(format!("{value} is not a port")),
-    }
-}
-
-fn read_endpoint(value: &Value) -> Result<Endpoint> {
-    let fields = known_fields(value, "an endpoint", &ENDPOINT_FIELDS)?;
-    let mut ports = Vec::new();
-    for value in fields
-        .get("port")
-        .into_iter()
-        .chain(list_field(fields, "ports", "an endpoint")?)
-    {
-        ports.push(read_port(value)?);
-    }
-    ports.retain(|port| *port != 0);
-    ports.sort();
-    ports.dedup();
-    let host = text_field(fields, "host", "an endpoint")?.to_string();
-    if ports.is_empty() {
-        return error::unresolved(format!("the endpoint for {host:?} names no port"));
-    }
-    Ok(Endpoint {
-        host,
-        ports,
-        sets_allowed_ips: given(fields, "allowedIps").is_some(),
-    })
-}
-
-fn read_rule(value: &Value, endpoints: &mut Vec<Endpoint>) -> Result<()> {
-    let fields = known_fields(value, "a network rule", &RULE_FIELDS)?;
-    for value in list_field(fields, "endpoints", "a network rule")? {
-        endpoints.push(read_endpoint(value)?);
-    }
-    Ok(())
-}
-
-fn read_policy(value: &Value, endpoints: &mut Vec<Endpoint>) -> Result<()> {
-    // Other fields, such as those for middlewares, are refused: they are not in the list.
-    let fields = known_fields(value, "a policy", &POLICY_FIELDS)?;
-    match fields.get("networkPolicies") {
-        None => Ok(()),
-        Some(Value::Object(rules)) => rules
-            .values()
-            .try_for_each(|value| read_rule(value, endpoints)),
-        Some(_) => error::unresolved("networkPolicies is not a map of rules"),
-    }
-}
-
-/// Whether a name is one a gateway gives a workspace or a sandbox: a DNS label. It holds
-/// no `/` and no `:`, which the names of nodes use to tell workspaces and lifetimes apart.
-fn is_dns_label(name: &str) -> bool {
-    let plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
-    let inner = name.bytes().all(|c| plain(c) || c == b'-');
-    let ends = name.bytes().next().is_some_and(plain) && name.bytes().last().is_some_and(plain);
-    name.len() <= 63 && inner && ends
-}
-
+/// A name the gateway gives to a workspace or a sandbox: a DNS label. It holds no `/` and no
+/// `:`, which separate the parts of a node's name.
 fn dns_label(name: &str) -> Result<&str> {
-    match is_dns_label(name) {
+    let is_plain = |c: u8| c.is_ascii_lowercase() || c.is_ascii_digit();
+    let inner = name.bytes().all(|c| is_plain(c) || c == b'-');
+    let ends = [name.bytes().next(), name.bytes().last()];
+    let ends = ends.into_iter().all(|c| c.is_some_and(is_plain));
+    match name.len() <= 63 && inner && ends {
         true => Ok(name),
         false => error::unresolved(format!("{name:?} is not a name a gateway gives out")),
     }
 }
 
-fn workspace_name(operation: &Fields) -> Result<&str> {
-    let scope = operation.get("workspaceScope").unwrap_or(&Value::Null);
-    let scope = known_fields(scope, "the workspace scope", &["workspace"])?;
-    match text_field(scope, "workspace", "the workspace scope")? {
-        "" => error::unresolved("the operation names no workspace"),
-        workspace => dns_label(workspace),
-    }
-}
-
-/// A sandbox is named within its workspace.
-fn sandbox_name(operation: &Fields, field: &str) -> Result<String> {
-    let name = text_field(operation, field, "the operation")?;
-    if name.is_empty() {
-        return error::unresolved(
-            "the operation names no sandbox, so the gateway would choose one",
-        );
-    }
-    Ok(format!(
-        "{}/{}",
-        workspace_name(operation)?,
-        dns_label(name)?
-    ))
-}
-
-/// A provider is named within its workspace, by a name the gateway hardly limits.
-fn provider_name(workspace: &str, name: &str) -> Result<String> {
-    let plain = |c: u8| c.is_ascii_alphanumeric() || b"-_.".contains(&c);
-    match name.len() {
-        0 => error::unresolved("the operation names no provider, so the gateway would choose one"),
-        1..=253 if name.bytes().all(plain) => Ok(format!("{workspace}/{name}")),
-        _ => error::unresolved(format!(
-            "{name:?} is not a provider's name this version reads"
-        )),
-    }
-}
-
-/// The name of a profile: its id, which the gateway takes without regard to case, within
-/// its workspace or for the whole platform.
+/// The full name of a profile: `WORKSPACE/ID`, or `ID` for one of the platform, which has no
+/// workspace. The gateway ignores the case of an id and spaces around it.
 pub(super) fn profile_name(workspace: &str, id: &str) -> Result<String> {
     let id = id.trim().to_ascii_lowercase();
     let id = dns_label(&id)?;
     Ok(match workspace {
         "" => id.to_string(),
-        workspace => format!("{workspace}/{id}"),
+        workspace => format!("{}/{id}", dns_label(workspace)?),
     })
 }
 
-/// A profile's id and where its endpoints lead.
-fn read_profile(value: &Value) -> Result<(&str, Vec<RecordedEndpoint>)> {
-    let fields_of = known_fields(value, "a provider profile", &PROFILE_FIELDS)?;
-    for credential in list_field(fields_of, "credentials", "a provider profile")? {
-        known_fields(
-            credential,
-            "a profile's credential",
-            &PROFILE_CREDENTIAL_FIELDS,
-        )?;
-    }
-    let endpoints = list_field(fields_of, "endpoints", "a provider profile")?;
-    let endpoints = endpoints.iter().map(read_endpoint).collect::<Result<_>>()?;
-    let policy = Policy::from_endpoints(endpoints);
-    if policy
-        .endpoints
-        .iter()
-        .any(|endpoint| endpoint.sets_allowed_ips)
-    {
-        return error::unresolved(
-            "a provider profile sets allowed_ips, which lets a name be any address",
-        );
-    }
-    let places: usize = policy
-        .endpoints
-        .iter()
-        .map(|endpoint| endpoint.ports.len())
-        .sum();
-    let long = |endpoint: &Endpoint| endpoint.host.len() > MAX_HOST_LENGTH;
-    if places > MAX_PROFILE_PLACES || policy.endpoints.iter().any(long) {
-        return error::unresolved(format!(
-            "a provider profile names more than {MAX_PROFILE_PLACES} places, or a host longer than \
-             {MAX_HOST_LENGTH} bytes"
-        ));
-    }
-    let id = text_field(fields_of, "id", "a provider profile")?;
-    Ok((id, recorded_endpoints(&policy)))
+// Policies
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct SandboxPolicy {
+    network_policies: BTreeMap<String, Rule>,
+    _version: IgnoredAny,
+    _filesystem: IgnoredAny,
+    _landlock: IgnoredAny,
+    _process: IgnoredAny,
 }
 
-fn read_import_profiles(value: &Value) -> Result<Request> {
-    let operation = known_fields(value, "ImportProviderProfiles", &IMPORT_PROFILES_FIELDS)?;
-    let items = list_field(operation, "profiles", "the operation")?;
-    let profiles = read_profiles(operation, items)?;
-    // Without the annotation the gateway's report would not say which profile it is about.
-    for ((name, _), item) in profiles.iter().zip(items) {
-        if item["profile"]["annotations"][PROFILE_ANNOTATION] != name.as_str() {
-            return error::unresolved(format!(
-                "the import of {name} lacks its annotation, which this interceptor adds in the \
-                 modify_operation phase. Give the gateway the registration that serve prints"
-            ));
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct Rule {
+    endpoints: Vec<EndpointField>,
+    _name: IgnoredAny,
+    // A rule applies only to these programs. It is counted for the whole sandbox.
+    _binaries: IgnoredAny,
+}
+
+/// The fields that are not read limit what may be sent to the endpoint. See `Policy`.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct EndpointField {
+    host: String,
+    port: Port,
+    ports: Vec<Port>,
+    allowed_ips: Vec<IgnoredAny>,
+    _protocol: IgnoredAny,
+    _tls: IgnoredAny,
+    _enforcement: IgnoredAny,
+    _access: IgnoredAny,
+    _rules: IgnoredAny,
+    _deny_rules: IgnoredAny,
+    _allow_encoded_slash: IgnoredAny,
+    _persisted_queries: IgnoredAny,
+    _graphql_persisted_queries: IgnoredAny,
+    _graphql_max_body_bytes: IgnoredAny,
+    _path: IgnoredAny,
+    _websocket_credential_rewrite: IgnoredAny,
+    _request_body_credential_rewrite: IgnoredAny,
+    _advisor_proposed: IgnoredAny,
+    _credential_signing: IgnoredAny,
+    _signing_service: IgnoredAny,
+    _signing_region: IgnoredAny,
+    _json_rpc_max_body_bytes: IgnoredAny,
+    _mcp: IgnoredAny,
+    _credential_binding: IgnoredAny,
+    _allow_uninspected_credentials: IgnoredAny,
+    _provider_credentialed: IgnoredAny,
+    _token_grant_owner: IgnoredAny,
+}
+
+/// Protobuf's JSON form has every number as a float.
+#[derive(Clone, Copy, Default, Deserialize)]
+#[serde(try_from = "f64")]
+struct Port(u16);
+
+impl TryFrom<f64> for Port {
+    type Error = String;
+
+    fn try_from(number: f64) -> std::result::Result<Self, String> {
+        let is_port = number.fract() == 0.0 && (0.0..=f64::from(u16::MAX)).contains(&number);
+        match is_port {
+            true => Ok(Self(number as u16)),
+            false => Err(format!("{number} is not a port")),
         }
     }
-    Ok(Request::Profiles(profiles))
 }
 
-fn read_update_profile(value: &Value) -> Result<Request> {
-    let operation = known_fields(value, "UpdateProviderProfiles", &UPDATE_PROFILE_FIELDS)?;
-    read_profiles(operation, operation.get("profile")).map(Request::Profiles)
+fn read_endpoints(fields: Vec<EndpointField>) -> Result<Vec<Endpoint>> {
+    let endpoint = |field: EndpointField| {
+        let ports = [field.port].into_iter().chain(field.ports);
+        let sets_allowed_ips = !field.allowed_ips.is_empty();
+        Endpoint::new(field.host, ports.map(|Port(port)| port), sets_allowed_ips)
+    };
+    fields.into_iter().map(endpoint).collect()
 }
 
-fn read_profiles<'a>(
-    operation: &Fields,
-    items: impl IntoIterator<Item = &'a Value>,
-) -> Result<Vec<(String, Vec<RecordedEndpoint>)>> {
-    // No workspace means the platform.
-    let workspace = match given(operation, "workspaceScope") {
-        Some(_) => workspace_name(operation)?,
-        None => "",
-    };
-    let read = |item| {
-        let item = known_fields(item, "a profile to import", &["profile", "source"])?;
-        let (id, endpoints) = read_profile(item.get("profile").unwrap_or(&Value::Null))?;
-        Ok((profile_name(workspace, id)?, endpoints))
-    };
-    items.into_iter().map(read).collect()
+impl SandboxPolicy {
+    fn endpoints(self) -> Result<Vec<Endpoint>> {
+        let rules = self.network_policies.into_values();
+        read_endpoints(rules.flat_map(|rule| rule.endpoints).collect())
+    }
+}
+
+// Sandboxes
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct CreateSandbox {
+    workspace_scope: WorkspaceScope,
+    name: String,
+    spec: SandboxSpec,
+    workload_template: Value,
+    service_exposures: Value,
+    _labels: IgnoredAny,
+    _annotations: IgnoredAny,
+    _await_main_process_attachment: IgnoredAny,
+    _request_id: IgnoredAny,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct SandboxSpec {
+    policy: Option<SandboxPolicy>,
+    providers: Vec<String>,
+    _template: SandboxTemplate,
+    _log_level: IgnoredAny,
+    _environment: IgnoredAny,
+    _resource_requirements: IgnoredAny,
+    _command: IgnoredAny,
+    _tty: IgnoredAny,
+    _provider_attachment_epoch: IgnoredAny,
+    _restart_policy: IgnoredAny,
+}
+
+/// Other fields of a template are refused. A driver's own settings, for one, can mount
+/// storage that another sandbox has too.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct SandboxTemplate {
+    _image: IgnoredAny,
+    _resources: IgnoredAny,
+    _user_namespaces: IgnoredAny,
+}
+
+impl CreateSandbox {
+    fn request(self) -> Result<Request> {
+        let sandbox_name = self.workspace_scope.sandbox(&self.name)?;
+        if !is_default(&self.workload_template) {
+            return error::unresolved("a workload template can bring a policy of its own");
+        }
+        if !is_default(&self.service_exposures) {
+            return error::unresolved(
+                "an exposed service answers callers the policy does not name",
+            );
+        }
+        let Some(policy) = self.spec.policy else {
+            return error::unresolved(
+                "name a policy with --policy. A sandbox created without one takes its policy from \
+                 its image later, which nobody decides",
+            );
+        };
+        let mut policy = Policy::from_endpoints(policy.endpoints()?);
+        let providers = self.spec.providers.iter();
+        let providers = providers.map(|name| self.workspace_scope.provider(name));
+        policy.providers = providers.collect::<Result<_>>()?;
+        policy.providers.sort();
+        policy.providers.dedup();
+        Ok(Request::Access {
+            sandbox_name,
+            creating: true,
+            policy,
+        })
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct UpdateConfig {
+    workspace_scope: WorkspaceScope,
+    sandbox: String,
+    policy: SandboxPolicy,
+    merge_operations: Vec<MergeOperation>,
+    global: Value,
+    setting_key: Value,
+    setting_value: Value,
+    delete_setting: Value,
+    _expected_resource_version: IgnoredAny,
+    _annotations: IgnoredAny,
+    _request_id: IgnoredAny,
+}
+
+/// A change to a part of a policy. Only `AddRule` can add an endpoint: `AddAllowRules` adds
+/// methods and paths to one that the policy has.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum MergeOperation {
+    AddRule(AddRule),
+    AddDenyRules(IgnoredAny),
+    AddAllowRules(IgnoredAny),
+    RemoveEndpoint(IgnoredAny),
+    RemoveRule(IgnoredAny),
+    RemoveBinary(IgnoredAny),
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct AddRule {
+    rule: Rule,
+    _rule_name: IgnoredAny,
+}
+
+impl UpdateConfig {
+    fn request(self) -> Result<Request> {
+        if !is_default(&self.global) {
+            return error::unresolved("a global policy replaces every sandbox's own");
+        }
+        let settings = [&self.setting_key, &self.setting_value, &self.delete_setting];
+        if !settings.into_iter().all(is_default) {
+            return error::unresolved("a setting can change how policies are approved");
+        }
+        let sandbox_name = self.workspace_scope.sandbox(&self.sandbox)?;
+        let mut endpoints = self.policy.endpoints()?;
+        for operation in self.merge_operations {
+            match operation {
+                MergeOperation::AddRule(added) => {
+                    endpoints.extend(read_endpoints(added.rule.endpoints)?);
+                }
+                MergeOperation::AddDenyRules(_)
+                | MergeOperation::AddAllowRules(_)
+                | MergeOperation::RemoveEndpoint(_)
+                | MergeOperation::RemoveRule(_)
+                | MergeOperation::RemoveBinary(_) => {}
+            }
+        }
+        match endpoints.is_empty() {
+            true => Ok(Request::NothingNew),
+            false => Ok(Request::Access {
+                sandbox_name,
+                creating: false,
+                policy: Policy::from_endpoints(endpoints),
+            }),
+        }
+    }
+}
+
+// Providers
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct AttachProvider {
+    workspace_scope: WorkspaceScope,
+    sandbox: String,
+    provider: String,
+    _expected_resource_version: IgnoredAny,
+    _request_id: IgnoredAny,
+}
+
+impl AttachProvider {
+    fn request(self) -> Result<Request> {
+        let mut policy = Policy::from_endpoints(Vec::new());
+        policy.providers = vec![self.workspace_scope.provider(&self.provider)?];
+        Ok(Request::Access {
+            sandbox_name: self.workspace_scope.sandbox(&self.sandbox)?,
+            creating: false,
+            policy,
+        })
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct CreateProvider {
+    workspace_scope: WorkspaceScope,
+    provider: Provider,
+    _request_id: IgnoredAny,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct Provider {
+    metadata: ProviderMetadata,
+    /// The id of the provider's profile.
+    r#type: String,
+    /// Where the profile is from. Empty for the platform.
+    profile_workspace: String,
+    _credentials: IgnoredAny,
+    _config: IgnoredAny,
+    _credential_expiration_times: IgnoredAny,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default)]
+struct ProviderMetadata {
+    name: String,
+}
+
+impl CreateProvider {
+    fn request(self) -> Result<Request> {
+        let workspace = self.workspace_scope.name()?;
+        let provider = &self.provider;
+        if !["", workspace].contains(&provider.profile_workspace.as_str()) {
+            return error::unresolved("the provider's profile is of another workspace");
+        }
+        Ok(Request::Provider {
+            provider: self.workspace_scope.provider(&provider.metadata.name)?,
+            profile: profile_name(&provider.profile_workspace, &provider.r#type)?,
+        })
+    }
+}
+
+// Provider profiles
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct ImportProfiles {
+    workspace_scope: WorkspaceScope,
+    profiles: Vec<ProfileItem>,
+    _request_id: IgnoredAny,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct UpdateProfile {
+    workspace_scope: WorkspaceScope,
+    profile: ProfileItem,
+    _id: IgnoredAny,
+    _expected_resource_version: IgnoredAny,
+    _request_id: IgnoredAny,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct ProfileItem {
+    profile: Profile,
+    _source: IgnoredAny,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct Profile {
+    id: String,
+    endpoints: Vec<EndpointField>,
+    annotations: BTreeMap<String, String>,
+    _credentials: Vec<ProfileCredential>,
+    _display_name: IgnoredAny,
+    _description: IgnoredAny,
+    _category: IgnoredAny,
+    _binaries: IgnoredAny,
+    _inference_capable: IgnoredAny,
+    _discovery: IgnoredAny,
+    _resource_version: IgnoredAny,
+    _source: IgnoredAny,
+    _scope: IgnoredAny,
+    _files: IgnoredAny,
+}
+
+/// A credential may also have a `tokenGrant`. It is refused, since it has the sandbox's
+/// supervisor call a service that no endpoint names.
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct ProfileCredential {
+    _name: IgnoredAny,
+    _description: IgnoredAny,
+    _env_vars: IgnoredAny,
+    _required: IgnoredAny,
+    _auth_style: IgnoredAny,
+    _header_name: IgnoredAny,
+    _query_param: IgnoredAny,
+    _refresh: IgnoredAny,
+    _path_template: IgnoredAny,
+    _stable_placeholder: IgnoredAny,
+}
+
+/// A profile is recorded before the gateway checks how large it is.
+const MAX_PROFILE_PLACES: usize = 1_000;
+
+impl Profile {
+    fn recorded_endpoints(self) -> Result<Vec<RecordedEndpoint>> {
+        let endpoints = read_endpoints(self.endpoints)?;
+        if endpoints.iter().any(|endpoint| endpoint.sets_allowed_ips) {
+            return error::unresolved(
+                "a provider profile sets allowed_ips, which lets a name be any address",
+            );
+        }
+        let places: usize = endpoints.iter().map(|endpoint| endpoint.ports.len()).sum();
+        if places > MAX_PROFILE_PLACES {
+            return error::unresolved(format!(
+                "a provider profile names more than {MAX_PROFILE_PLACES} places"
+            ));
+        }
+        Ok(recorded_endpoints(&Policy::from_endpoints(endpoints)))
+    }
+}
+
+/// The annotation that names the profile on every import. See `import_annotations`.
+pub(super) const PROFILE_ANNOTATION: &str = "piecemeal/profile";
+
+impl ImportProfiles {
+    fn request(self) -> Result<Request> {
+        let mut profiles = Vec::new();
+        for item in self.profiles {
+            let name = profile_name(&self.workspace_scope.workspace, &item.profile.id)?;
+            // Without it the gateway's report would not say which profile it is about.
+            if item.profile.annotations.get(PROFILE_ANNOTATION) != Some(&name) {
+                return error::unresolved(format!(
+                    "the import of {name} lacks its annotation, which this interceptor adds in \
+                     the modify_operation phase. Give the gateway the registration that serve \
+                     prints"
+                ));
+            }
+            profiles.push((name, item.profile.recorded_endpoints()?));
+        }
+        Ok(Request::Profiles(profiles))
+    }
+}
+
+impl UpdateProfile {
+    fn request(self) -> Result<Request> {
+        let profile = self.profile.profile;
+        let name = profile_name(&self.workspace_scope.workspace, &profile.id)?;
+        Ok(Request::Profiles(vec![(
+            name,
+            profile.recorded_endpoints()?,
+        )]))
+    }
 }
 
 /// The annotations each profile of an import is to have: its own, and one with its full name.
 /// The gateway keeps annotations and includes them in its report, which does not name the
 /// workspace otherwise. None for an import that cannot be read, which is refused later.
 pub fn import_annotations(operation: &Value) -> Option<Vec<Value>> {
-    let items = operation["profiles"].as_array()?;
-    let named = read_profiles(operation.as_object()?, items).ok()?;
-    let annotated = named.into_iter().zip(items).map(|((name, _), item)| {
-        let given = item["profile"]["annotations"].as_object();
-        let mut annotations = given.cloned().unwrap_or_default();
-        annotations.insert(PROFILE_ANNOTATION.to_string(), name.into());
-        Value::Object(annotations)
+    let import: ImportProfiles = parse(operation).ok()?;
+    let annotations = import.profiles.into_iter().map(|item| {
+        let name = profile_name(&import.workspace_scope.workspace, &item.profile.id).ok()?;
+        let mut annotations = item.profile.annotations;
+        annotations.insert(PROFILE_ANNOTATION.to_string(), name);
+        serde_json::to_value(annotations).ok()
     });
-    Some(annotated.collect())
-}
-
-fn read_create_provider(value: &Value) -> Result<Request> {
-    let known = ["workspaceScope", "provider", "requestId"];
-    let operation = known_fields(value, "CreateProvider", &known)?;
-    let workspace = workspace_name(operation)?;
-    let created = operation.get("provider").unwrap_or(&Value::Null);
-    let created = known_fields(created, "the provider", &PROVIDER_FIELDS)?;
-    let name = created
-        .get("metadata")
-        .and_then(|metadata| metadata["name"].as_str());
-    let scope = text_field(created, "profileWorkspace", "the provider")?;
-    if !["", workspace].contains(&scope) {
-        return error::unresolved("the provider's profile is of another workspace");
-    }
-    Ok(Request::Provider {
-        provider: provider_name(workspace, name.unwrap_or_default())?,
-        profile: profile_name(scope, text_field(created, "type", "the provider")?)?,
-    })
-}
-
-fn read_attach_provider(value: &Value) -> Result<Request> {
-    let operation = known_fields(value, "AttachSandboxProvider", &ATTACH_PROVIDER_FIELDS)?;
-    let name = text_field(operation, "provider", "the operation")?;
-    let mut policy = Policy::from_endpoints(Vec::new());
-    policy.providers = vec![provider_name(workspace_name(operation)?, name)?];
-    Ok(Request::Access {
-        sandbox_name: sandbox_name(operation, "sandbox")?,
-        creating: false,
-        policy,
-    })
-}
-
-fn read_create_sandbox(value: &Value) -> Result<Request> {
-    let operation = known_fields(value, "CreateSandbox", &CREATE_SANDBOX_FIELDS)?;
-    let sandbox_name = sandbox_name(operation, "name")?;
-    if given(operation, "workloadTemplate").is_some() {
-        return error::unresolved("a workload template can bring a policy of its own");
-    }
-    if given(operation, "serviceExposures").is_some() {
-        return error::unresolved("an exposed service answers callers the policy does not name");
-    }
-    let spec = operation.get("spec").unwrap_or(&Value::Null);
-    let spec = known_fields(spec, "the sandbox spec", &SANDBOX_SPEC_FIELDS)?;
-    if let Some(template) = spec.get("template") {
-        known_fields(template, "the sandbox template", &SANDBOX_TEMPLATE_FIELDS)?;
-    }
-    let Some(policy_field) = spec.get("policy") else {
-        return error::unresolved(
-            "name a policy with --policy. A sandbox created without one takes its policy from its \
-             image later, which nobody decides",
-        );
-    };
-    let mut endpoints = Vec::new();
-    read_policy(policy_field, &mut endpoints)?;
-    let mut policy = Policy::from_endpoints(endpoints);
-    for name in list_field(spec, "providers", "the sandbox spec")? {
-        let name = name.as_str().unwrap_or_default();
-        policy
-            .providers
-            .push(provider_name(workspace_name(operation)?, name)?);
-    }
-    policy.providers.sort();
-    policy.providers.dedup();
-    Ok(Request::Access {
-        sandbox_name,
-        creating: true,
-        policy,
-    })
-}
-
-fn read_update_config(value: &Value) -> Result<Request> {
-    let operation = known_fields(value, "UpdateConfig", &UPDATE_CONFIG_FIELDS)?;
-    if given(operation, "global").is_some() {
-        return error::unresolved("a global policy replaces every sandbox's own");
-    }
-    let setting = ["settingKey", "settingValue", "deleteSetting"];
-    if setting.iter().any(|name| given(operation, name).is_some()) {
-        return error::unresolved("a setting can change how policies are approved");
-    }
-    let sandbox_name = sandbox_name(operation, "sandbox")?;
-    let mut endpoints = Vec::new();
-    if let Some(policy_field) = operation.get("policy") {
-        read_policy(policy_field, &mut endpoints)?;
-    }
-    for merge in list_field(operation, "mergeOperations", "UpdateConfig")? {
-        let merge = merge.as_object().filter(|merge| merge.len() == 1);
-        match merge.and_then(|merge| merge.iter().next()) {
-            Some((kind, added)) if kind == "addRule" => {
-                let added = known_fields(added, "addRule", &["ruleName", "rule"])?;
-                read_rule(added.get("rule").unwrap_or(&Value::Null), &mut endpoints)?;
-            }
-            Some((kind, _)) if MERGES_WITHOUT_NEW_ENDPOINTS.contains(&kind.as_str()) => {}
-            _ => return error::unresolved("a merge operation is of a kind that is not known"),
-        }
-    }
-    if endpoints.is_empty() {
-        return Ok(Request::NothingNew);
-    }
-    Ok(Request::Access {
-        sandbox_name,
-        creating: false,
-        policy: Policy::from_endpoints(endpoints),
-    })
-}
-
-pub fn read(method: &str, operation: &Value) -> Result<Request> {
-    match method {
-        "CreateSandbox" => read_create_sandbox(operation),
-        "UpdateConfig" => read_update_config(operation),
-        "AttachSandboxProvider" => read_attach_provider(operation),
-        "ImportProviderProfiles" => read_import_profiles(operation),
-        "UpdateProviderProfiles" => read_update_profile(operation),
-        "CreateProvider" => read_create_provider(operation),
-        _ => error::unresolved(format!("{method} is not an operation this version decides")),
-    }
+    annotations.collect()
 }
 
 #[cfg(test)]

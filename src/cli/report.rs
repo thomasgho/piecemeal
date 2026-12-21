@@ -1,7 +1,8 @@
 use piecemeal::decider::UNSAFE_FLOW;
-use piecemeal::ledger::History;
+use piecemeal::ledger::{Entry, History};
 use piecemeal::openshell::Basis;
 use piecemeal::{Change, Decision, Edge, Outcome, PROTOCOL};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -20,13 +21,27 @@ fn decision_text(step: usize, decision: &Decision) -> String {
     }
 }
 
-fn decision_json(decision: &Decision) -> Value {
-    match decision {
-        Decision::Approve(newly_exposed) => {
-            json!({"decision": "approve", "newly_exposed": newly_exposed})
-        }
-        Decision::Reject(route) => {
-            json!({"decision": "reject", "code": UNSAFE_FLOW, "route": route})
+/// A decision, as `--json` prints it.
+#[derive(Serialize)]
+#[serde(tag = "decision", rename_all = "snake_case")]
+enum DecisionJson<'a> {
+    Approve {
+        newly_exposed: &'a [String],
+    },
+    Reject {
+        code: &'static str,
+        route: &'a [String],
+    },
+}
+
+impl<'a> From<&'a Decision> for DecisionJson<'a> {
+    fn from(decision: &'a Decision) -> Self {
+        match decision {
+            Decision::Approve(newly_exposed) => Self::Approve { newly_exposed },
+            Decision::Reject(route) => Self::Reject {
+                code: UNSAFE_FLOW,
+                route,
+            },
         }
     }
 }
@@ -54,15 +69,24 @@ pub(super) fn steps_json(
     head: Option<&str>,
     decisions: &[Decision],
 ) -> String {
-    let steps: Vec<_> = decisions.iter().map(decision_json).collect();
-    let mut report = json!({"version": 1, "protocol": PROTOCOL, "steps": steps});
-    if let Some(baseline) = baseline {
-        report["baseline"] = json!(baseline);
+    #[derive(Serialize)]
+    struct Report<'a> {
+        version: u32,
+        protocol: &'static str,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        baseline: Option<usize>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        head: Option<&'a str>,
+        steps: Vec<DecisionJson<'a>>,
     }
-    if let Some(head) = head {
-        report["head"] = json!(head);
-    }
-    report.to_string()
+    json!(Report {
+        version: 1,
+        protocol: PROTOCOL,
+        baseline,
+        head,
+        steps: decisions.iter().map(DecisionJson::from).collect(),
+    })
+    .to_string()
 }
 
 pub(super) fn status_text(file: &Path, history: &History, outcome: &Outcome) -> String {
@@ -120,8 +144,7 @@ fn route_text(revision: usize, route: &[(Edge, usize)]) -> Vec<String> {
     route.iter().enumerate().map(step).collect()
 }
 
-pub(super) fn entry_text(revision: usize, file: &Path, history: &History) -> String {
-    let entry = &history.entries[revision - 1];
+pub(super) fn entry_text(revision: usize, entry: &Entry, file: &Path, history: &History) -> String {
     let (verb, changed) = match &entry.change {
         Change::Add(changed) => ("add", changed),
         Change::Remove(changed) => ("remove", changed),
@@ -143,18 +166,34 @@ pub(super) fn entry_text(revision: usize, file: &Path, history: &History) -> Str
     lines.join("\n")
 }
 
-pub(super) fn entry_json(revision: usize, history: &History) -> String {
-    let entry = &history.entries[revision - 1];
-    let mut report = decision_json(&entry.decision);
-    if let Some(route) = history.route_with_revisions(revision) {
-        let step = |(edge, granted): &(Edge, usize)| json!({"edge": edge, "revision": granted});
-        report["route"] = route.iter().map(step).collect();
+pub(super) fn entry_json(revision: usize, entry: &Entry, history: &History) -> String {
+    #[derive(Serialize)]
+    struct RouteEdge {
+        edge: Edge,
+        granted_at: usize,
     }
-    report["version"] = json!(1);
-    report["revision"] = json!(revision);
-    report["change"] = json!(entry.change);
-    if let Some(basis) = &entry.basis {
-        report["basis"] = basis.clone();
+
+    #[derive(Serialize)]
+    struct Report<'a> {
+        version: u32,
+        revision: usize,
+        change: &'a Change,
+        #[serde(flatten)]
+        decision: DecisionJson<'a>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        route_edges: Option<Vec<RouteEdge>>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        basis: Option<&'a Value>,
     }
-    report.to_string()
+    let edge = |(edge, granted_at)| RouteEdge { edge, granted_at };
+    let route = history.route_with_revisions(revision);
+    json!(Report {
+        version: 1,
+        revision,
+        change: &entry.change,
+        decision: DecisionJson::from(&entry.decision),
+        route_edges: route.map(|route| route.into_iter().map(edge).collect()),
+        basis: entry.basis.as_ref(),
+    })
+    .to_string()
 }

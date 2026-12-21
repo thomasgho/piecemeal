@@ -5,10 +5,9 @@
 use crate::error::{self, Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -57,7 +56,7 @@ impl Manifest {
 
     /// The export's name, which follows from its digest.
     pub fn id(&self) -> String {
-        format!("exp_{}", &sha256(self.text().as_bytes())[..12])
+        format!("exp_{:.12}", sha256(self.text().as_bytes()))
     }
 }
 
@@ -127,19 +126,17 @@ fn is_object_id(text: &str) -> bool {
 /// Writes a file whole or not at all, replacing one that is there.
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
-    let unfinished = parent.join(format!(".unfinished-{}", std::process::id()));
-    let written = fs::create_dir_all(parent).and_then(|()| {
-        let mut file = fs::File::create(&unfinished)?;
+    let write = || {
+        fs::create_dir_all(parent)?;
+        let read_only = fs::Permissions::from_mode(0o444);
+        let mut builder = tempfile::Builder::new();
+        let mut file = builder.permissions(read_only).tempfile_in(parent)?;
         file.write_all(bytes)?;
-        file.set_permissions(fs::Permissions::from_mode(0o444))?;
-        file.sync_all()?;
-        fs::rename(&unfinished, path)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
         fs::File::open(parent)?.sync_all()
-    });
-    written.map_err(|error| {
-        let _ = fs::remove_file(&unfinished);
-        Error::ledger(format!("{}: {error}", path.display()))
-    })
+    };
+    write().map_err(|error: io::Error| Error::ledger(error).context(path.display()))
 }
 
 /// Copies the files of a commit into a new export under `exports` and writes its
@@ -157,12 +154,11 @@ pub fn prepare(
     if paths.is_empty() {
         return error::invalid("an export holds at least one file");
     }
-    let failed = |error: std::io::Error| Error::ledger(format!("{}: {error}", exports.display()));
+    let failed = |error: io::Error| Error::ledger(format!("{}: {error}", exports.display()));
     fs::create_dir_all(exports).map_err(failed)?;
     // The repository is copied first, so that what is read is one state of it. The copy is
     // made as from another machine, which has git check every object against its name.
-    let copy = exports.join(format!(".fetch-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&copy);
+    let copy = tempfile::tempdir_in(exports).map_err(failed)?;
     let cloning = [
         "clone",
         "--quiet",
@@ -173,10 +169,9 @@ pub fn prepare(
         repository,
     ];
     let mut cloning: Vec<&OsStr> = cloning.iter().map(OsStr::new).collect();
-    cloning.push(copy.as_os_str());
-    let read = git(&cloning).and_then(|_| read_files(&copy, store, repository, commit, paths));
-    let _ = fs::remove_dir_all(&copy);
-    let (manifest, contents) = read?;
+    cloning.push(copy.path().as_os_str());
+    git(&cloning)?;
+    let (manifest, contents) = read_files(copy.path(), store, repository, commit, paths)?;
     let directory = exports.join(manifest.id());
     if directory.join(MANIFEST).exists() {
         let there = inspect(exports, &manifest.id())?;
@@ -273,63 +268,12 @@ fn is_alphanumeric(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|c| c.is_ascii_alphanumeric())
 }
 
-/// The regular files under a directory, by their paths in it. None if there is anything else
-/// but directories, such as a link, which would serve what is somewhere else.
-fn list_regular_files(directory: &Path) -> std::io::Result<Option<BTreeSet<PathBuf>>> {
-    let (mut found, mut open) = (BTreeSet::new(), vec![PathBuf::new()]);
-    while let Some(inner) = open.pop() {
-        // Joined with nothing, the path would end in a slash and follow a link.
-        let here = match inner.as_os_str().is_empty() {
-            true => directory.to_path_buf(),
-            false => directory.join(&inner),
-        };
-        if !fs::symlink_metadata(&here)?.is_dir() {
-            return Ok(None);
-        }
-        for entry in fs::read_dir(&here)? {
-            let entry = entry?;
-            let (kind, path) = (entry.file_type()?, inner.join(entry.file_name()));
-            match (kind.is_dir(), kind.is_file()) {
-                (true, _) => open.push(path),
-                (_, true) => _ = found.insert(path),
-                _ => return Ok(None),
-            }
-        }
-    }
-    Ok(Some(found))
-}
-
-/// Whether a directory holds the files of an export and nothing else.
-fn holds_exactly(directory: &Path, manifest: &Manifest) -> bool {
-    let listed: BTreeSet<PathBuf> = manifest
-        .files
-        .iter()
-        .map(|file| file.path.clone().into())
-        .collect();
-    let same = |file: &File| {
-        let there = fs::read(directory.join(&file.path));
-        there.is_ok_and(|bytes| sha256(&bytes) == file.sha256)
-    };
-    matches!(list_regular_files(directory), Ok(Some(found)) if found == listed)
-        && manifest.files.iter().all(same)
-}
-
-/// Removes whatever is at a path, and not what a link there leads to.
-fn remove_any(path: &Path) -> std::io::Result<()> {
-    match fs::symlink_metadata(path) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error),
-        Ok(there) if there.is_dir() => fs::remove_dir_all(path),
-        Ok(_) => fs::remove_file(path),
-    }
-}
-
 /// Fails if files could not be put in the directory that serves a sink, before a release is
 /// recorded: one that is a link leads out of its sink's place, and one on another file system
 /// than the directory it is in cannot be changed in one step.
 pub fn check_served(directory: &Path) -> Result<()> {
     let found = match fs::symlink_metadata(directory) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
         found => found.map_err(Error::ledger)?,
     };
     if !found.is_dir() {
@@ -344,51 +288,45 @@ pub fn check_served(directory: &Path) -> Result<()> {
     }
 }
 
-/// Puts the files of the export with a digest where what was released is served from,
-/// under its name. What is served is the bytes that were checked and nothing else: they are
-/// laid out beside that directory first, and take the place of whatever was there.
+/// Puts the files of a reviewed export in the directory that serves a sink, under the export's
+/// id. Whatever is there under that id is replaced, so that nothing else is served.
 ///
-/// One caller at a time. If it is cut short nothing or the old files may be served until it
-/// runs again.
-pub fn publish(exports: &Path, id: &str, digest: &str, released: &Path) -> Result<()> {
+/// The files are checked and laid out beside the served directory first. If this is cut short
+/// the old files are served, or none, until it runs again.
+pub fn publish(exports: &Path, id: &str, digest: &str, served: &Path) -> Result<()> {
     let manifest = inspect(exports, id)?;
     if manifest.digest() != digest {
         return error::invalid(format!("{digest} is not the digest of {id}"));
     }
-    let directory = released.join(id);
-    let failed = |error: std::io::Error| Error::ledger(format!("{}: {error}", directory.display()));
-    let synced = || fs::File::open(released)?.sync_all();
-    let beside = released.parent().unwrap_or(released);
-    let (ready, replaced) = (beside.join(".ready"), beside.join(".replaced"));
-    // What an earlier run left, before anything else.
-    remove_any(&ready)
-        .and_then(|()| remove_any(&replaced))
-        .map_err(failed)?;
-    if holds_exactly(&directory, &manifest) {
-        return synced().map_err(failed);
+    let directory = served.join(id);
+    let failed = |error: io::Error| Error::ledger(error).context(directory.display());
+    fs::create_dir_all(served).map_err(failed)?;
+    let beside = served.parent().unwrap_or(served);
+    // Removed with everything in it at the end.
+    let staging = tempfile::tempdir_in(beside).map_err(failed)?;
+    let (new, old) = (staging.path().join("new"), staging.path().join("old"));
+    for file in &manifest.files {
+        let bytes = read_unchanged(exports, id, file)?;
+        write_atomically(&new.join(&file.path), &bytes)?;
     }
-    fs::create_dir_all(released).map_err(failed)?;
-    for listed in &manifest.files {
-        let content = read_unchanged(exports, id, listed)?;
-        write_atomically(&ready.join(&listed.path), &content)?;
-    }
-    let aside = match fs::rename(&directory, &replaced) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        moved => moved,
+    let swap = || {
+        match fs::rename(&directory, &old) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(error),
+            _ => {}
+        }
+        fs::rename(&new, &directory)?;
+        fs::File::open(served)?.sync_all()
     };
-    aside
-        .and_then(|()| fs::rename(&ready, &directory))
-        .and_then(|()| synced())
-        .map_err(failed)?;
-    remove_any(&replaced).map_err(failed)
+    swap().map_err(failed)
 }
 
 #[cfg(test)]
 mod tests {
     use super::{inspect, prepare, publish};
     use std::fs;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
     use std::process::Command;
+    use tempfile::TempDir;
 
     fn git(directory: &Path, args: &[&str]) -> String {
         let ran = Command::new("git")
@@ -408,10 +346,9 @@ mod tests {
     }
 
     /// A repository with a note, a secret, a link to the secret and a second commit.
-    fn repository(name: &str) -> (PathBuf, String) {
-        let scratch = std::env::temp_dir().join(format!("piecemeal-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&scratch);
-        let work = scratch.join("work");
+    fn repository() -> (TempDir, String) {
+        let scratch = tempfile::tempdir().unwrap();
+        let work = scratch.path().join("work");
         fs::create_dir_all(work.join("docs")).unwrap();
         git(&work, &["init", "--quiet", "--initial-branch=main"]);
         fs::write(work.join("docs/notes.md"), "release notes\n").unwrap();
@@ -427,7 +364,8 @@ mod tests {
 
     #[test]
     fn an_export_holds_the_files_of_one_commit_and_says_which() {
-        let (scratch, commit) = repository("export");
+        let (directory, commit) = repository();
+        let scratch = directory.path();
         let (exports, work) = (scratch.join("exports"), scratch.join("work"));
         let work = work.to_str().unwrap();
         let paths = ["docs/notes.md".to_string()];
@@ -469,10 +407,6 @@ mod tests {
         let outside = scratch.join("outside");
         fs::rename(served.parent().unwrap(), &outside).unwrap();
         std::os::unix::fs::symlink(&outside, served.parent().unwrap()).unwrap();
-        for left in [".ready", ".replaced"] {
-            fs::create_dir(scratch.join(left)).unwrap();
-            fs::write(scratch.join(left).join("more.txt"), "canary\n").unwrap();
-        }
         publish(&exports, &id, &digest, &released).unwrap();
         let parent = fs::symlink_metadata(served.parent().unwrap()).unwrap();
         assert!(parent.is_dir() && fs::read_dir(&released).unwrap().count() == 1);
@@ -493,12 +427,21 @@ mod tests {
         fs::write(&directory, "canary\n").unwrap();
         publish(&exports, &id, &digest, &released).unwrap();
         assert_eq!(fs::read_to_string(&served).unwrap(), "release notes\n");
-        assert!(!scratch.join(".ready").exists() && !scratch.join(".replaced").exists());
-        // What is served rightly is left alone.
-        let inode = |path: &Path| std::os::unix::fs::MetadataExt::ino(&fs::metadata(path).unwrap());
-        let before = inode(&served);
-        publish(&exports, &id, &digest, &released).unwrap();
-        assert_eq!(inode(&served), before);
+        // Nothing is left beside what is served.
+        let mut left: Vec<_> = fs::read_dir(scratch)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        let expected = [
+            "elsewhere",
+            "exports",
+            "outside",
+            "released",
+            "same.md",
+            "work",
+        ];
+        assert_eq!(left, expected);
         // Nothing is left beside the exports, and the manifest of one is not another's.
         assert_eq!(fs::read_dir(&exports).unwrap().count(), 2);
         let kept_manifest = exports.join(&id).join("manifest.json");
@@ -552,6 +495,5 @@ mod tests {
             changed.contains("not the file that was exported"),
             "{changed}"
         );
-        let _ = fs::remove_dir_all(&scratch);
     }
 }

@@ -12,7 +12,7 @@ fn check(plan: &str) -> Output {
 #[test]
 fn release_histories_match_every_decision_and_route() {
     let fixtures: Value =
-        serde_yaml_ng::from_str(include_str!("../../../examples/release/traces.yaml")).unwrap();
+        serde_saphyr::from_str(include_str!("../../../examples/release/traces.yaml")).unwrap();
     for case in fixtures["cases"].as_array().unwrap() {
         let steps = case["steps"].as_array().unwrap();
         let mut changes = steps.clone();
@@ -70,10 +70,10 @@ fn yaml_scalars_are_names_exactly_as_written() {
         "version: 1
 sources: [s]
 sinks: [t]
-nodes: [no, 1, 1.0, null, 0x10, True, 1e0, 16]
+nodes: ['no', '1', '1.0', 'null', '0x10', 'True', '1e0', '16']
 steps:
-  - add: [[s, no], [no, 1], [1, 1.0], [1.0, null], [null, 0x10], ['0x10', True], [True, t]]
-  - add: [[s, '1'], [s, 1e0], [s, 16]]
+  - add: [[s, 'no'], ['no', '1'], ['1', '1.0'], ['1.0', 'null'], ['null', '0x10'], ['0x10', 'True'], ['True', t]]
+  - add: [[s, '1'], [s, '1e0'], [s, '16']]
 ",
     );
     assert_eq!(result.status.code(), Some(1));

@@ -21,7 +21,7 @@ pub(super) fn prune(served: &ServedArgs, gateway: &str) -> Result<ExitCode> {
         path: Path::new("openshell"),
         gateway,
     };
-    let report = openshell::prune(&adapter, &openshell, state.path(), wait)?;
+    let report = openshell::prune(&adapter, &openshell, wait)?;
     let mut lines = vec![match report.known {
         0 => "The ledger holds no sandbox the gateway reported.".to_string(),
         known => format!(

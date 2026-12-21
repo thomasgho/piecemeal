@@ -3,7 +3,7 @@
 //! An OpenShell gateway creates sandboxes for agents and enforces a network policy on each.
 //! It asks an interceptor before it carries out an operation. From the outside in:
 //!
-//! - `server`, `wire`, `registration`: the gRPC service and the gateway's configuration for it
+//! - `server`, `proto`, `registration`: the gRPC service and the gateway's configuration for it
 //! - `interceptor`: which question of the gateway gets which answer
 //! - `operations`: the list of operations, and which of them are decided
 //! - `requests`, `reports`, `policy`: reading what the gateway sends, and policy files
@@ -17,6 +17,7 @@ mod events;
 mod interceptor;
 mod operations;
 mod policy;
+pub mod proto;
 mod providers;
 mod prune;
 mod reachability;
@@ -27,7 +28,6 @@ mod reports;
 mod requests;
 mod server;
 mod state;
-pub mod wire;
 
 pub use adapter::{Adapter, Caller, Mode, Snapshot};
 pub use events::{Basis, Event, places};

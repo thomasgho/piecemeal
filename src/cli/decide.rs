@@ -185,7 +185,7 @@ fn find_node(name: &str, ledger: Option<LedgerFile>) -> Result<(String, Option<L
 fn check_is_new(context: &GrantContext) -> Result<()> {
     match context.expected_node {
         ExpectedNode::New => Ok(()),
-        _ => error::invalid(format!(
+        ExpectedNode::Existing | ExpectedNode::Either => error::invalid(format!(
             "{} is not known without a ledger. Use --new-sandbox to add it",
             context.subject
         )),

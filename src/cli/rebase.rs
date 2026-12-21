@@ -51,7 +51,7 @@ fn decide_again(history: &History, catalog: &Path, out: &Path) -> Result<usize> 
 /// Puts the new ledger in the place of the old one, which is kept under the start of its
 /// head. There is a ledger at the path at every moment.
 fn replace(ledger: &LedgerFile, history: &History, new: &Path) -> Result<PathBuf> {
-    let name = format!("sqlite.{}", &history.head[..12]);
+    let name = format!("sqlite.{:.12}", history.head);
     let backup = ledger.path.with_extension(name);
     let swap = || {
         if let Err(error) = fs::hard_link(&ledger.path, &backup) {

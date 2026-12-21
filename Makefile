@@ -1,4 +1,4 @@
-.PHONY: help setup fmt lint build test check
+.PHONY: help setup fmt lint build test check dependencies mutants
 
 help:
 	@echo 'make setup    Configure local Git hooks'
@@ -6,7 +6,10 @@ help:
 	@echo 'make lint     Check Rust formatting, Clippy and Lean'
 	@echo 'make build    Build the native bundle in dist/'
 	@echo 'make test     Run kernel and installation tests'
-	@echo 'make check    Run all CI checks'
+	@echo 'make check    Run all of the above checks'
+	@echo 'make dependencies  Check the dependencies, with cargo-deny'
+	@echo 'make mutants  Look for changes to the deciding code that no test notices, with'
+	@echo '              cargo-mutants (hours)'
 
 setup:
 	git config --local core.hooksPath .githooks
@@ -38,3 +41,9 @@ test: build
 	bash tests/hooks.sh
 
 check: lint test
+
+dependencies:
+	cargo deny --locked check
+
+mutants: build
+	cargo mutants --in-place

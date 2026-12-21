@@ -20,14 +20,15 @@ pub(super) fn status(ledger: &LedgerFile, json: bool) -> Result<ExitCode> {
 
 pub(super) fn explain(revision: usize, ledger: &LedgerFile, json: bool) -> Result<ExitCode> {
     let (history, _) = read_verified(ledger)?;
-    let last = history.entries.len();
-    if revision > last {
+    let index = revision.checked_sub(1);
+    let Some(entry) = index.and_then(|index| history.entries.get(index)) else {
+        let last = history.entries.len();
         let missing = error::invalid(format!("no revision {revision}, the last is {last}"));
         return in_file(&ledger.path, missing);
-    }
+    };
     print(match json {
-        true => report::entry_json(revision, &history),
-        false => report::entry_text(revision, &ledger.path, &history),
+        true => report::entry_json(revision, entry, &history),
+        false => report::entry_text(revision, entry, &ledger.path, &history),
     })
 }
 

@@ -2,12 +2,12 @@
 
 use crate::catalog::ReleasePoint;
 use crate::error::{self, Result};
-use crate::yaml::{self, limited_list};
+use crate::yaml;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
-const MAX_INPUT: u64 = 1024 * 1024;
+const MAX_INPUT: usize = 1024 * 1024;
 /// Room for a workspace and a sandbox name of 63 bytes each and the count after them.
 const MAX_NAME: usize = 160;
 
@@ -60,22 +60,19 @@ pub enum Change {
 #[serde(deny_unknown_fields)]
 struct PlanFile {
     version: u32,
-    #[serde(deserialize_with = "limited_list")]
     sources: Vec<String>,
-    #[serde(deserialize_with = "limited_list")]
     sinks: Vec<String>,
-    #[serde(default, deserialize_with = "limited_list")]
+    #[serde(default)]
     nodes: Vec<String>,
-    #[serde(deserialize_with = "limited_list")]
     steps: Vec<Step>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Step {
-    #[serde(default, deserialize_with = "limited_list")]
+    #[serde(default)]
     add: Vec<Edge>,
-    #[serde(default, deserialize_with = "limited_list")]
+    #[serde(default)]
     remove: Vec<Edge>,
 }
 

@@ -156,8 +156,17 @@ fn decide_again(transaction: &mut Transaction, revision: usize, entry: &Entry) -
                 .record_event(&basis.node, &basis.to_value())
                 .map(drop);
         }
-        // The rest happened, whatever the catalog says.
-        _ => {
+        // These happened, whatever the catalog says.
+        Event::LedgerStarted { .. }
+        | Event::LedgerRebased { .. }
+        | Event::SandboxCreated { .. }
+        | Event::SandboxDeleted {
+            name_shared: true, ..
+        }
+        | Event::ProfileAllowed { .. }
+        | Event::ProfileImported { .. }
+        | Event::ProviderAllowed { .. }
+        | Event::ProviderCreated { .. } => {
             return transaction
                 .record_event(&basis.node, &basis.to_value())
                 .map(drop);

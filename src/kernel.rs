@@ -102,21 +102,11 @@ impl Kernel {
         let path = self.path.display();
         let unreadable =
             |error: std::io::Error| Error::kernel(format!("cannot read {path}: {error}"));
-        let mut file = File::open(&self.path)
-            .map_err(unreadable)?
-            .take(MAX_KERNEL + 1);
-        let mut digest = Sha256::new();
-        let mut buffer = [0; 64 * 1024];
-        let mut size = 0;
-        loop {
-            let read = file.read(&mut buffer).map_err(unreadable)?;
-            if read == 0 {
-                break;
-            }
-            digest.update(&buffer[..read]);
-            size += read as u64;
-        }
-        match size <= MAX_KERNEL && crate::hex(&digest.finalize()) == pinned {
+        let file = File::open(&self.path).map_err(unreadable)?;
+        let mut program = Vec::new();
+        let mut limited = file.take(MAX_KERNEL + 1);
+        let size = limited.read_to_end(&mut program).map_err(unreadable)?;
+        match size as u64 <= MAX_KERNEL && crate::hex(&Sha256::digest(&program)) == pinned {
             true => Ok(()),
             false => error::kernel(format!(
                 "{path} is not the kernel this command was built with"

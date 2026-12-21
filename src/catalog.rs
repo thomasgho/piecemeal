@@ -2,13 +2,13 @@
 
 use crate::error::{self, Error, Result};
 use crate::plan::{Edge, similarity_key, validate_name};
-use crate::yaml::{self, PlainString, limited_list, limited_map};
+use crate::yaml;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::net::Ipv4Addr;
 
-const MAX_INPUT: u64 = 1024 * 1024;
+const MAX_INPUT: usize = 1024 * 1024;
 
 /// The sink that stands for every place the catalog does not list.
 pub const PUBLIC: &str = "public";
@@ -104,44 +104,43 @@ struct RecordedPlace {
 #[serde(deny_unknown_fields)]
 struct CatalogFile {
     version: u32,
-    fleet: PlainString,
-    #[serde(deserialize_with = "limited_map")]
+    fleet: String,
     secret: BTreeMap<String, SecretEntry>,
-    #[serde(default, deserialize_with = "limited_map")]
+    #[serde(default)]
     stores: BTreeMap<String, StoreEntry>,
-    #[serde(default, deserialize_with = "limited_map")]
+    #[serde(default)]
     sinks: BTreeMap<String, SinkEntry>,
-    #[serde(default, deserialize_with = "limited_list")]
-    trusted: Vec<PlainString>,
-    default: PlainString,
+    #[serde(default)]
+    trusted: Vec<String>,
+    default: String,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SecretEntry {
-    endpoint: PlainString,
+    endpoint: String,
     /// Other places with the same data, such as a second service for it, or where it was
     /// before.
-    #[serde(default, deserialize_with = "limited_list")]
-    also: Vec<PlainString>,
+    #[serde(default)]
+    also: Vec<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct SinkEntry {
-    endpoint: PlainString,
+    endpoint: String,
     /// Where files that were released for this sink are served.
     #[serde(default)]
-    releases: Option<PlainString>,
+    releases: Option<String>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct StoreEntry {
-    kind: PlainString,
-    endpoint: PlainString,
-    #[serde(default, deserialize_with = "limited_list")]
-    also: Vec<PlainString>,
+    kind: String,
+    endpoint: String,
+    #[serde(default)]
+    also: Vec<String>,
 }
 
 /// A host name in the spelling it is compared in: lower case, without final dots. None if it
@@ -173,16 +172,16 @@ impl CatalogFile {
         if self.version != 1 {
             return error::invalid(format!("unsupported catalog version {}", self.version));
         }
-        if self.default.0 != PUBLIC {
+        if self.default != PUBLIC {
             return error::invalid(format!("default must be {PUBLIC}"));
         }
-        validate_name(&self.fleet.0)?;
+        validate_name(&self.fleet)?;
         if self.secret.is_empty() {
             return error::invalid("the catalog names no secret");
         }
-        match self.stores.iter().find(|(_, store)| store.kind.0 != "git") {
+        match self.stores.iter().find(|(_, store)| store.kind != "git") {
             Some((name, store)) => {
-                error::invalid(format!("{name} has the unknown kind {}", store.kind.0))
+                error::invalid(format!("{name} has the unknown kind {}", store.kind))
             }
             None => Ok(()),
         }
@@ -205,21 +204,21 @@ impl CatalogFile {
 
     /// The role of every entry, with the URL of each of its places.
     fn entries(self) -> impl Iterator<Item = (Role, Vec<String>)> {
-        let places = |first: PlainString, also: Vec<PlainString>| {
+        let places = |first: String, also: Vec<String>| {
             let all = std::iter::once(first).chain(also);
-            all.map(|PlainString(url)| url).collect()
+            all.collect()
         };
         let secrets = self.secret.into_iter();
         let stores = self.stores.into_iter();
         let trusted = self.trusted.into_iter();
         let sinks = self.sinks.into_iter().flat_map(|(name, at)| {
-            let released = at.releases.map(|PlainString(url)| {
+            let released = at.releases.map(|url| {
                 let node = format!("{name}.releases");
                 let sink = name.clone();
                 (Role::ReleasePoint { node, sink }, vec![url])
             });
             [
-                Some((Role::Sink { node: name }, vec![at.endpoint.0])),
+                Some((Role::Sink { node: name }, vec![at.endpoint])),
                 released,
             ]
         });
@@ -230,7 +229,7 @@ impl CatalogFile {
                 }),
             )
             .chain(sinks.flatten())
-            .chain(trusted.map(|PlainString(url)| (Role::Trusted, vec![url])))
+            .chain(trusted.map(|url| (Role::Trusted, vec![url])))
     }
 }
 
@@ -280,7 +279,7 @@ impl Catalog {
         let document: CatalogFile = yaml::read(input, MAX_INPUT)?;
         document.check()?;
         document.check_releases()?;
-        let fleet = document.fleet.0.clone();
+        let fleet = document.fleet.clone();
         let mut names = BTreeMap::from([(similarity_key(PUBLIC), PUBLIC.to_string())]);
         let mut places = BTreeMap::new();
         for (role, urls) in document.entries() {
@@ -317,7 +316,7 @@ impl Catalog {
         }
     }
 
-    /// Reads the text a ledger keeps. PlainString this version would not write is an error.
+    /// Reads the text a ledger keeps. String this version would not write is an error.
     pub fn from_recorded(text: &str) -> Result<Self> {
         let unknown = || Error::ledger("the ledger's catalog is not one this version reads");
         let recorded: RecordedCatalog = serde_json::from_str(text).map_err(|_| unknown())?;
@@ -381,7 +380,7 @@ impl Catalog {
                 node: node.clone(),
                 sink: sink.clone(),
             }),
-            _ => None,
+            Role::Source { .. } | Role::Store { .. } | Role::Sink { .. } | Role::Trusted => None,
         });
         released.collect()
     }
@@ -549,7 +548,7 @@ mod tests {
             ("default: public", "default: private", "default must be"),
             ("default: public", "", "missing field `default`"),
             ("fleet: release", "fleet: 'a b'", "invalid node name"),
-            ("fleet: release", "fleet: null", "expected a string"),
+            ("fleet: release", "fleet: null", "null is not allowed"),
             ("kind: git", "kind: s3", "unknown kind"),
             ("  docs:", "  Customer_Data:", "differ only in case"),
             ("  release-collector:", "  Public:", "differ only in case"),
@@ -580,7 +579,7 @@ mod tests {
             (docs, "'https://[::1]:443'", "one host and no path"),
             (docs, "https://0x0a000005", "four decimal numbers"),
             (docs, "https://167772165", "four decimal numbers"),
-            (docs, "null", "expected a string"),
+            (docs, "null", "null is not allowed"),
             (
                 "default: public",
                 "default: public\nextra: 1",
@@ -589,7 +588,7 @@ mod tests {
             (
                 "stores:",
                 "stores:\n  docs: {kind: git, endpoint: 'https://d.test'}",
-                "appears twice",
+                "duplicate mapping key",
             ),
         ] {
             assert!(RELEASE.contains(old), "{old}");

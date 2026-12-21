@@ -4,10 +4,10 @@ use crate::support::command::installed;
 use crate::support::gateway::create;
 use crate::support::served::{Served, structure};
 use crate::support::{COLLECTOR, CUSTOMERS, DOCS, scratch_ledger};
-use piecemeal::openshell::wire::{
-    DescribeRequest, InterceptorEvaluation, InterceptorManifest, InterceptorResult, MODIFY,
-    POST_COMMIT, PeerMetadata, Phase, PostCommitEvaluation, ProtocolVersion, VALIDATE,
-    ValidateEvaluation, value,
+use piecemeal::openshell::proto::interceptor_evaluation::Phase;
+use piecemeal::openshell::proto::{
+    DescribeRequest, GatewayInterceptorPhase, InterceptorEvaluation, PeerMetadata,
+    PostCommitEvaluation, ProtocolVersion, ValidateEvaluation, from_json,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -63,8 +63,7 @@ fn status(state: &Path) -> Value {
 #[test]
 fn an_interceptor_says_what_it_is_to_be_asked_and_told() {
     let served = Served::start("described", &["--enforce"]);
-    let manifest: InterceptorManifest =
-        served.call("Describe", DescribeRequest::default()).unwrap();
+    let manifest = served.describe(DescribeRequest::default()).unwrap();
     assert_eq!(manifest.name, "piecemeal");
     assert_eq!(manifest.failure_policy, "fail_closed");
     let bound: Vec<_> = manifest
@@ -74,27 +73,35 @@ fn an_interceptor_says_what_it_is_to_be_asked_and_told() {
         .collect();
     assert!(bound.contains(&"openshell.v1.OpenShell/CreateSandbox"));
     assert!(bound.contains(&"openshell.v1.OpenShell/UpdateConfig"));
+    use GatewayInterceptorPhase as P;
+    let phases_of = |phases: &[P]| phases.iter().map(|phase| *phase as i32).collect::<Vec<_>>();
     let phases = |method: &str| {
         let named =
-            |binding: &&piecemeal::openshell::wire::InterceptorBinding| binding.id == method;
+            |binding: &&piecemeal::openshell::proto::InterceptorBinding| binding.id == method;
         let binding = manifest.bindings.iter().find(named).unwrap();
         (binding.phases.clone(), binding.failure_policy.clone())
     };
     assert_eq!(
         phases("CreateSandbox"),
-        (vec![VALIDATE, POST_COMMIT], "fail_closed".into())
+        (
+            phases_of(&[P::Validate, P::PostCommit]),
+            "fail_closed".into()
+        )
     );
     assert_eq!(
         phases("UpdateConfig"),
-        (vec![VALIDATE], "fail_closed".into())
+        (phases_of(&[P::Validate]), "fail_closed".into())
     );
     assert_eq!(
         phases("ImportProviderProfiles"),
-        (vec![MODIFY, VALIDATE, POST_COMMIT], "fail_closed".into())
+        (
+            phases_of(&[P::ModifyOperation, P::Validate, P::PostCommit]),
+            "fail_closed".into()
+        )
     );
     assert_eq!(
         phases("DeleteSandbox"),
-        (vec![POST_COMMIT], "fail_open".into())
+        (phases_of(&[P::PostCommit]), "fail_open".into())
     );
     assert_eq!(manifest.bindings.len(), 11);
     let extension = manifest.extension.unwrap();
@@ -117,16 +124,13 @@ fn a_gateway_that_needs_what_is_not_offered_is_told_so() {
         }),
     };
     let contract = "openshell.gateway-interceptor.contract";
-    let described: Result<InterceptorManifest, _> =
-        served.call("Describe", gateway(1, &[contract]));
+    let described = served.describe(gateway(1, &[contract]));
     assert_eq!(described.unwrap().name, "piecemeal");
     for unmet in [gateway(1, &[contract, "openshell.other"]), gateway(2, &[])] {
-        let refused: Result<InterceptorManifest, _> = served.call("Describe", unmet);
+        let refused = served.describe(unmet);
         assert_eq!(refused.unwrap_err().code(), tonic::Code::FailedPrecondition);
     }
 
-    let missing: Result<InterceptorResult, _> = served.call("Explain", DescribeRequest::default());
-    assert_eq!(missing.unwrap_err().code(), tonic::Code::Unimplemented);
     served.stop();
 }
 
@@ -150,7 +154,7 @@ fn an_import_is_labelled_and_a_probe_answered() {
         ("add", "/profiles/0/profile/annotations")
     );
     let labelled = json!({"own": "1", "piecemeal/profile": "team/git"});
-    assert_eq!(patch.value, Some(value(&labelled)));
+    assert_eq!(patch.value, Some(from_json(&labelled)));
     // What asks whose interceptor this is is refused, and by nothing else than an answer.
     let probe = json!({"profiles": [{"profile": {"id": "piecemeal:0"}}]});
     for answer in [
@@ -248,7 +252,7 @@ fn what_is_not_asked_about_is_not_approved() {
         phase: Some(Phase::Validate(ValidateEvaluation::default())),
         ..Default::default()
     };
-    let foreign: InterceptorResult = served.call("Evaluate", other.clone()).unwrap();
+    let foreign = served.answer(other.clone()).unwrap();
     assert!(
         !foreign.allowed && foreign.reason.contains("not a service"),
         "{}",
@@ -256,7 +260,7 @@ fn what_is_not_asked_about_is_not_approved() {
     );
     // A phase that is not bound is not answered, so that the gateway does not go on.
     other.phase = None;
-    let unasked: Result<InterceptorResult, _> = served.call("Evaluate", other);
+    let unasked = served.answer(other);
     assert_eq!(unasked.unwrap_err().code(), tonic::Code::InvalidArgument);
     served.stop();
 }
@@ -321,7 +325,7 @@ fn a_sandbox_speaks_for_itself_once_it_is_reported() {
         })),
         ..Default::default()
     };
-    let foreign: InterceptorResult = served.call("Evaluate", foreign).unwrap();
+    let foreign = served.answer(foreign).unwrap();
     assert_eq!(foreign.log_annotations["piecemeal.decision"], "not-asked");
     let deleted = served.observe("DeleteSandbox", completed);
     assert_eq!(deleted.log_annotations["piecemeal.revision"], "5");
@@ -381,8 +385,7 @@ fn an_interceptor_notices_that_its_ledger_is_not_the_one_it_kept() {
 fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
     let trace = scratch_ledger("trace").with_file_name("trace.jsonl");
     let served = Served::start("advisory", &["--trace", trace.to_str().unwrap()]);
-    let manifest: InterceptorManifest =
-        served.call("Describe", DescribeRequest::default()).unwrap();
+    let manifest = served.describe(DescribeRequest::default()).unwrap();
     assert_eq!(manifest.failure_policy, "fail_open");
 
     served.evaluate(

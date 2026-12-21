@@ -270,7 +270,9 @@ impl Transaction<'_> {
         match self.decide_plan(&context, Some(&plan), true)? {
             Ruling::Approved { revision, .. } => Ok(revision),
             Ruling::Unresolved(reason) => error::invalid(reason),
-            _ => error::ledger("an event was not recorded"),
+            Ruling::Unaffected | Ruling::Rejected { .. } => {
+                error::ledger("an event was not recorded")
+            }
         }
     }
 
@@ -325,11 +327,11 @@ impl Transaction<'_> {
         }
         // A caller that was refused tends to ask again. The refusal stands until something is
         // approved, and is not recorded twice.
-        if let [change] = plan.steps.as_slice() {
-            if let Some((revision, route)) = self.history().standing_rejection(change) {
-                let route = route.to_vec();
-                return Ok(Ruling::Rejected { revision, route });
-            }
+        if let [change] = plan.steps.as_slice()
+            && let Some((revision, route)) = self.history().standing_rejection(change)
+        {
+            let route = route.to_vec();
+            return Ok(Ruling::Rejected { revision, route });
         }
         let recorded = self.ledger.record(plan)?;
         let revision = recorded.baseline + 1;

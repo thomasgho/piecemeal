@@ -2,18 +2,18 @@
 
 use super::in_file;
 use piecemeal::error::{self, Error, Result};
-use rusqlite::{Connection, ErrorCode};
-use std::fs::{self, DirBuilder};
+use std::fs::{self, DirBuilder, File, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 const LEDGER: &str = "ledger.sqlite";
 
 pub(super) struct StateDirectory(PathBuf);
 
 /// A lock that is held until this is dropped or the process ends, however it ends.
-pub(super) struct Lock(#[expect(dead_code, reason = "closing it releases the lock")] Connection);
+pub(super) struct Lock {
+    _file: File,
+}
 
 impl StateDirectory {
     /// The ledger of a directory that need not exist.
@@ -64,28 +64,23 @@ impl StateDirectory {
     /// Makes this process the only interceptor of the ledger, or the only one to replace it.
     /// Which change of a sandbox may still be on its way is known to one interceptor alone.
     pub(super) fn lock_for_serving(&self) -> Result<Lock> {
-        let busy = "an interceptor is serving this state. Stop it first";
-        self.lock("lock", Duration::ZERO, busy)
+        self.lock(
+            "lock",
+            "an interceptor is serving this state. Stop it first",
+        )
     }
 
     pub(super) fn lock_for_release(&self) -> Result<Lock> {
-        let busy = "another release is being made. Try again";
-        self.lock("release.lock", Duration::from_secs(10), busy)
+        self.lock("release.lock", "another release is being made. Try again")
     }
 
-    /// Takes a lock, which is SQLite's on a database that stays empty.
-    fn lock(&self, name: &str, wait: Duration, busy: &str) -> Result<Lock> {
+    fn lock(&self, name: &str, busy: &str) -> Result<Lock> {
         let path = self.0.join(name);
-        let locked = Connection::open(&path).and_then(|connection| {
-            connection.busy_timeout(wait)?;
-            connection.execute_batch("BEGIN EXCLUSIVE")?;
-            Ok(connection)
-        });
-        locked
-            .map(Lock)
-            .map_err(|error| match error.sqlite_error_code() {
-                Some(ErrorCode::DatabaseBusy) => Error::ledger(busy).context(self.0.display()),
-                _ => Error::ledger(error).context(path.display()),
-            })
+        let file = in_file(&path, File::create(&path).map_err(Error::ledger))?;
+        match file.try_lock() {
+            Ok(()) => Ok(Lock { _file: file }),
+            Err(TryLockError::WouldBlock) => in_file(&self.0, error::ledger(busy)),
+            Err(TryLockError::Error(error)) => in_file(&path, error::ledger(error)),
+        }
     }
 }

@@ -4,10 +4,11 @@
 //! change the operation, `validate`, in which it may refuse it, and `post_commit`, in which
 //! it is told the response after the operation was carried out.
 
-use super::wire::{
-    DescribeRequest, InterceptorBinding, InterceptorEvaluation, InterceptorManifest,
-    InterceptorResult, InterceptorSelector, JsonPatch, MODIFY, POST_COMMIT, PeerMetadata, Phase,
-    ProtocolVersion, VALIDATE, json, value,
+use super::proto::interceptor_evaluation::Phase;
+use super::proto::{
+    DescribeRequest, GatewayInterceptorPhase, InterceptorBinding, InterceptorEvaluation,
+    InterceptorManifest, InterceptorResult, InterceptorSelector, JsonPatch, PeerMetadata,
+    ProtocolVersion, from_json, to_json,
 };
 use super::{Adapter, Caller, Mode, Snapshot, operations, prune, requests};
 use crate::catalog::PUBLIC;
@@ -110,11 +111,12 @@ impl Interceptor {
         // configuration says which of them each of the two registrations uses.
         let binding = |operation: &&str| {
             let is_asked_about = asked_about.contains(operation);
-            let modify = (*operation == operations::IMPORT_PROFILES).then_some(MODIFY);
-            let validate = is_asked_about.then_some(VALIDATE);
+            let modify = (*operation == operations::IMPORT_PROFILES)
+                .then_some(GatewayInterceptorPhase::ModifyOperation);
+            let validate = is_asked_about.then_some(GatewayInterceptorPhase::Validate);
             let post_commit = operations::REPORTED
                 .contains(operation)
-                .then_some(POST_COMMIT);
+                .then_some(GatewayInterceptorPhase::PostCommit);
             InterceptorBinding {
                 id: operation
                     .rsplit('/')
@@ -123,10 +125,12 @@ impl Interceptor {
                     .to_string(),
                 selector: Some(InterceptorSelector {
                     rpc: operation.to_string(),
+                    ..Default::default()
                 }),
                 phases: [modify, validate, post_commit]
                     .into_iter()
                     .flatten()
+                    .map(i32::from)
                     .collect(),
                 failure_policy: match is_asked_about {
                     true => self.adapter.mode().failure_policy().into(),
@@ -150,6 +154,7 @@ impl Interceptor {
                 supported_capabilities: vec![CONTRACT.into()],
                 required_capabilities: Vec::new(),
             }),
+            ..Default::default()
         }
     }
 
@@ -164,7 +169,7 @@ impl Interceptor {
             Some(Phase::PostCommit(phase)) => ("post_commit", phase.committed_response.as_ref()),
             None => ("", None),
         };
-        let body = body.map_or_else(|| serde_json::json!({}), json);
+        let body = body.map_or_else(|| serde_json::json!({}), to_json);
         let result = self.answer(evaluation, &body);
         self.log(evaluation, phase, &body, &result);
         result
@@ -294,7 +299,8 @@ impl Interceptor {
         let patch = |(index, annotations): (usize, Value)| JsonPatch {
             op: "add".into(),
             path: format!("/profiles/{index}/profile/annotations"),
-            value: Some(value(&annotations)),
+            value: Some(from_json(&annotations)),
+            ..Default::default()
         };
         InterceptorResult {
             patches: annotations.into_iter().enumerate().map(patch).collect(),
@@ -396,19 +402,20 @@ impl Interceptor {
 /// `WORKSPACE/NAME` of the sandbox a request or response is about, for the log. Empty if it
 /// does not name one plainly.
 fn subject(body: &Value) -> String {
-    let created = &body["sandbox"]["metadata"];
-    let candidates = [
-        (&body["workspaceScope"]["workspace"], &body["sandbox"]),
-        (&body["workspaceScope"]["workspace"], &body["name"]),
-        (&created["workspace"], &created["name"]),
-    ];
-    let plain = |text: &str| {
-        let allowed = |c: u8| c.is_ascii_alphanumeric() || c == b'-';
-        !text.is_empty() && text.bytes().all(allowed)
+    let text = |pointer: &str| body.pointer(pointer).and_then(Value::as_str);
+    let is_plain = |text: &&str| {
+        let is_allowed = |c: u8| c.is_ascii_alphanumeric() || c == b'-';
+        !text.is_empty() && text.bytes().all(is_allowed)
     };
-    let found = candidates.iter().find_map(|(workspace, name)| {
-        let (workspace, name) = (workspace.as_str()?, name.as_str()?);
-        (plain(workspace) && plain(name)).then(|| format!("{workspace}/{name}"))
+    let candidates = [
+        ("/workspaceScope/workspace", "/sandbox"),
+        ("/workspaceScope/workspace", "/name"),
+        ("/sandbox/metadata/workspace", "/sandbox/metadata/name"),
+    ];
+    let found = candidates.into_iter().find_map(|(workspace, name)| {
+        let workspace = text(workspace).filter(is_plain)?;
+        let name = text(name).filter(is_plain)?;
+        Some(format!("{workspace}/{name}"))
     });
     found.unwrap_or_default()
 }

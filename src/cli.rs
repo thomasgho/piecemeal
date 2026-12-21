@@ -74,7 +74,7 @@ pub fn run() -> Result<ExitCode> {
                 rebase::to_file(&ledger, &catalog, &out)
             }
             (None, None, Some(state)) => rebase::in_state(&state, &catalog, expected_head),
-            _ => unreachable!("clap allows no other combination"),
+            _ => error::invalid("give --ledger and --out, or --state"),
         },
         Command::Serve {
             served,

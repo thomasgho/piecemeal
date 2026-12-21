@@ -21,6 +21,8 @@
 //! grants. The `decider` checks a grant against the ledger, has the `kernel`, a separate
 //! program that is proved correct, decide it, and records the decision in the `ledger`.
 
+#![cfg_attr(test, allow(clippy::string_slice, clippy::wildcard_enum_match_arm))]
+
 pub mod catalog;
 pub mod decider;
 pub mod error;

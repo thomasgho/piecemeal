@@ -5,6 +5,7 @@ use crate::catalog::{Catalog, PUBLIC, Role, is_address, normalize_host, release_
 use crate::error::{self, Result};
 use crate::plan::Edge;
 use std::collections::BTreeSet;
+use wildmatch::WildMatch;
 
 /// Names OpenShell resolves to the machine the gateway runs on.
 const GATEWAY_HOST_NAMES: [&str; 3] = [
@@ -15,29 +16,6 @@ const GATEWAY_HOST_NAMES: [&str; 3] = [
 const MAX_WILDCARDS: usize = 100;
 /// Every endpoint of a policy is recorded, and the ledger never shrinks.
 const MAX_ENDPOINTS: usize = 10_000;
-
-/// Whether a host pattern can match a host. `*` stands for any run of characters, dots
-/// included, which is at least everything OpenShell lets it match.
-fn matches(pattern: &[u8], host: &[u8]) -> bool {
-    let (mut expected, mut read) = (0, 0);
-    let mut retry = None;
-    while read < host.len() {
-        if pattern.get(expected) == Some(&b'*') {
-            retry = Some((expected, read));
-            expected += 1;
-        } else if pattern.get(expected) == Some(&host[read]) {
-            expected += 1;
-            read += 1;
-        } else if let Some((star, from)) = retry {
-            retry = Some((star, from + 1));
-            expected = star + 1;
-            read = from + 1;
-        } else {
-            return false;
-        }
-    }
-    pattern[expected..].iter().all(|c| *c == b'*')
-}
 
 /// A host name of a policy, which may hold wildcards.
 struct Pattern(String);
@@ -66,7 +44,9 @@ impl Pattern {
 
     fn admits(&self, host: &str) -> bool {
         match self.is_wildcard() {
-            true => matches(self.0.as_bytes(), host.as_bytes()),
+            // `*` stands for any run of characters, dots too. That is at least all that OpenShell
+            // lets it match.
+            true => WildMatch::new(&self.0).matches(host),
             false => self.0 == host,
         }
     }

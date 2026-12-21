@@ -2,20 +2,21 @@
 
 use super::command::installed;
 use super::scratch_ledger;
-use hyper_util::rt::TokioIo;
-use piecemeal::openshell::wire::{
-    InterceptorEvaluation, InterceptorResult, ModifyOperationEvaluation, Phase,
-    PostCommitEvaluation, SERVICE, ValidateEvaluation,
+use piecemeal::openshell::proto::gateway_interceptor_client::GatewayInterceptorClient;
+use piecemeal::openshell::proto::interceptor_evaluation::Phase;
+use piecemeal::openshell::proto::{
+    DescribeRequest, InterceptorEvaluation, InterceptorManifest, InterceptorResult,
+    ModifyOperationEvaluation, PostCommitEvaluation, ValidateEvaluation, from_json,
 };
+use prost_types::value::Kind;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
-use tokio::net::UnixStream;
 use tokio::runtime::Runtime;
-use tonic::codegen::http::uri::PathAndQuery;
-use tonic::transport::{Endpoint, Uri};
+use tonic::Status;
+use tonic::transport::Channel;
 
 pub struct Served {
     child: Child,
@@ -58,31 +59,22 @@ impl Served {
         self.state.join("interceptor.sock")
     }
 
-    pub fn call<Request, Response>(
-        &self,
-        method: &str,
-        request: Request,
-    ) -> Result<Response, tonic::Status>
-    where
-        Request: prost::Message + 'static,
-        Response: prost::Message + Default + 'static,
-    {
-        let socket = self.socket();
-        let path: PathAndQuery = format!("/{SERVICE}/{method}").parse().unwrap();
-        self.runtime.block_on(async move {
-            let connect = tower::service_fn(move |_: Uri| {
-                let socket = socket.clone();
-                async move { UnixStream::connect(socket).await.map(TokioIo::new) }
-            });
-            let endpoint = Endpoint::from_static("http://interceptor.invalid");
-            let channel = endpoint.connect_with_connector(connect).await.unwrap();
-            let mut client = tonic::client::Grpc::new(channel);
-            client.ready().await.unwrap();
-            let codec = tonic_prost::ProstCodec::default();
-            let response = client
-                .unary(tonic::Request::new(request), path, codec)
-                .await;
-            response.map(tonic::Response::into_inner)
+    async fn client(&self) -> GatewayInterceptorClient<Channel> {
+        let address = format!("unix://{}", self.socket().display());
+        GatewayInterceptorClient::connect(address).await.unwrap()
+    }
+
+    pub fn describe(&self, request: DescribeRequest) -> Result<InterceptorManifest, Status> {
+        self.runtime.block_on(async {
+            let answer = self.client().await.describe(request).await;
+            answer.map(tonic::Response::into_inner)
+        })
+    }
+
+    pub fn answer(&self, evaluation: InterceptorEvaluation) -> Result<InterceptorResult, Status> {
+        self.runtime.block_on(async {
+            let answer = self.client().await.evaluate(evaluation).await;
+            answer.map(tonic::Response::into_inner)
         })
     }
 
@@ -109,9 +101,10 @@ impl Served {
             ]),
             phase: Some(Phase::Validate(ValidateEvaluation {
                 proposed_operation: Some(structure(&operation)),
+                ..Default::default()
             })),
         };
-        self.call("Evaluate", evaluation).unwrap()
+        self.answer(evaluation).unwrap()
     }
 
     /// Lets the interceptor change an operation before it is asked to decide on it.
@@ -124,7 +117,7 @@ impl Served {
             })),
             ..Default::default()
         };
-        self.call("Evaluate", evaluation).unwrap()
+        self.answer(evaluation).unwrap()
     }
 
     /// What the gateway reports once it has committed an operation.
@@ -137,7 +130,7 @@ impl Served {
             })),
             ..Default::default()
         };
-        self.call("Evaluate", evaluation).unwrap()
+        self.answer(evaluation).unwrap()
     }
 
     pub fn stop(mut self) -> PathBuf {
@@ -161,25 +154,10 @@ impl Drop for Served {
     }
 }
 
+/// An operation as a gateway sends it.
 pub fn structure(value: &Value) -> prost_types::Struct {
-    fn field(value: &Value) -> prost_types::Value {
-        use prost_types::value::Kind;
-        let kind = match value {
-            Value::Null => Kind::NullValue(0),
-            Value::Bool(flag) => Kind::BoolValue(*flag),
-            Value::Number(number) => Kind::NumberValue(number.as_f64().unwrap()),
-            Value::String(text) => Kind::StringValue(text.clone()),
-            Value::Array(items) => Kind::ListValue(prost_types::ListValue {
-                values: items.iter().map(field).collect(),
-            }),
-            Value::Object(_) => Kind::StructValue(structure(value)),
-        };
-        prost_types::Value { kind: Some(kind) }
-    }
-    let fields = value.as_object().unwrap().iter();
-    prost_types::Struct {
-        fields: fields
-            .map(|(name, value)| (name.clone(), field(value)))
-            .collect(),
+    match from_json(value).kind {
+        Some(Kind::StructValue(fields)) => fields,
+        other => panic!("{other:?}"),
     }
 }

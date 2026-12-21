@@ -1,3 +1,5 @@
+#![cfg_attr(test, allow(clippy::wildcard_enum_match_arm))]
+
 mod cli;
 
 use piecemeal::ErrorKind;

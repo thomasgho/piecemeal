@@ -1,7 +1,7 @@
 //! A kernel that stays running and decides each change as it is sent, so that a decision
 //! costs one step and not the history before it.
 
-use super::protocol::{check_route, line, read_decision};
+use super::protocol::{check_route, edge, line, read_decision};
 use super::{Decision, PROTOCOL, process};
 use crate::error::{self, Error, Result};
 use crate::plan::{Change, Edge, validate_name};
@@ -154,11 +154,8 @@ impl Session {
         self.send("state\n")?;
         let granted = self.read_name_line("grants")?;
         let exposed = self.read_name_line("exposed")?;
-        if granted.len() % 2 != 0 {
-            return error::kernel(INVALID);
-        }
-        let edge = |pair: &[String]| [pair[0].clone(), pair[1].clone()];
-        Ok((granted.chunks(2).map(edge).collect(), exposed))
+        let grants: Option<Vec<Edge>> = granted.chunks(2).map(edge).collect();
+        Ok((grants.ok_or_else(|| Error::kernel(INVALID))?, exposed))
     }
 }
 

@@ -91,7 +91,7 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
             path: command,
             gateway: "ours",
         };
-        openshell::prune(&pruning, &openshell, state, |_| waited.set(true))
+        openshell::prune(&pruning, &openshell, |_| waited.set(true))
     };
     // Nothing is asked where the ledger holds no sandbox.
     let missing = state.join("missing");
@@ -121,16 +121,6 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
         let error = prune(command).unwrap_err();
         assert!(error.to_string().contains(expected), "{error}");
         assert_eq!(revision(&serving), standing.revision);
-        assert_eq!(
-            fs::read_dir(state)
-                .unwrap()
-                .filter(|entry| {
-                    let name = entry.as_ref().unwrap().file_name();
-                    name.to_string_lossy().starts_with(".probe")
-                })
-                .count(),
-            0
-        );
     };
     refuses(&missing, "No such file");
     // Another gateway has none of these sandboxes, whether or not it asks an interceptor.

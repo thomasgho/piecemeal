@@ -101,8 +101,11 @@ impl GatewayState {
                 self.deleted_ids.extend(name.end_node());
                 self.providers.detach_all(&basis.node);
             }
+            Event::ProfileAllowed { .. }
+            | Event::ProfileImported { .. }
+            | Event::ProviderAllowed { .. }
+            | Event::ProviderCreated { .. } => self.providers.apply(&basis.event),
             Event::ExportReleased { .. } | Event::LedgerRebased { .. } => {}
-            event => self.providers.apply(event),
         }
     }
 

@@ -7,6 +7,14 @@
 //! - `openshell`: a gateway's operations, in this process and over the socket
 //! - `model`: generated fleets and gateways, held to models that share no code with this one
 
+#![allow(
+    clippy::indexing_slicing,
+    clippy::panic,
+    clippy::unwrap_used,
+    clippy::string_slice,
+    clippy::wildcard_enum_match_arm
+)]
+
 mod cli;
 mod kernel;
 mod ledger;

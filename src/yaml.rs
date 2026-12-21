@@ -1,170 +1,86 @@
-use crate::error;
-use serde::Deserialize;
-use serde::de::{DeserializeOwned, Deserializer, Error, MapAccess, SeqAccess, Visitor};
-use std::cell::Cell;
-use std::collections::BTreeMap;
-use std::fmt;
+use crate::error::{self, Error, Result};
+use serde::de::DeserializeOwned;
+use serde_saphyr::{
+    DuplicateKeyPolicy, MergeKeyPolicy, SnippetMode, UserMessageFormatter, budget, options,
+    render_options,
+};
 use std::io::Read;
-use std::marker::PhantomData;
-use std::sync::mpsc;
-use std::thread;
-use std::time::Duration;
-
-const MAX_ITEMS: usize = 100_000;
-const MAX_TEXT: usize = 300;
-// The YAML reader takes time quadratic in how deeply a document nests, before anything
-// here sees it. A megabyte of brackets takes minutes.
-const DEADLINE: Duration = Duration::from_secs(10);
-
-thread_local! {
-    static ITEMS: Cell<usize> = const { Cell::new(0) };
-}
 
 /// Reads one YAML document of at most `limit` bytes.
-pub(crate) fn read<T>(input: impl Read, limit: u64) -> error::Result<T>
-where
-    T: DeserializeOwned + Send + 'static,
-{
+///
+/// The files come from people and agents, and are read strictly. A key may not appear twice.
+/// Text that YAML could also read as a number, a boolean or null must be quoted, so that a
+/// name is what its author sees. The library's limits on nesting, aliases and the number of
+/// values stop a small file from growing without bound.
+pub(crate) fn read<T: DeserializeOwned>(input: impl Read, limit: usize) -> Result<T> {
+    let options = options! {
+        budget: budget! {
+            max_reader_input_bytes: Some(limit),
+            max_documents: 1,
+        },
+        duplicate_keys: DuplicateKeyPolicy::Error,
+        merge_keys: MergeKeyPolicy::Error,
+        no_schema: true,
+    };
     let mut data = Vec::new();
-    input
-        .take(limit + 1)
-        .read_to_end(&mut data)
-        .map_err(error::Error::invalid)?;
+    let limit = limit as u64;
+    let mut input = input.take(limit + 1);
+    input.read_to_end(&mut data).map_err(Error::invalid)?;
     if data.len() as u64 > limit {
         return error::invalid(format!("the file exceeds {} MiB", limit / (1024 * 1024)));
     }
-    let (done, result) = mpsc::channel();
-    thread::spawn(move || {
-        ITEMS.set(0);
-        _ = done.send(serde_yaml_ng::from_slice(&data).map_err(error::Error::invalid));
-    });
-    let seconds = DEADLINE.as_secs();
-    result.recv_timeout(DEADLINE).map_err(|_| {
-        error::Error::invalid(format!("the file took more than {seconds} seconds to read"))
-    })?
+    serde_saphyr::from_slice_with_options(&data, options).map_err(|error| {
+        let plain = render_options! {
+            formatter: &UserMessageFormatter,
+            snippets: SnippetMode::Off,
+        };
+        Error::invalid(error.render_with_options(plain))
+    })
 }
 
-fn bounded<E: Error>(text: &str) -> Result<String, E> {
-    if text.len() > MAX_TEXT {
-        return Err(E::custom(format!("a value exceeds {MAX_TEXT} bytes")));
+#[cfg(test)]
+mod tests {
+    use super::read;
+    use std::collections::BTreeMap;
+    use std::time::{Duration, Instant};
+
+    type Lists = BTreeMap<String, Vec<String>>;
+
+    fn lists(text: &str) -> Result<Lists, String> {
+        read(text.as_bytes(), 1 << 20).map_err(|error| error.to_string())
     }
-    Ok(text.to_string())
-}
 
-/// A short string that was written as one. A YAML alias can repeat a long value without
-/// repeating its text, and a bare `null` or `1e3` is not a name anyone meant.
-pub(crate) struct PlainString(pub(crate) String);
-
-impl<'de> Deserialize<'de> for PlainString {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Written;
-
-        impl Visitor<'_> for Written {
-            type Value = PlainString;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("a string")
-            }
-
-            fn visit_str<E: Error>(self, text: &str) -> Result<PlainString, E> {
-                bounded(text).map(PlainString)
-            }
-        }
-
-        deserializer.deserialize_any(Written)
-    }
-}
-
-/// A short map key, taken as it is written.
-struct Key(String);
-
-impl<'de> Deserialize<'de> for Key {
-    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct Written;
-
-        impl Visitor<'_> for Written {
-            type Value = Key;
-
-            fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-                formatter.write_str("a key")
-            }
-
-            fn visit_str<E: Error>(self, text: &str) -> Result<Key, E> {
-                bounded(text).map(Key)
-            }
-        }
-
-        deserializer.deserialize_str(Written)
-    }
-}
-
-fn count<E: Error>() -> Result<(), E> {
-    let read = ITEMS.get() + 1;
-    if read > MAX_ITEMS {
-        return Err(E::custom(format!(
-            "the file holds more than {MAX_ITEMS} entries"
-        )));
-    }
-    ITEMS.set(read);
-    Ok(())
-}
-
-/// Reads a list while counting its items against one limit for the whole file. A YAML alias
-/// can repeat a list without repeating its text, so the size of the file is no bound.
-pub(crate) fn limited_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    struct Counted<T>(PhantomData<T>);
-
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for Counted<T> {
-        type Value = Vec<T>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-            formatter.write_str("a list")
-        }
-
-        fn visit_seq<A: SeqAccess<'de>>(self, mut list: A) -> Result<Vec<T>, A::Error> {
-            let mut items = Vec::new();
-            while let Some(item) = list.next_element()? {
-                count()?;
-                items.push(item);
-            }
-            Ok(items)
+    #[test]
+    fn text_that_could_be_another_value_must_be_quoted() {
+        let quoted = "a: [plain, 'no', '1', \"null\", '0x10', 1.2.3]";
+        let expected = ["plain", "no", "1", "null", "0x10", "1.2.3"];
+        assert_eq!(lists(quoted).unwrap()["a"], expected);
+        for bare in ["1", "1.0", "1e3", "0x10", "true", "null", "~"] {
+            assert!(lists(&format!("a: [{bare}]")).is_err(), "{bare}");
         }
     }
 
-    deserializer.deserialize_seq(Counted(PhantomData))
-}
-
-/// Reads a map under the same limit and refuses a key that appears twice.
-pub(crate) fn limited_map<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Deserialize<'de>,
-{
-    struct Counted<T>(PhantomData<T>);
-
-    impl<'de, T: Deserialize<'de>> Visitor<'de> for Counted<T> {
-        type Value = BTreeMap<String, T>;
-
-        fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
-            formatter.write_str("a map")
-        }
-
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-            let mut items = BTreeMap::new();
-            while let Some((Key(key), value)) = map.next_entry::<Key, T>()? {
-                count()?;
-                if items.contains_key(&key) {
-                    return Err(A::Error::custom(format!("{key} appears twice")));
-                }
-                items.insert(key, value);
-            }
-            Ok(items)
+    #[test]
+    fn what_could_be_read_in_two_ways_is_refused() {
+        for text in [
+            "a: [x]\na: [y]",
+            "a: [x]\n---\na: [y]",
+            "x: &x {a: [y]}\n<<: *x",
+        ] {
+            assert!(lists(text).is_err(), "{text}");
         }
     }
 
-    deserializer.deserialize_map(Counted(PhantomData))
+    #[test]
+    fn a_small_file_cannot_take_long_or_grow_without_bound() {
+        let started = Instant::now();
+        let deep = format!("a: {}", "[".repeat(1 << 19));
+        let item = vec!["x"; 1000].join(", ");
+        let aliases = format!("a: &a [{item}]\nb: [{}]", vec!["*a"; 10_000].join(", "));
+        for text in [deep, aliases] {
+            assert!(read::<serde_json::Value>(text.as_bytes(), 1 << 20).is_err());
+        }
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(read::<Lists>("a: [x]".as_bytes(), 3).is_err());
+    }
 }

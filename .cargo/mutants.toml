@@ -1,0 +1,19 @@
+# What decides what a sandbox may reach, and what is remembered. cargo mutants changes it in
+# small ways, and a change no test notices is one to look at.
+examine_globs = [
+    "src/decider.rs",
+    "src/catalog.rs",
+    "src/ledger/*.rs",
+    "src/openshell/adapter.rs",
+    "src/openshell/events.rs",
+    "src/openshell/policy.rs",
+    "src/openshell/providers.rs",
+    "src/openshell/prune.rs",
+    "src/openshell/reachability.rs",
+    "src/openshell/rebase.rs",
+    "src/openshell/release.rs",
+    "src/openshell/reports.rs",
+    "src/openshell/requests.rs",
+    "src/openshell/state.rs",
+]
+additional_cargo_test_args = ["--lib", "--test", "it"]
