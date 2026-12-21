@@ -563,6 +563,8 @@ fn reads_provider_requests() {
         let found = reason(import(json!({"profiles": [{"profile": github(fields)}]})));
         assert!(found.contains(expected), "{expected}: {found}");
     }
+    let most = json!({"endpoints": [{"host": "a.test", "ports": (1..1001).collect::<Vec<_>>()}]});
+    assert!(import(json!({"profiles": [{"profile": github(most)}]})).is_ok());
 }
 
 #[test]

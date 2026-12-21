@@ -513,10 +513,18 @@ fn name_reuse_is_delayed() {
     serving
         .observe("CreateSandbox", &created("a", "id-3"))
         .unwrap();
+    let other = serving.decide("CreateSandbox", &create("b", &[DOCS]), Caller::Person);
+    approved(other.unwrap());
+    serving
+        .observe("CreateSandbox", &created("b", "id-4"))
+        .unwrap();
     let again = serving
         .decide("UpdateConfig", &same, Caller::Person)
         .unwrap();
     assert_eq!(again, Ruling::Unaffected);
+    let elsewhere = update("b", json!({"policy": policy(&[DOCS])}));
+    let elsewhere = serving.decide("UpdateConfig", &elsewhere, Caller::Person);
+    assert_eq!(elsewhere.unwrap(), Ruling::Unaffected);
     end(&serving, "id-3");
     rests(make(&serving, &[DOCS]));
     thread::sleep(settles);

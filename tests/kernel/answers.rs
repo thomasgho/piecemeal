@@ -1,6 +1,8 @@
 use crate::support::command::write_script;
-use crate::support::{Scratch, strings};
+use crate::support::{CATALOG, Scratch, catalog, strings};
+use piecemeal::decider::{Decider, ExpectedNode, Grant, Ruling};
 use piecemeal::{Change, Decision, Kernel, Session};
+use serde_json::json;
 use std::path::Path;
 
 fn start(program: &Path, sources: &[&str], sinks: &[&str]) -> piecemeal::error::Result<Session> {
@@ -63,4 +65,42 @@ fn never_sends_injected_names() {
         let error = session.decide(&change).unwrap_err().to_string();
         assert!(error.contains("node name"), "{name:?}: {error}");
     }
+}
+
+/// A kernel that echoes each request, and answers additions and removals as it is told.
+fn kernel_that(scratch: &Scratch, name: &str, [add, remove]: [&str; 2]) -> Kernel {
+    let kernel = scratch.file(name);
+    let script = format!(
+        "while read -r line; do\n  echo \"$line\"\n  set -- $line\n  case $1 in\n    \
+         add) {add} ;;\n    remove) {remove} ;;\n  esac\ndone\n"
+    );
+    write_script(&kernel, &script);
+    Kernel::at_path(kernel)
+}
+
+#[test]
+fn a_wrong_kernel_is_a_fault_not_a_ruling() {
+    let scratch = Scratch::new("faults");
+    let catalog = catalog(CATALOG);
+    let grant = Grant {
+        basis: None,
+        subject: "default/a".into(),
+        expected_node: ExpectedNode::Either,
+        typed_by_person: true,
+        edges: vec![edge("default/a", "public")],
+        always_record: true,
+    };
+    let stops = kernel_that(&scratch, "stops", ["exit", "exit"]);
+    let decided = Decider::preview(&stops, &catalog, None, |ledger| ledger.decide(&grant));
+    let error = decided.unwrap_err().to_string();
+    assert!(error.contains("the kernel stopped"), "{error}");
+
+    let exposes = kernel_that(&scratch, "exposes", ["echo approve", "echo approve $2"]);
+    let ended = Decider::preview(&exposes, &catalog, None, |ledger| {
+        let decided = ledger.decide(&grant)?;
+        assert!(matches!(decided, Ruling::Approved { .. }), "{decided:?}");
+        ledger.end_grants("default/a", json!({}))
+    });
+    let error = ended.unwrap_err().to_string();
+    assert!(error.contains("was not simply approved"), "{error}");
 }

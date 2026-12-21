@@ -341,6 +341,34 @@ fn rejects_invalid_policies() {
     }
 }
 
+#[test]
+fn limits_policy_size() {
+    let padded = |size: usize| format!("{WRITER}#{}\n", "x".repeat(size - WRITER.len() - 2));
+    assert!(Policy::read(padded(4 << 20).as_bytes()).is_ok());
+    let error = Policy::read(padded((4 << 20) + 1).as_bytes()).unwrap_err();
+    assert!(error.to_string().contains("exceeds 4 MiB"), "{error}");
+
+    let reach = |count: usize, host: &str| {
+        let endpoints: Vec<String> = (0..count)
+            .map(|index| host.replace('#', &index.to_string()))
+            .map(|host| format!("{{host: '{host}', port: 443}}"))
+            .collect();
+        edges(&catalog(), "box", &policy(&endpoints.join(", ")))
+    };
+    assert!(reach(10_000, "h#.example").is_ok());
+    let error = reach(10_001, "h#.example").unwrap_err();
+    assert!(
+        error.to_string().contains("more than 10000 hosts"),
+        "{error}"
+    );
+    assert!(reach(100, "*.h#.example").is_ok());
+    let error = reach(101, "*.h#.example").unwrap_err();
+    assert!(
+        error.to_string().contains("more than 100 wildcard"),
+        "{error}"
+    );
+}
+
 struct Random(u64);
 
 impl Random {

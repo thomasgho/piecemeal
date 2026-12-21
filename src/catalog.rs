@@ -494,6 +494,14 @@ mod tests {
     }
 
     #[test]
+    fn reads_a_catalog_of_one_mebibyte() {
+        let padded = |size: usize| format!("{RELEASE}#{}\n", "x".repeat(size - RELEASE.len() - 2));
+        assert!(Catalog::read(padded(1 << 20).as_bytes()).is_ok());
+        let error = Catalog::read(padded((1 << 20) + 1).as_bytes()).unwrap_err();
+        assert!(error.to_string().contains("exceeds 1 MiB"), "{error}");
+    }
+
+    #[test]
     fn rejects_invalid_catalogs() {
         let docs = "https://docs.internal.test:443";
         for (old, new, reason) in [

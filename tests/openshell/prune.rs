@@ -8,6 +8,9 @@ use serde_json::{Value, json};
 use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+const SETTLES: Duration = Duration::from_secs(7);
 
 fn openshell_with(scratch: &Path, probe: &str, pages: &[(&str, &[&str])]) -> PathBuf {
     openshell_that_turns(scratch, [probe, probe], pages)
@@ -68,14 +71,16 @@ fn ends_grants_of_missing_sandboxes() {
         }
     };
     let catalog = catalog(CATALOG);
-    let pruning = Adapter::open(kernel(), catalog, ledger.clone()).unwrap();
-    let waited = Cell::new(false);
+    let pruning = Adapter::open(kernel(), catalog, ledger.clone())
+        .unwrap()
+        .with_time_to_carry_out(SETTLES);
+    let waited = Cell::new(None);
     let prune = |command: &Path| {
         let openshell = openshell::OpenshellCommand {
             path: command,
             gateway: "ours",
         };
-        openshell::prune(&pruning, &openshell, |_| waited.set(true))
+        openshell::prune(&pruning, &openshell, |wait| waited.set(Some(wait)))
     };
     let missing = state.join("missing");
     assert_eq!(
@@ -160,13 +165,14 @@ fn ends_grants_of_missing_sandboxes() {
     assert_eq!((grants("default/stays"), grants("default/leaves")), (2, 0));
     assert_eq!(grants("default/twice"), 2);
 
-    assert!(!waited.get() && report.freed_names.is_empty());
+    assert!(waited.get().is_none() && report.freed_names.is_empty());
 
     let pages: &[(&str, &[&str])] = &[("", &["id-1 stays"])];
     let standing = pruning.snapshot().unwrap();
     let answer = said(standing.revision, &standing.head);
     let report = prune(&openshell_with(state, &answer, pages)).unwrap();
-    assert!(waited.get() && report.deleted.is_empty());
+    assert_eq!(waited.get(), Some(SETTLES));
+    assert!(report.deleted.is_empty());
     assert_eq!(
         report.freed_names,
         [("default/twice".to_string(), standing.revision + 1)]
@@ -175,6 +181,28 @@ fn ends_grants_of_missing_sandboxes() {
 
     make("leaves", "id-4");
     assert_eq!(grants("default/leaves:2"), 2);
+}
+
+#[test]
+fn frees_a_name_no_sandbox_took() {
+    let ledger = scratch_ledger("untaken");
+    let serving = adapter(&ledger);
+    let made = serving.decide("CreateSandbox", &create("a", &[DOCS]), Caller::Person);
+    assert!(matches!(made.unwrap(), Ruling::Approved { .. }));
+    let standing = serving.snapshot().unwrap();
+    assert!(standing.sandboxes.is_empty());
+    let answer = format!(
+        "PM003: revision {} has the head {}",
+        standing.revision, standing.head
+    );
+    let command = openshell_with(ledger.parent().unwrap(), &answer, &[("", &[])]);
+    let openshell = openshell::OpenshellCommand {
+        path: &command,
+        gateway: "ours",
+    };
+    let report = openshell::prune(&serving, &openshell, |_| {}).unwrap();
+    let freed = [("default/a".to_string(), standing.revision + 1)];
+    assert_eq!(report.freed_names, freed);
 }
 
 #[test]

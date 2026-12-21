@@ -433,4 +433,17 @@ fn explains_what_would_be_allowed() {
     let told = on_ledger(&["explain", "2"], &other.ledger(), "");
     let told = String::from_utf8_lossy(&told.stdout);
     assert!(told.contains("without docs.internal.test:443"), "{told}");
+    let asked = "a policy for customers.internal.test:443, docs.internal.test:443, \
+                 inference.internal.test:443\n";
+    assert!(told.contains(asked), "{told}");
+}
+
+#[test]
+fn records_a_policy_asked_for_again() {
+    let ledger = Recorded::new();
+    let again = ledger.decide("record", known("writer"), WRITER, &[]);
+    assert_eq!(again.status.code(), Some(0));
+    let step = json!([{"decision": "approve", "newly_exposed": []}]);
+    assert_eq!(report(&again)["steps"], step);
+    assert_eq!(status(&ledger.ledger())["revision"], 3);
 }

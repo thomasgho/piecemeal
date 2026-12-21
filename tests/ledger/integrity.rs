@@ -128,19 +128,20 @@ fn detects_altered_entry() {
     );
 }
 
+const WRITER: [&str; 8] = [
+    "record",
+    "--create",
+    "--new-sandbox",
+    "writer",
+    "--policy",
+    "examples/writer.yaml",
+    "--catalog",
+    "examples/piecemeal.yaml",
+];
+
 #[test]
 fn chains_catalog_and_basis() {
     let scratch = Scratch::new("chained");
-    let writer = [
-        "record",
-        "--create",
-        "--new-sandbox",
-        "writer",
-        "--policy",
-        "examples/writer.yaml",
-        "--catalog",
-        "examples/piecemeal.yaml",
-    ];
     for (index, (statement, values)) in [
         (
             "UPDATE entry SET basis = replace(basis, 'customers.internal.test', ?1)",
@@ -157,11 +158,27 @@ fn chains_catalog_and_basis() {
     .enumerate()
     {
         let ledger = scratch.file(&format!("{index}.sqlite"));
-        assert!(on_ledger(&writer, &ledger, "").status.success());
+        assert!(on_ledger(&WRITER, &ledger, "").status.success());
         Forgery::of(&ledger).set(statement, values);
         refused(
             &on_ledger(&["status"], &ledger, ""),
             "revision 1 does not match its recorded head",
+        );
+    }
+}
+
+#[test]
+fn keeps_the_catalogs_sources_and_sinks() {
+    let scratch = Scratch::new("fleet");
+    for column in ["sources", "sinks"] {
+        let ledger = scratch.file(&format!("{column}.sqlite"));
+        assert!(on_ledger(&WRITER, &ledger, "").status.success());
+        let statement =
+            format!("UPDATE fleet SET {column} = json_insert({column}, '$[#]', 'other')");
+        Forgery::of(&ledger).set(&statement, &[]).chain_again();
+        refused(
+            &on_ledger(&["status"], &ledger, ""),
+            "the ledger's sources and sinks are not its catalog's",
         );
     }
 }
