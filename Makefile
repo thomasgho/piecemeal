@@ -1,4 +1,4 @@
-.PHONY: help setup fmt lint kernel test build check e2e mutants dependencies
+.PHONY: help setup fmt lint kernel test build check package e2e mutants dependencies
 
 help:
 	@echo 'make setup         Install the Git hooks'
@@ -8,6 +8,7 @@ help:
 	@echo 'make lint          Check formatting, Clippy and Lean'
 	@echo 'make build         Build a release into dist/'
 	@echo 'make check         Everything CI runs, except the audit of the dependencies'
+	@echo 'make package       Build and test the deb, the rpm and the archive (podman)'
 	@echo 'make dependencies  Audit the dependencies'
 	@echo 'make e2e           Run against a real OpenShell gateway'
 	@echo 'make mutants       Check that the Rust tests notice planted bugs (hours)'
@@ -41,6 +42,10 @@ build: kernel
 check: lint test build
 	cargo test --locked --test integration -- --ignored
 	bash .githooks/test.sh
+
+package:
+	podman build --file packaging/Containerfile --output dist/packages .
+	packaging/test.sh
 
 dependencies:
 	cargo deny --locked check

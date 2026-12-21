@@ -1,0 +1,33 @@
+name: piecemeal
+arch: amd64
+version: ${VERSION}
+license: Apache-2.0
+maintainer: The Piecemeal authors
+description: Decides whether a change to what agents' sandboxes may reach lets a secret out
+depends:
+  - git
+contents:
+  - src: dist/bin/piecemeal
+    dst: /usr/bin/piecemeal
+  - src: dist/libexec/piecemeal/kernel
+    dst: /usr/libexec/piecemeal/kernel
+  - src: packaging/piecemeal.service
+    dst: /usr/lib/systemd/user/piecemeal.service
+  - src: examples
+    dst: /usr/share/piecemeal/examples
+    type: tree
+  - src: LICENSE
+    dst: /usr/share/doc/piecemeal/LICENSE
+  - src: dist/LICENSES-lean
+    dst: /usr/share/doc/piecemeal/LICENSES-lean
+overrides:
+  deb:
+    depends:
+      - libc6 (>= 2.28)
+      - libgcc-s1
+      - git
+  rpm:
+    depends:
+      - glibc >= 2.28
+      - libgcc
+      - git

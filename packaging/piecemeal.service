@@ -1,0 +1,15 @@
+[Unit]
+Description=Piecemeal, asked by the OpenShell gateway before it commits a change
+Before=openshell-gateway.service
+ConditionPathExists=%S/piecemeal/ledger.sqlite
+
+[Service]
+StateDirectory=piecemeal
+StateDirectoryMode=0700
+ExecStart=/usr/bin/piecemeal serve --enforce --state %S/piecemeal --catalog %E/piecemeal/piecemeal.yaml
+Restart=on-failure
+RestartSec=5s
+UMask=0077
+
+[Install]
+WantedBy=default.target

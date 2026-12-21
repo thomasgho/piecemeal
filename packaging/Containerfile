@@ -1,0 +1,22 @@
+# Builds the packages against glibc 2.28, the oldest that OpenShell supports.
+FROM ghcr.io/goreleaser/nfpm:v2.49.2@sha256:e99e1949b642d2062086ad5d26e83259ff063ee5e05d7dfec2d031af6d3e9c61 AS nfpm
+
+FROM quay.io/pypa/manylinux_2_28_x86_64@sha256:70ef1f19865cfe172f19bc340a8937d119f29a00822803ae3f1880a6e5ae4de7 AS build
+ENV PATH=/opt/lean/bin:/root/.cargo/bin:$PATH
+RUN dnf install -y zstd && dnf clean all
+WORKDIR /setup
+COPY packaging/install-lean.sh kernel/lean-toolchain rust-toolchain.toml ./
+RUN ./install-lean.sh /opt/lean lean-toolchain
+RUN curl -fsSLO https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknown-linux-gnu/rustup-init \
+  && echo 'dd881cd289f588cae10e098b675fe77e2dc66cba7246a2ef2381f33a0f363c13  rustup-init' | sha256sum --check \
+  && chmod +x rustup-init \
+  && ./rustup-init -y --profile minimal --default-toolchain none \
+  && rustup show active-toolchain || rustup toolchain install
+WORKDIR /src
+COPY . .
+RUN make build
+COPY --from=nfpm /usr/bin/nfpm /usr/local/bin/nfpm
+RUN cp /opt/lean/LICENSES dist/LICENSES-lean && packaging/package.sh
+
+FROM scratch
+COPY --from=build /src/dist/packages /

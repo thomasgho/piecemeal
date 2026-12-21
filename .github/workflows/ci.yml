@@ -46,14 +46,8 @@ jobs:
 
       - name: Install Lean
         run: |
-          version=$(sed -n 's/^leanprover\/lean4:v//p' kernel/lean-toolchain)
-          [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
-          url="https://github.com/leanprover/lean4/releases/download/v$version"
-          curl -fsSL --retry 3 "$url/lean-$version-linux.tar.zst" -o "$RUNNER_TEMP/lean.tar.zst"
-          sha=7b808df6098591a7f3ce1d473e7a6d55043683fc9fb35242db744ce871f25a43
-          echo "$sha  $RUNNER_TEMP/lean.tar.zst" | sha256sum --check
-          tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP"
-          echo "$RUNNER_TEMP/lean-$version-linux/bin" >> "$GITHUB_PATH"
+          packaging/install-lean.sh "$RUNNER_TEMP/lean" kernel/lean-toolchain
+          echo "$RUNNER_TEMP/lean/bin" >> "$GITHUB_PATH"
 
       - name: Install Rust
         run: rustup show active-toolchain
