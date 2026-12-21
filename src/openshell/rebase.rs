@@ -49,12 +49,12 @@ fn again(gate: &Gate, revision: usize, entry: &Entry) -> Result<()> {
         Event::Released { to, served, .. } => {
             return match unserved(gate.catalog(), &record.node, to, served) {
                 Some(reason) => unresolved(reason),
-                None => gate.note(&record.node, record.basis()).map(drop),
+                None => gate.note(&record.node, &record.basis()).map(drop),
             };
         }
         // What the gateway reported is true under any catalog.
-        Event::Deleted { .. } => return retire(gate, &record).map(drop),
-        _ => return gate.note(&record.node, record.basis()).map(drop),
+        Event::Deleted { .. } => return gate.turn(|turn| retire(turn, &record)).map(drop),
+        _ => return gate.note(&record.node, &record.basis()).map(drop),
     }
     let policy = record.policy();
     let edges = match edges(gate.catalog(), &record.node, &policy) {

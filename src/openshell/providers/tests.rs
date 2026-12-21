@@ -121,7 +121,7 @@ fn a_profile_or_provider_in_use_is_not_widened() {
     for profile in ["team/git", "git"] {
         let reason = providers.may_reach(profile, &wider).unwrap_err();
         assert!(
-            reason.contains("has or had the provider team/mine"),
+            reason.contains("has or had a provider of the type"),
             "{reason}"
         );
     }

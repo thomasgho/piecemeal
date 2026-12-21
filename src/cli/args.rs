@@ -27,6 +27,8 @@ pub(super) const HELP: &str = "Piecemeal · Offline information-flow checks
   rebase --state DIR --catalog FILE Decide a ledger's history again under another catalog
   serve --state DIR [--config FILE] [--enforce] [--trace FILE]
                                     Decide an OpenShell gateway's operations as it asks
+  prune --state DIR --gateway NAME [--config FILE]
+                                    End the grants of sandboxes the gateway has no longer
   export prepare STORE --from REPO --at COMMIT --path PATH --state DIR
                                     Copy a file of a store at a commit, for review
   export inspect EXPORT --state DIR Show an export's files and its digest
@@ -52,8 +54,11 @@ serve answers a gateway as an interceptor, on a socket in DIR, and keeps its
 ledger there. It reads the catalog, piecemeal.yaml by default. Without --enforce
 it allows every operation and logs what it would have refused. What it records
 then knows less than the fleet does, so a state directory keeps to the way it
-was first served, with --enforce or without. With --trace each operation it was asked about is appended to FILE
-with its answer.
+was first served, with --enforce or without. With --trace each operation it was
+asked about is appended to FILE with its answer.
+prune asks the gateway, by the name openshell has it registered under, which
+sandboxes there are, once it has made sure that the gateway asks the serve that
+keeps DIR. A gateway does not say when the deletion of a running sandbox is done.
 An export holds one file of a store's repository at a full commit id, and a
 manifest whose digest names exactly those bytes. declassify takes that digest
 again, records who released the export for which sink and why, and puts its
@@ -65,7 +70,8 @@ Exit 0 means approved or verified, 1 a rejected step or a failed audit replay,
 A ledger that no longer replays is an error.";
 
 const UNKNOWN: &str = "Unknown arguments. Run piecemeal --help.";
-const VALUED: [&str; 17] = [
+const VALUED: [&str; 18] = [
+    "--gateway",
     "--ledger",
     "--out",
     "--expected-head",
@@ -129,6 +135,11 @@ pub(super) enum Command {
         state: PathBuf,
         mode: Mode,
         trace: Option<PathBuf>,
+    },
+    Prune {
+        state: PathBuf,
+        config: PathBuf,
+        gateway: String,
     },
     ExportPrepare {
         state: PathBuf,
@@ -421,6 +432,11 @@ impl Command {
                 sink: given.text("--to")?,
                 reason: given.text("--reason")?,
             },
+            Some("prune") => Self::Prune {
+                state: given.required("--state")?,
+                config: given.config(),
+                gateway: given.text("--gateway")?,
+            },
             Some("serve") => Self::Serve {
                 config: given
                     .option("--config")
@@ -564,6 +580,14 @@ mod tests {
                     digest: "d".into(),
                     sink: "out".into(),
                     reason: "why".into(),
+                },
+            ),
+            (
+                "prune --state s --config c.yaml --gateway g",
+                Command::Prune {
+                    state: "s".into(),
+                    config: "c.yaml".into(),
+                    gateway: "g".into(),
                 },
             ),
             (

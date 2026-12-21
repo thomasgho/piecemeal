@@ -294,6 +294,18 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     );
     let labelled = json!({"own": "1", "piecemeal/profile": "team/git"});
     assert_eq!(patch.value, Some(value(&labelled)));
+    // What asks whose interceptor this is is refused, and by nothing else than an answer.
+    let probe = json!({"profiles": [{"profile": {"id": "piecemeal:0"}}]});
+    for answer in [
+        served.modify("ImportProviderProfiles", probe.clone()),
+        served.evaluate("ImportProviderProfiles", "user", probe.clone()),
+    ] {
+        assert!(!answer.allowed && answer.patches.is_empty());
+        assert!(
+            answer.reason.starts_with("PM003: revision 0 has the head "),
+            "{answer:?}"
+        );
+    }
     let nothing = served.modify("ImportProviderProfiles", json!({"profiles": 1.0}));
     assert!(nothing.allowed && nothing.patches.is_empty());
     let extension = manifest.extension.unwrap();

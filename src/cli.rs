@@ -1,4 +1,5 @@
 mod args;
+mod prune;
 mod release;
 mod report;
 mod serve;
@@ -62,6 +63,11 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             mode,
             trace,
         } => serve::serve(&config, &state, mode, trace.as_deref()),
+        Command::Prune {
+            state,
+            config,
+            gateway,
+        } => prune::prune(&state, &config, &gateway),
         Command::ExportPrepare {
             state,
             config,
@@ -177,17 +183,20 @@ fn private_directory(state: &Path) -> Result<PathBuf> {
 /// and then written to, so two interceptors on one ledger could each miss what the other
 /// was told. The lock is SQLite's, on a database that stays empty.
 fn claim(state: &Path) -> Result<Connection> {
-    let path = state.join(LOCK);
-    let taken = Connection::open(&path).and_then(|lock| {
-        lock.busy_timeout(Duration::ZERO)?;
+    let busy = "an interceptor is serving this state. Stop it first";
+    named(state, exclusive(&state.join(LOCK), Duration::ZERO, busy))
+}
+
+/// Holds a file against other processes until the connection is dropped. What to say if one
+/// has it for longer than the caller waits.
+fn exclusive(path: &Path, wait: Duration, busy: &str) -> Result<Connection> {
+    let taken = Connection::open(path).and_then(|lock| {
+        lock.busy_timeout(wait)?;
         lock.execute_batch("BEGIN EXCLUSIVE")?;
         Ok(lock)
     });
     taken.map_err(|error| match error.sqlite_error_code() {
-        Some(ErrorCode::DatabaseBusy) => Error::ledger(format!(
-            "{}: an interceptor is serving this state. Stop it first",
-            state.display()
-        )),
+        Some(ErrorCode::DatabaseBusy) => Error::ledger(busy),
         _ => Error::ledger(error).within(path.display()),
     })
 }

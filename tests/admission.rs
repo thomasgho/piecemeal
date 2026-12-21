@@ -9,6 +9,7 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::thread;
+use std::time::Duration;
 
 const CATALOG: &str = include_str!("../examples/release/piecemeal.yaml");
 
@@ -44,7 +45,10 @@ fn gate(ledger: &Path) -> Adapter {
 
 fn with_catalog(ledger: &Path, catalog: Catalog) -> Adapter {
     let gate = Gate::new(kernel(), catalog, ledger.to_path_buf());
-    Adapter::open(gate, Mode::Enforcing).unwrap().0
+    Adapter::open(gate, Mode::Enforcing)
+        .unwrap()
+        .0
+        .settling_in(Duration::ZERO)
 }
 
 fn policy(hosts: &[&str]) -> Value {
@@ -864,7 +868,12 @@ fn a_gate_does_not_answer_from_a_history_another_gate_moved_on() {
         first.decide(&sender).unwrap(),
         Ruling::Approved { revision: 1, .. }
     ));
-    assert_eq!(second.retire("default/a", json!({})).unwrap(), Some(2));
+    assert_eq!(
+        second
+            .turn(|turn| turn.retire("default/a", &json!({})))
+            .unwrap(),
+        Some(2)
+    );
     // The grant is no longer in force, so it is decided again and not waved through.
     assert!(matches!(
         first.decide(&sender).unwrap(),
@@ -880,7 +889,12 @@ fn a_gate_does_not_answer_from_a_history_another_gate_moved_on() {
         first.decide(&writer).unwrap(),
         Ruling::Rejected { revision: 4, .. }
     ));
-    assert_eq!(second.retire("default/a", json!({})).unwrap(), Some(5));
+    assert_eq!(
+        second
+            .turn(|turn| turn.retire("default/a", &json!({})))
+            .unwrap(),
+        Some(5)
+    );
     assert!(matches!(
         first.decide(&writer).unwrap(),
         Ruling::Approved { revision: 6, .. }
@@ -1469,7 +1483,7 @@ fn an_entry_that_says_more_than_is_read_stops_the_interceptor() {
     let gate = Gate::new(kernel(), catalog(), ledger.clone());
     let more = json!({"node": "default/a", "sandbox": "default/a", "event": "granted",
         "creating": true, "endpoints": [], "advisory": true});
-    gate.note("default/a", more).unwrap();
+    gate.note("default/a", &more).unwrap();
     drop(gate);
     let error = Adapter::open(Gate::new(kernel(), catalog(), ledger), Mode::Enforcing);
     let error = error.err().unwrap().to_string();
@@ -1564,7 +1578,7 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
         other => panic!("{other:?}"),
     }
     let wider = import("records", &[CUSTOMERS, DOCS, COLLECTOR]);
-    unresolved(wider, "has or had the provider default/mine");
+    unresolved(wider, "has or had a provider of the type default/records");
     assert_eq!(import("records", &[DOCS]), Ruling::Unaffected);
 
     // A provider is attached to a sandbox the gateway reported, and is a change like another.
@@ -1597,7 +1611,7 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
     approved(provide("bare", "bare"));
     provided("bare");
     approved(attach("agent", "bare"));
-    unresolved(import("bare", &[COLLECTOR]), "default/bare");
+    unresolved(import("bare", &[COLLECTOR]), "of the type default/bare");
 
     // The ledger holds all of it: an interceptor that starts again answers the same, also
     // under another catalog, and a deleted sandbox no longer has a provider.
@@ -1721,7 +1735,6 @@ fn releases_that_arrive_together_are_recorded_once() {
         let catalog = Catalog::read(listed.as_bytes()).unwrap();
         Gate::new(kernel(), catalog, ledger.clone())
     };
-    open().note("release", json!({"note": 0})).unwrap();
     let release = |export: usize| openshell::Release {
         export: format!("exp_{export:012}"),
         digest: "sha256:00".into(),
@@ -1752,11 +1765,283 @@ fn releases_that_arrive_together_are_recorded_once() {
         head: None,
     };
     let (history, _) = ledger::verified(&kernel(), &recorded).unwrap();
-    assert_eq!(history.entries.len(), 9);
+    assert_eq!(history.entries.len(), 8);
 
     // A catalog the ledger was not started with says nothing of what was released.
     let other = Catalog::read(listed.replace("  docs:", "  wiki:").as_bytes()).unwrap();
     let other = Gate::new(kernel(), other, ledger.clone());
     let error = openshell::release(&other, &release(0)).unwrap_err();
     assert!(error.to_string().contains("another catalog"), "{error}");
+}
+
+/// An `openshell` that answers from files: what it says to a probe, and a page of sandboxes
+/// for each token.
+fn openshell_with(scratch: &Path, probe: &str, pages: &[(&str, &[&str])]) -> PathBuf {
+    // It is held to one gateway in every call.
+    let mut script = "#!/bin/sh\n[ \"$1 $2\" = '--gateway ours' ] || exit 3\nshift 2\n".to_string();
+    script += "case \"$*\" in\n";
+    script += &format!("  'provider profile import'*) echo \"{probe}\" >&2; exit 1 ;;\n");
+    // The first page is asked for without a token, so what matches it comes last.
+    for (index, (token, ids)) in pages
+        .iter()
+        .enumerate()
+        .skip(1)
+        .chain(pages.iter().enumerate().take(1))
+    {
+        let next = pages.get(index + 1).map_or("", |(next, _)| next);
+        let listed: Vec<Value> = ids.iter().map(|id| json!({"id": id})).collect();
+        let page = json!({"sandboxes": listed, "next_page_token": next});
+        let asked = match token.is_empty() {
+            true => "'sandbox list --all-workspaces'*".to_string(),
+            false => format!("*'--page-token {token}'"),
+        };
+        script += &format!("  {asked}) echo '{page}' ;;\n");
+    }
+    script += "  *) echo unexpected >&2; exit 2 ;;\nesac\n";
+    let command = scratch.join("openshell");
+    // Written by another process, so that no thread of this one holds it open for writing.
+    let mut writing = std::process::Command::new("sh")
+        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
+        .arg(&command)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut input = writing.stdin.take().unwrap();
+    std::io::Write::write_all(&mut input, script.as_bytes()).unwrap();
+    drop(input);
+    assert!(writing.wait().unwrap().success());
+    command
+}
+
+#[test]
+fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
+    let ledger = scratch("prune");
+    let state = ledger.parent().unwrap();
+    let serving = gate(&ledger);
+    let make = |name: &str, id: &str| {
+        let made = serving.decide("CreateSandbox", &create(name, &[DOCS]), None);
+        assert!(matches!(made.unwrap(), Ruling::Approved { .. }));
+        if !id.is_empty() {
+            serving
+                .observe("CreateSandbox", &created(name, id))
+                .unwrap();
+        }
+    };
+    let catalog = Catalog::read(CATALOG.as_bytes()).unwrap();
+    let pruning = Adapter::resume(Gate::new(kernel(), catalog, ledger.clone())).unwrap();
+    let prune = |command: &Path| {
+        let openshell = openshell::Openshell {
+            command,
+            gateway: "ours",
+        };
+        openshell::prune(&pruning, &openshell, state)
+    };
+    // Nothing is asked where the ledger holds no sandbox.
+    let missing = state.join("missing");
+    assert_eq!(prune(&missing).unwrap(), (0, vec![]));
+
+    make("stays", "id-1");
+    make("leaves", "id-2");
+    make("twice", "id-3");
+    make("twice", "");
+    let standing = pruning.standing().unwrap();
+    assert_eq!(standing.sandboxes.len(), 3);
+    assert_eq!(standing.revision, revision(&serving));
+    assert_eq!(
+        serving.head_at(standing.revision).unwrap(),
+        Some(standing.head.clone())
+    );
+    assert_eq!(serving.head_at(standing.revision + 1).unwrap(), None);
+
+    let refuses = |command: &Path, expected: &str| {
+        let error = prune(command).unwrap_err();
+        assert!(error.to_string().contains(expected), "{error}");
+        assert_eq!(revision(&serving), standing.revision);
+        assert_eq!(
+            fs::read_dir(state)
+                .unwrap()
+                .filter(|entry| {
+                    let name = entry.as_ref().unwrap().file_name();
+                    name.to_string_lossy().starts_with(".probe")
+                })
+                .count(),
+            0
+        );
+    };
+    refuses(&missing, "No such file");
+    // Another gateway has none of these sandboxes, whether or not it asks an interceptor.
+    let empty: &[(&str, &[&str])] = &[("", &[])];
+    let elsewhere = openshell_with(state, "id is not a valid profile id", empty);
+    refuses(
+        &elsewhere,
+        "did not answer as one that asks the interceptor",
+    );
+    let said =
+        |revision: usize, head: &str| format!("PM003: revision {revision} has the head {head}");
+    let zeros = "0".repeat(64);
+    for other in [
+        said(standing.revision, &zeros),
+        said(standing.revision + 1, &standing.head),
+        format!("another matter: {}", standing.head),
+    ] {
+        refuses(&openshell_with(state, &other, empty), "did not answer");
+    }
+
+    // The answer as the command prints it, broken over lines behind a border.
+    let (start, end) = standing.head.split_at(40);
+    let answer = format!(
+        "  | PM003: revision {} has\n  | the head {start}\n  | {end}",
+        standing.revision
+    );
+    refuses(&openshell_with(state, &answer, &[]), "were not listed");
+    refuses(
+        &openshell_with(state, &answer, &[("", &["id-1", ""])]),
+        "not one this version reads",
+    );
+    refuses(
+        &openshell_with(state, &answer, &[("", &["id-1", "id-2 "])]),
+        "not one this version reads",
+    );
+
+    let pages: &[(&str, &[&str])] = &[("", &["id-9"]), ("next", &["id-1"])];
+    let circle: &[(&str, &[&str])] = &[("", &["id-1"]), ("next", &["id-2"]), ("next", &[])];
+    refuses(&openshell_with(state, &answer, circle), "in a circle");
+    let (held, gone) = prune(&openshell_with(state, &answer, pages)).unwrap();
+    assert_eq!(held, 3);
+    let told: Vec<_> = gone
+        .iter()
+        .map(|gone| (gone.sandbox.as_str(), gone.ended.is_some()))
+        .collect();
+    // A second creation under a name may still be to come, so it keeps its grants.
+    assert_eq!(told, [("default/leaves", true), ("default/twice", false)]);
+    let grants = |node: &str| {
+        let read = |history: &ledger::History| history.grants(node).len();
+        serving.gate().history(read).unwrap().unwrap()
+    };
+    assert_eq!((grants("default/stays"), grants("default/leaves")), (2, 0));
+    assert_eq!(grants("default/twice"), 2);
+
+    // The interceptor goes on from there: the name is of a new sandbox.
+    make("leaves", "id-4");
+    assert_eq!(grants("default/leaves:2"), 2);
+}
+
+/// Another process ends grants while an interceptor decides. What is decided for a name is
+/// for the sandbox it stands for in the ledger the decision is recorded in.
+#[test]
+fn a_decision_is_for_the_sandbox_a_name_stands_for_when_it_is_recorded() {
+    let ledger = scratch("interleaved");
+    let serving = gate(&ledger);
+    let make = |name: &str| {
+        let made = serving.decide("CreateSandbox", &create(name, &[DOCS]), None);
+        assert!(matches!(made.unwrap(), Ruling::Approved { .. }));
+    };
+    let (telling, told) = std::sync::mpsc::channel::<String>();
+    let (done, ended) = std::sync::mpsc::channel::<()>();
+    thread::scope(|scope| {
+        scope.spawn(|| {
+            let ending = gate(&ledger);
+            for id in told {
+                ending.gone(&id).unwrap();
+                done.send(()).unwrap();
+            }
+        });
+        for round in 0..200 {
+            let (name, id) = (format!("n{round}"), format!("id-{round}"));
+            make(&name);
+            serving
+                .observe("CreateSandbox", &created(&name, &id))
+                .unwrap();
+            telling.send(id).unwrap();
+            // Every other time the end comes first for certain, and else they race.
+            if round % 2 == 0 {
+                ended.recv().unwrap();
+                make(&name);
+            } else {
+                make(&name);
+                ended.recv().unwrap();
+            }
+        }
+        drop(telling);
+    });
+    // Each grant is of the node the name stood for by the entries before it.
+    let recorded = Ledger {
+        path: ledger,
+        head: None,
+    };
+    let (history, _) = ledger::verified(&kernel(), &recorded).unwrap();
+    let mut ended = std::collections::BTreeSet::new();
+    let mut after = 0;
+    for entry in &history.entries {
+        let basis = entry.basis.as_ref().unwrap();
+        let record = openshell::Record::read(basis).unwrap();
+        let node = match ended.contains(&record.sandbox) {
+            true => format!("{}:2", record.sandbox),
+            false => record.sandbox.clone(),
+        };
+        assert_eq!(record.node, node);
+        after += usize::from(node != record.sandbox);
+        if basis["event"] == "deleted" {
+            ended.insert(record.sandbox);
+        }
+    }
+    assert!(after >= 100, "{after} of 200 came after");
+}
+
+/// The gateway looks a sandbox up by its name once a change was let through, and by then the
+/// name may be of the next sandbox. So a name that was given back rests for a while.
+#[test]
+fn a_change_on_its_way_does_not_reach_the_next_sandbox_of_the_name() {
+    let ledger = scratch("settling");
+    let open = |settles| gate(&ledger).settling_in(settles);
+    let serving = open(Duration::from_secs(60));
+    let make = |serving: &Adapter, hosts: &[&str]| {
+        serving
+            .decide("CreateSandbox", &create("a", hosts), None)
+            .unwrap()
+    };
+    let rests = |ruling: Ruling| match ruling {
+        Ruling::Unresolved(reason) => {
+            assert!(reason.contains("may still be on its way"), "{reason}")
+        }
+        other => panic!("{other:?}"),
+    };
+    let approved =
+        |ruling: Ruling| assert!(matches!(ruling, Ruling::Approved { .. }), "{ruling:?}");
+    let end = |serving: &Adapter, id: &str| {
+        let gone = deleted(id, "DELETION_OUTCOME_COMPLETED");
+        assert!(serving.observe("DeleteSandbox", &gone).unwrap().is_some());
+    };
+    // A name nobody had before is free at once.
+    approved(make(&serving, &[DOCS]));
+    serving
+        .observe("CreateSandbox", &created("a", "id-1"))
+        .unwrap();
+    end(&serving, "id-1");
+    // One that starts again does not know what the last one let through.
+    rests(make(&serving, &[CUSTOMERS]));
+
+    let settles = Duration::from_millis(400);
+    let serving = open(settles);
+    thread::sleep(settles);
+    approved(make(&serving, &[CUSTOMERS]));
+    serving
+        .observe("CreateSandbox", &created("a", "id-2"))
+        .unwrap();
+    // The gateway holds a sandbox that asks to its own id, so its changes do not count.
+    let same = update("a", json!({"policy": policy(&[CUSTOMERS])}));
+    let own = serving.decide("UpdateConfig", &same, Some("id-2")).unwrap();
+    assert_eq!(own, Ruling::Unaffected);
+    end(&serving, "id-2");
+    approved(make(&serving, &[CUSTOMERS]));
+    serving
+        .observe("CreateSandbox", &created("a", "id-3"))
+        .unwrap();
+    // A person's change may be on its way though it tells nothing new.
+    let again = serving.decide("UpdateConfig", &same, None).unwrap();
+    assert_eq!(again, Ruling::Unaffected);
+    end(&serving, "id-3");
+    rests(make(&serving, &[DOCS]));
+    thread::sleep(settles);
+    approved(make(&serving, &[DOCS]));
 }

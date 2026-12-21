@@ -145,8 +145,9 @@ pub fn edges(catalog: &Catalog, sandbox: &str, policy: &Policy) -> Result<BTreeS
         return unresolved(reason.clone());
     }
     let endpoints: BTreeSet<&Endpoint> = policy.endpoints.iter().collect();
-    if endpoints.len() > MAX_ENDPOINTS {
-        let limit = format!("the policy names more than {MAX_ENDPOINTS} endpoints");
+    let places: usize = endpoints.iter().map(|endpoint| endpoint.ports.len()).sum();
+    if places > MAX_ENDPOINTS {
+        let limit = format!("the policy names more than {MAX_ENDPOINTS} hosts and ports");
         return Err(Failure::Invalid(limit));
     }
     let hosts: BTreeSet<&str> = endpoints

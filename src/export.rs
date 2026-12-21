@@ -5,6 +5,7 @@
 use crate::error::{self, Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
@@ -274,58 +275,94 @@ fn is_plain_name(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|c| c.is_ascii_alphanumeric())
 }
 
+/// The regular files under a directory, by their paths in it. None if there is anything else
+/// but directories, such as a link, which would serve what is somewhere else.
+fn regular(directory: &Path) -> std::io::Result<Option<BTreeSet<PathBuf>>> {
+    let (mut found, mut open) = (BTreeSet::new(), vec![PathBuf::new()]);
+    while let Some(inner) = open.pop() {
+        // Joined with nothing, the path would end in a slash and follow a link.
+        let here = match inner.as_os_str().is_empty() {
+            true => directory.to_path_buf(),
+            false => directory.join(&inner),
+        };
+        if !fs::symlink_metadata(&here)?.is_dir() {
+            return Ok(None);
+        }
+        for entry in fs::read_dir(&here)? {
+            let entry = entry?;
+            let (kind, path) = (entry.file_type()?, inner.join(entry.file_name()));
+            match (kind.is_dir(), kind.is_file()) {
+                (true, _) => open.push(path),
+                (_, true) => _ = found.insert(path),
+                _ => return Ok(None),
+            }
+        }
+    }
+    Ok(Some(found))
+}
+
 /// Whether a directory holds the files of an export and nothing else.
 fn holds(directory: &Path, manifest: &Manifest) -> bool {
-    fn count(directory: &Path) -> std::io::Result<usize> {
-        fs::read_dir(directory)?.try_fold(0, |files, entry| {
-            let entry = entry?;
-            Ok(files
-                + match entry.file_type()?.is_dir() {
-                    true => count(&entry.path())?,
-                    false => 1,
-                })
-        })
-    }
-    let same = |listed: &File| {
-        let there = fs::read(directory.join(&listed.path));
-        there.is_ok_and(|bytes| sha256(&bytes) == listed.sha256)
+    let listed: BTreeSet<PathBuf> = manifest
+        .files
+        .iter()
+        .map(|file| file.path.clone().into())
+        .collect();
+    let same = |file: &File| {
+        let there = fs::read(directory.join(&file.path));
+        there.is_ok_and(|bytes| sha256(&bytes) == file.sha256)
     };
-    manifest.files.iter().all(same)
-        && count(directory).is_ok_and(|files| files == manifest.files.len())
+    matches!(regular(directory), Ok(Some(found)) if found == listed)
+        && manifest.files.iter().all(same)
+}
+
+/// Removes whatever is at a path, and not what a link there leads to.
+fn clear(path: &Path) -> std::io::Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error),
+        Ok(there) if there.is_dir() => fs::remove_dir_all(path),
+        Ok(_) => fs::remove_file(path),
+    }
 }
 
 /// Puts the files of the export with a digest where what was released is served from,
 /// under its name. What is served is the bytes that were checked and nothing else: they are
-/// laid out beside it first, and take the place of whatever was there.
+/// laid out beside that directory first, and take the place of whatever was there.
+///
+/// One caller at a time. If it is cut short nothing or the old files may be served until it
+/// runs again.
 pub fn publish(exports: &Path, id: &str, digest: &str, released: &Path) -> Result<()> {
     let manifest = inspect(exports, id)?;
     if manifest.digest() != digest {
         return error::invalid(format!("{digest} is not the digest of {id}"));
     }
     let home = released.join(id);
+    let failed = |error: std::io::Error| Error::ledger(format!("{}: {error}", home.display()));
+    let synced = || fs::File::open(released)?.sync_all();
+    let beside = released.parent().unwrap_or(released);
+    let (ready, replaced) = (beside.join(".ready"), beside.join(".replaced"));
+    // What an earlier run left, before anything else.
+    clear(&ready)
+        .and_then(|()| clear(&replaced))
+        .map_err(failed)?;
     if holds(&home, &manifest) {
-        return Ok(());
+        return synced().map_err(failed);
     }
-    let aside = |what: &str| released.join(format!(".{what}-{id}-{}", std::process::id()));
-    let (ready, replaced) = (aside("ready"), aside("replaced"));
+    fs::create_dir_all(released).map_err(failed)?;
     for listed in &manifest.files {
         let content = content(exports, id, listed)?;
         place(&ready.join(&listed.path), &content)?;
     }
-    let _ = fs::rename(&home, &replaced);
-    let swapped = fs::rename(&ready, &home).and_then(|()| fs::File::open(released)?.sync_all());
-    let _ = fs::remove_dir_all(&ready);
-    // Another process may have published the same export first.
-    if swapped.is_err() && !holds(&home, &manifest) {
-        let _ = fs::rename(&replaced, &home);
-    }
-    let _ = fs::remove_dir_all(&replaced);
-    match swapped {
-        Err(error) if !holds(&home, &manifest) => {
-            error::ledger(format!("{}: {error}", home.display()))
-        }
-        _ => Ok(()),
-    }
+    let aside = match fs::rename(&home, &replaced) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        moved => moved,
+    };
+    aside
+        .and_then(|()| fs::rename(&ready, &home))
+        .and_then(|()| synced())
+        .map_err(failed)?;
+    clear(&replaced).map_err(failed)
 }
 
 #[cfg(test)]
@@ -410,6 +447,35 @@ mod tests {
         for place in [served.parent().unwrap(), &released.join(&id), &released] {
             assert_eq!(fs::read_dir(place).unwrap().count(), 1);
         }
+        // A link serves what is somewhere else, whatever it leads to now.
+        let outside = scratch.join("outside");
+        fs::rename(served.parent().unwrap(), &outside).unwrap();
+        std::os::unix::fs::symlink(&outside, served.parent().unwrap()).unwrap();
+        for left in [".ready", ".replaced"] {
+            fs::create_dir(scratch.join(left)).unwrap();
+            fs::write(scratch.join(left).join("more.txt"), "canary\n").unwrap();
+        }
+        publish(&exports, &id, &digest, &released).unwrap();
+        let parent = fs::symlink_metadata(served.parent().unwrap()).unwrap();
+        assert!(parent.is_dir() && fs::read_dir(&released).unwrap().count() == 1);
+        assert_eq!(fs::read_dir(released.join(&id)).unwrap().count(), 1);
+        // So does a link in the place of the file, though the bytes are right.
+        fs::copy(&served, scratch.join("same.md")).unwrap();
+        fs::remove_file(&served).unwrap();
+        std::os::unix::fs::symlink(scratch.join("same.md"), &served).unwrap();
+        publish(&exports, &id, &digest, &released).unwrap();
+        assert!(fs::symlink_metadata(&served).unwrap().is_file());
+        // So does one in the place of the whole export, or a file there.
+        let home = released.join(&id);
+        fs::rename(&home, scratch.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(scratch.join("elsewhere"), &home).unwrap();
+        publish(&exports, &id, &digest, &released).unwrap();
+        assert!(fs::symlink_metadata(&home).unwrap().is_dir());
+        fs::remove_dir_all(&home).unwrap();
+        fs::write(&home, "canary\n").unwrap();
+        publish(&exports, &id, &digest, &released).unwrap();
+        assert_eq!(fs::read_to_string(&served).unwrap(), "release notes\n");
+        assert!(!scratch.join(".ready").exists() && !scratch.join(".replaced").exists());
         // What is served rightly is left alone.
         let inode = |path: &Path| std::os::unix::fs::MetadataExt::ino(&fs::metadata(path).unwrap());
         let before = inode(&served);

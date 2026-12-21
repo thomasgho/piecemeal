@@ -74,6 +74,15 @@ pub fn release(gate: &Gate, release: &Release) -> Result<Option<usize>> {
             served: from,
         },
     };
-    let told = |history: &History| released_before(history, &record.node, release);
-    gate.note_unless(&record.node, record.basis(), told)
+    // A ledger of another catalog says nothing of this one's sinks.
+    gate.open()?;
+    gate.turn(|turn| {
+        let told = turn
+            .history()
+            .is_some_and(|history| released_before(history, &record.node, release));
+        match told {
+            true => Ok(None),
+            false => turn.note(&record.node, &record.basis()).map(Some),
+        }
+    })
 }

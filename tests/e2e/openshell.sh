@@ -29,17 +29,22 @@ pids() { # those recorded at start that are still alive
   return 0
 }
 
-up() {
-  [[ -z $(pids) ]] || { echo 'already running; use openshell.sh down' >&2; exit 1; }
-  mkdir -p "$run/config/openshell/gateways/openshell/mtls"
-  rm -rf "$run/piecemeal" "$run/pids" "$run/trace.jsonl"
+interceptor() {
+  : > "$run/interceptor.out"
   "$piecemeal" serve --enforce --config "$catalog" --state "$run/piecemeal" \
-    --trace "$run/trace.jsonl" > "$run/interceptor.out" 2> "$run/interceptor.log" < /dev/null &
-  echo $! >> "$run/pids"
+    --trace "$run/trace.jsonl" > "$run/interceptor.out" 2>> "$run/interceptor.log" < /dev/null &
+  echo $! | tee "$run/interceptor.pid" >> "$run/pids"
   for _ in $(seq 50); do
     grep -q 'phases' "$run/interceptor.out" 2> /dev/null && break
     sleep 0.1
   done
+}
+
+up() {
+  [[ -z $(pids) ]] || { echo 'already running; use openshell.sh down' >&2; exit 1; }
+  mkdir -p "$run/config/openshell/gateways/openshell/mtls"
+  rm -rf "$run/piecemeal" "$run/pids" "$run/trace.jsonl" "$run/interceptor.log"
+  interceptor
   [[ -e $OPENSHELL_LOCAL_TLS_DIR/ca.crt ]] || openshell-gateway generate-certs \
     --output-dir "$OPENSHELL_LOCAL_TLS_DIR" --server-san host.openshell.internal > /dev/null
   {
@@ -198,15 +203,32 @@ scenario() {
   "$piecemeal" explain 3 --ledger "$ledger"
   echo 'The gateway refused what the interceptor refused.'
 
-  # A sandbox the gateway reports deleted loses its grants. The gateway reports the
-  # deletion of a running sandbox as accepted with cleanup pending, and says nothing when
-  # the cleanup is done, so such a sandbox keeps its grants here.
-  for name in writer reader helper; do
+  # The gateway reports the deletion of a running sandbox as accepted, and says nothing when
+  # it is done. It is asked instead, once it has shown that it asks this interceptor.
+  prune() { "$piecemeal" prune --gateway openshell --state "$run/piecemeal" --config "$catalog"; }
+  prune | grep 'has 3 of the 3 sandboxes'
+  for name in writer reader; do
     openshell sandbox delete "$name" > /dev/null 2>&1 || true
   done
-  sleep 5
-  "$piecemeal" status --ledger "$ledger"
-  echo "$(($(revision) - 19)) of 3 deletions were reported complete and ended grants."
+  # Nobody hears of the last deletion.
+  kill "$(cat "$run/interceptor.pid")"
+  while kill -0 "$(cat "$run/interceptor.pid")" 2> /dev/null; do sleep 0.1; done
+  if prune 2> /dev/null; then echo 'pruned without an interceptor' >&2; exit 1; fi
+  openshell sandbox delete helper > /dev/null 2>&1 || true
+  interceptor
+  : > "$run/pruned"
+  for _ in $(seq 30); do
+    prune >> "$run/pruned"
+    "$piecemeal" status --ledger "$ledger" | grep -q '^Grants   none' && break
+    sleep 1
+  done
+  grep 'default/helper (.*) is gone' "$run/pruned"
+  "$piecemeal" status --ledger "$ledger" | grep '^Grants   none'
+  grep -q 'ImportProviderProfiles probed' "$run/interceptor.log"
+
+  # A name that was given back is of a new sandbox, once no change to the last is on its way.
+  denied PM002 openshell sandbox create --name reader --policy "$reader" --from "$image" -- sleep 600
+  echo 'Every sandbox that was deleted lost its grants.'
 }
 
 case ${1:-run} in

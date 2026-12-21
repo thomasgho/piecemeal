@@ -21,7 +21,7 @@ pub enum Failure {
     Unresolved(String),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     pub(super) endpoints: Vec<Endpoint>,
     /// The providers whose endpoints the sandbox gets as well, by workspace and name.

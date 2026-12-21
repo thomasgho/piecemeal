@@ -6,7 +6,7 @@ use super::wire::{
     ProtocolVersion, SERVICE, VALIDATE, json, value,
 };
 use super::{Adapter, Mode};
-use super::{request, routes};
+use super::{prune, request, routes};
 use crate::admission::Ruling;
 use crate::catalog::PUBLIC;
 use crate::error;
@@ -30,6 +30,7 @@ const CONTRACT: &str = "openshell.gateway-interceptor.contract";
 const MAX_PATCHES: usize = 256;
 const UNSAFE_FLOW: &str = "PM001";
 const UNRESOLVED: &str = "PM002";
+const PROBED: &str = "PM003";
 
 pub struct Interceptor {
     adapter: Adapter,
@@ -172,6 +173,9 @@ impl Interceptor {
     /// treats by its failure policy.
     pub fn evaluate(&self, evaluation: &InterceptorEvaluation) -> error::Result<InterceptorResult> {
         let (service, method) = (evaluation.service.as_str(), evaluation.method.as_str());
+        if let Some(answer) = self.probed(evaluation)? {
+            return Ok(answer);
+        }
         let asked = match &evaluation.phase {
             Some(Phase::Validate(asked)) => asked,
             Some(Phase::PostCommit(seen)) if service == DECIDED => {
@@ -248,6 +252,32 @@ impl Interceptor {
                 self.answer("unresolved", None, Some(("FAILED_PRECONDITION", reason)))
             }
         })
+    }
+
+    /// Answers a probe, which asks whether this interceptor is the one of a ledger. It is
+    /// refused in either mode, as the gateway itself would refuse it.
+    fn probed(
+        &self,
+        evaluation: &InterceptorEvaluation,
+    ) -> error::Result<Option<InterceptorResult>> {
+        let operation = match &evaluation.phase {
+            Some(Phase::ModifyOperation(asked)) => &asked.proposed_operation,
+            Some(Phase::Validate(asked)) => &asked.proposed_operation,
+            _ => return Ok(None),
+        };
+        let route = format!("{}/{}", evaluation.service, evaluation.method);
+        let operation = operation.as_ref().filter(|_| route == routes::LABELLED);
+        let Some(revision) = operation.and_then(|operation| prune::probed(&json(operation))) else {
+            return Ok(None);
+        };
+        let head = self.adapter.head_at(revision)?;
+        let head = head.unwrap_or_else(|| "of another ledger".to_string());
+        Ok(Some(InterceptorResult {
+            allowed: false,
+            reason: format!("{PROBED}: {}", prune::answer(revision, &head)),
+            status_code: "ABORTED".into(),
+            ..self.answer("probed", None, None)
+        }))
     }
 
     /// Has an import name the profiles it is of. The gateway reports it back.

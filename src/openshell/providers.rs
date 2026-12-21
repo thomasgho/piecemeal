@@ -117,12 +117,14 @@ impl Providers {
             let mut types = known.into_iter().flat_map(|known| &known.types);
             types.any(|kind| meant(kind).any(|name| name == profile))
         };
-        match self.holders.keys().find(of_type) {
-            Some(provider) => Err(format!(
-                "a sandbox has or had the provider {provider}, and this would add {host}:{port} to \
-                 what it reaches. Import the profile under another id and create a provider of that type"
+        // Whose provider it is may not be the caller's to know.
+        match self.holders.keys().any(|provider| of_type(&provider)) {
+            true => Err(format!(
+                "a sandbox has or had a provider of the type {profile}, and this would add \
+                 {host}:{port} to what it reaches. Import the profile under another id and create \
+                 a provider of that type"
             )),
-            None => Ok(()),
+            false => Ok(()),
         }
     }
 

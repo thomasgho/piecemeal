@@ -11,7 +11,7 @@ use super::record::{Event, Record, places};
 use crate::error::{self, Result};
 use crate::kernel::Decision;
 use crate::ledger::{Entry, History};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 #[derive(Debug, Default)]
 struct Name {
@@ -139,6 +139,16 @@ impl Names {
             .get(sandbox)
             .is_some_and(|name| name.creations > 0);
         awaited && !self.gone.contains(id) && !self.reported(sandbox, Some(id))
+    }
+
+    /// The sandboxes that were reported and are not known to be gone, by id, with the name
+    /// each was reported under.
+    pub fn standing(&self) -> BTreeMap<String, String> {
+        let named = |(name, known): (&String, &Name)| {
+            let ids = known.reported.iter();
+            ids.map(|id| (id.clone(), name.clone())).collect::<Vec<_>>()
+        };
+        self.names.iter().flat_map(named).collect()
     }
 
     /// The name a sandbox was reported under, and whether the name can stand for no other:

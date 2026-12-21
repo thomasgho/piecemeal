@@ -77,7 +77,7 @@ pub struct History {
     in_force: HashMap<String, BTreeSet<Edge>>,
 }
 
-pub use live::Live;
+pub(crate) use live::Live;
 
 /// What a plan's steps were decided to be on top of a ledger.
 #[derive(Debug)]

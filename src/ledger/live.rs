@@ -2,14 +2,23 @@
 //! history. A decision then costs one step and not a replay of everything before it.
 
 use super::{
-    Admission, Entry, History, connect, create_private, extend, identity, initialize, json, load,
-    store,
+    Admission, Entry, History, connect, create_private, extend, identity, initialize, is_ledger,
+    json, load, store,
 };
 use crate::error::{self, Error, Result};
 use crate::kernel::{Kernel, Session};
 use crate::plan::{Edge, Plan};
-use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
+use std::time::Duration;
+
+/// How long a turn waits for another process to finish its own. A gateway does not wait long
+/// for a decision, and each turn is short.
+const TURN_WAIT: Duration = Duration::from_secs(1);
+
+fn run(connection: &Connection, statement: &str) -> Result<()> {
+    connection.execute_batch(statement).map_err(Error::ledger)
+}
 
 pub struct Live {
     connection: Connection,
@@ -30,6 +39,7 @@ impl Live {
         // opened is not taken for what the path names.
         let file = identity(path)?;
         let mut connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        connection.busy_timeout(TURN_WAIT).map_err(Error::ledger)?;
         // One snapshot for the whole read. Another process may be starting the ledger, and
         // a read that straddled its commit would see half of what makes a file a ledger.
         let snapshot = connection.transaction().map_err(Error::ledger)?;
@@ -41,27 +51,19 @@ impl Live {
         }
     }
 
-    /// Whether the path still names the file this ledger was opened from. A file that was
-    /// removed or replaced would take what is recorded from now on with it.
-    pub fn is_in_place(&self, path: &Path) -> bool {
-        identity(path).is_ok_and(|found| found == self.file)
-    }
-
-    /// Starts a ledger for the fleet and the catalog of a plan, or opens the one another
-    /// process started in the meantime.
-    pub fn create(kernel: &Kernel, path: &Path, plan: &Plan) -> Result<Self> {
+    /// Starts a ledger for the fleet and the catalog of a plan, as `begin` would leave it: it
+    /// is there for others once `commit` was called. None if another process was first.
+    pub fn create(kernel: &Kernel, path: &Path, plan: &Plan) -> Result<Option<Self>> {
         create_private(path)?;
         let file = identity(path)?;
-        let mut connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-        let transaction = connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(Error::ledger)?;
-        let history = match load(&transaction)? {
-            Some(history) => history,
-            None => initialize(&transaction, plan)?,
-        };
-        transaction.commit().map_err(Error::ledger)?;
-        Self::follow(kernel, connection, file, history)
+        let connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        connection.busy_timeout(TURN_WAIT).map_err(Error::ledger)?;
+        run(&connection, "BEGIN IMMEDIATE")?;
+        if is_ledger(&connection)? || identity(path)? != file {
+            return Ok(None);
+        }
+        let history = initialize(&connection, plan)?;
+        Self::follow(kernel, connection, file, history).map(Some)
     }
 
     fn follow(
@@ -100,18 +102,28 @@ impl Live {
         Ok(())
     }
 
-    /// Takes in what others recorded since. Whether the ledger now ends where its file does,
-    /// which it cannot if the file lost what it held. After an error it must be opened again.
-    pub fn catch_up(&mut self) -> Result<bool> {
-        if self.is_current() {
-            return Ok(true);
+    /// Keeps everyone else from writing to the ledger until `commit`, and takes in what they
+    /// recorded before. Whether the path still names the file this ledger was opened from
+    /// and the file still holds what was read from it. If not, or after an error, the ledger
+    /// must be opened again.
+    pub fn begin(&mut self, path: &Path) -> Result<bool> {
+        run(&self.connection, "BEGIN IMMEDIATE")?;
+        // Whoever puts another file in this one's place holds the lock while doing so.
+        if !identity(path).is_ok_and(|found| found == self.file) {
+            return Ok(false);
         }
         let held = self.history.entries.len();
-        let snapshot = self.connection.transaction().map_err(Error::ledger)?;
-        extend(&snapshot, &mut self.history)?;
-        drop(snapshot);
+        extend(&self.connection, &mut self.history)?;
         self.decide_again(held)?;
-        Ok(self.history.entries.len() > held)
+        let entries = self.history.entries.len() as i64;
+        let held = (entries > 0).then(|| (entries, self.history.head.clone()));
+        Ok(Self::stored(&self.connection)? == held)
+    }
+
+    /// Makes what was recorded since `begin` last, all of it. Dropping the ledger instead
+    /// leaves the file as it was.
+    pub fn commit(&mut self) -> Result<()> {
+        run(&self.connection, "COMMIT")
     }
 
     pub fn history(&self) -> &History {
@@ -120,19 +132,22 @@ impl Live {
 
     /// Whether the ledger had this head once it held this many entries.
     pub fn holds(&self, entries: usize, head: &str) -> Result<bool> {
+        Ok(self.head_at(entries)?.as_deref() == Some(head))
+    }
+
+    /// The head the ledger had once it held this many entries, if it holds that many.
+    pub fn head_at(&self, entries: usize) -> Result<Option<String>> {
         if entries == 0 {
-            return Ok(self.history.genesis()? == head);
+            return self.history.genesis().map(Some);
         }
-        let stored: Option<String> = self
-            .connection
+        self.connection
             .query_row(
                 "SELECT head FROM entry WHERE revision = ?1",
                 [entries as i64],
                 |row| row.get(0),
             )
             .optional()
-            .map_err(Error::ledger)?;
-        Ok(stored.as_deref() == Some(head))
+            .map_err(Error::ledger)
     }
 
     /// Whether every one of the edges is already in force.
@@ -152,35 +167,12 @@ impl Live {
             .map_err(Error::ledger)
     }
 
-    /// What the file should end with, by what is held.
-    fn held(&self) -> Option<(i64, String)> {
-        let entries = self.history.entries.len() as i64;
-        (entries > 0).then(|| (entries, self.history.head.clone()))
-    }
-
-    /// Whether the file still ends where this ledger does. A file that cannot be read is
-    /// not taken to.
-    fn is_current(&self) -> bool {
-        Self::stored(&self.connection).is_ok_and(|stored| stored == self.held())
-    }
-
-    /// Decides the plan's steps after the recorded entries and records them, all or none.
-    /// None if the file was written to by someone else since, or another is in its place.
+    /// Decides the plan's steps after the recorded entries and records them. Between `begin`
+    /// and `commit`, so that the entries are all there are.
     ///
     /// After an error the ledger no longer matches its file and must be opened again.
-    pub fn record(&mut self, plan: &Plan) -> Result<Option<Admission>> {
+    pub fn record(&mut self, plan: &Plan) -> Result<Admission> {
         let baseline = self.history.entries.len();
-        let held = self.held();
-        // The write lock is held while the kernel decides, so writers queue behind one another.
-        let transaction = self
-            .connection
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(Error::ledger)?;
-        // Whoever puts another file in this one's place holds the lock while doing so.
-        let place = transaction.path().map(|path| identity(Path::new(path)));
-        if Self::stored(&transaction)? != held || place.transpose()? != Some(self.file) {
-            return Ok(None);
-        }
         self.history.admissible(plan)?;
         let mut decisions = Vec::with_capacity(plan.steps.len());
         for change in &plan.steps {
@@ -190,14 +182,13 @@ impl Live {
                 decision: decision.clone(),
                 basis: plan.basis(),
             };
-            store(&transaction, &mut self.history, entry)?;
+            store(&self.connection, &mut self.history, entry)?;
             decisions.push(decision);
         }
-        transaction.commit().map_err(Error::ledger)?;
-        Ok(Some(Admission {
+        Ok(Admission {
             baseline,
             decisions,
             head: self.history.head.clone(),
-        }))
+        })
     }
 }

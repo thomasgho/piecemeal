@@ -22,6 +22,7 @@ use piecemeal::{Change, Decision, Kernel};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::time::Duration;
 
 type Edge = (String, String);
 /// A node and the endpoints of a policy it was given, as written.
@@ -805,7 +806,10 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
         let path = scratch.join(format!("{seed}.sqlite"));
         let open = || {
             let gate = Gate::new(Kernel::at(kernel.clone()), fleet.catalog(), path.clone());
-            Adapter::open(gate, Mode::Enforcing).unwrap().0
+            Adapter::open(gate, Mode::Enforcing)
+                .unwrap()
+                .0
+                .settling_in(Duration::ZERO)
         };
         let mut gate = open();
         let mut model = Model::default();

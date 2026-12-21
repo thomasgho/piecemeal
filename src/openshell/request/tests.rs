@@ -479,6 +479,14 @@ fn a_provider_s_type_and_its_profile_are_read_by_workspace_or_platform() {
             "sets allowed_ips",
         ),
         (json!({"middlewares": []}), "the field middlewares"),
+        (
+            json!({"endpoints": [{"host": "a.test", "ports": (1..1002).collect::<Vec<_>>()}]}),
+            "more than 1000 places",
+        ),
+        (
+            json!({"endpoints": [{"host": "a".repeat(254), "port": 1.0}]}),
+            "longer than 253 bytes",
+        ),
         (json!({"id": "a/b"}), "\"a/b\" is not a name"),
     ] {
         let found = reason(import(json!({"profiles": [{"profile": github(fields)}]})));
@@ -502,6 +510,9 @@ fn an_import_is_known_by_its_label_when_it_is_reported() {
     let unlabelled = response(json!({"profiles": [github(json!({}))]}));
     assert_eq!(unlabelled, Committed::Imported(vec![]));
     assert_eq!(response(json!({"imported": false})), Committed::Other);
+    let mislabelled = github(json!({"annotations": {LABEL: "team/other"}}));
+    let mislabelled = response(json!({"profiles": [mislabelled]}));
+    assert_eq!(mislabelled, Committed::Imported(vec![]));
 
     let created = json!({"provider": {"metadata": {"name": "mine", "workspace": "team"}}});
     let provider = "team/mine".into();

@@ -1,6 +1,6 @@
 //! Preparing an export, looking at it, and releasing it for one sink.
 
-use super::{LEDGER, named, print, private_directory};
+use super::{LEDGER, exclusive, named, print, private_directory};
 use piecemeal::Kernel;
 use piecemeal::admission::Gate;
 use piecemeal::catalog::Catalog;
@@ -11,12 +11,13 @@ use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 /// Where a state directory keeps its exports, and the ones that were released, by sink.
 const EXPORTS: &str = "exports";
 const RELEASED: &str = "released";
 
-fn catalog(config: &Path) -> Result<Catalog> {
+pub(super) fn catalog(config: &Path) -> Result<Catalog> {
     let opened = File::open(config).map_err(Error::invalid);
     named(config, opened.and_then(Catalog::read))
 }
@@ -102,6 +103,11 @@ pub(super) fn declassify(
 ) -> Result<ExitCode> {
     let state = &private_directory(state)?;
     let by = operator(state)?;
+    let busy = "another release is being made. Try again";
+    let _releasing = named(
+        state,
+        exclusive(&state.join("release.lock"), Duration::from_secs(10), busy),
+    )?;
     let exports = state.join(EXPORTS);
     let manifest = export::inspect(&exports, id)?;
     // The digest is given again by whoever looked at the bytes.

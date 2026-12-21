@@ -148,6 +148,9 @@ const PROFILE_CREDENTIAL: [&str; 10] = [
     "pathTemplate",
     "stablePlaceholder",
 ];
+/// How many hosts and ports a profile may name, and how long a host's name may be.
+const MAX_PLACES: usize = 1_000;
+const MAX_HOST: usize = 253;
 /// The annotation an import is given to say which profile it is of.
 const LABEL: &str = "piecemeal/profile";
 const PROVIDER: [&str; 6] = [
@@ -328,6 +331,19 @@ fn profile(value: &Value) -> Result<(&str, Vec<Reached>), Failure> {
     let policy = Policy::of(endpoints);
     if policy.endpoints.iter().any(|endpoint| endpoint.addresses) {
         return unresolved("a provider profile sets allowed_ips, which lets a name be any address");
+    }
+    // It is recorded before the gateway looks at it, for each host and port.
+    let places: usize = policy
+        .endpoints
+        .iter()
+        .map(|endpoint| endpoint.ports.len())
+        .sum();
+    let long = |endpoint: &Endpoint| endpoint.host.len() > MAX_HOST;
+    if places > MAX_PLACES || policy.endpoints.iter().any(long) {
+        return unresolved(format!(
+            "a provider profile names more than {MAX_PLACES} places, or a host longer than \
+             {MAX_HOST} bytes"
+        ));
     }
     let id = text(fields_of, "id", "a provider profile")?;
     Ok((id, policy.reached()))
@@ -549,6 +565,10 @@ pub fn committed(method: &str, response: &Value) -> Committed {
             let listed = |name: &str| response[name].as_array().into_iter().flatten();
             let read = |profile: &Value| {
                 let name = profile["annotations"][LABEL].as_str()?;
+                let id = profile_name("", profile["id"].as_str()?).ok()?;
+                if name.rsplit('/').next() != Some(&id) {
+                    return None;
+                }
                 let covers = listed("diagnostics").any(|noted| noted["profileId"] == profile["id"]);
                 Some((name.to_string(), covers))
             };
