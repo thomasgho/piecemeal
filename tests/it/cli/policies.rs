@@ -1,7 +1,10 @@
 //! Policy files given to `check` and `record`.
 
 use crate::support::command::{installed, on_ledger, refused, report, status};
+use crate::support::gateway;
 use crate::support::{CATALOG, PLAN, Scratch};
+use crate::support::{CUSTOMERS, DOCS};
+use piecemeal::openshell::Caller;
 use serde_json::json;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -288,6 +291,62 @@ fn a_command_decides_a_ledger_again_under_another_catalog() {
 
 /// The command holds a sandbox to what a ledger says of it as an interceptor would: with
 /// all it was ever given, and for the sandbox its name stands for now.
+#[test]
+fn a_policy_is_checked_against_a_served_ledger_by_the_gateway_s_names() {
+    let scratch = Scratch::new("served");
+    let ledger = scratch.ledger();
+    let adapter = gateway::adapter(&ledger);
+    let writer = gateway::create("writer", &[CUSTOMERS, DOCS]);
+    adapter
+        .decide("CreateSandbox", &writer, Caller::Person)
+        .unwrap();
+    drop(adapter);
+    let check = |flag: &str, name: &str| {
+        let args = [
+            "check",
+            flag,
+            name,
+            "--policy",
+            PUBLISHER,
+            "--catalog",
+            LISTED,
+        ];
+        on_ledger(&args, &ledger, "")
+    };
+    for flag in ["--sandbox", "--new-sandbox"] {
+        refused(
+            &check(flag, "writer"),
+            "goes by WORKSPACE/NAME, such as default/writer",
+        );
+    }
+    let widened = check("--sandbox", "default/writer");
+    assert_eq!(widened.status.code(), Some(1));
+}
+
+/// An approval says what it rests on.
+#[test]
+fn an_approval_names_the_hosts_the_catalog_does_not_list() {
+    let ledger = Recorded::new();
+    let policy = "version: 1\nnetwork_policies: {r: {endpoints: [{host: a.example, port: 443}]}}\n";
+    let policy = ledger.file("open.yaml", policy);
+    let args = [
+        "check",
+        "--new-sandbox",
+        "a",
+        "--policy",
+        &policy,
+        "--catalog",
+        LISTED,
+    ];
+    let approved = on_ledger(&args, &ledger.ledger(), "");
+    assert!(approved.status.success());
+    let text = String::from_utf8_lossy(&approved.stdout);
+    assert!(
+        text.contains("taken to hold no secret: a.example:443"),
+        "{text}"
+    );
+}
+
 #[test]
 fn a_policy_is_checked_as_an_interceptor_would_decide_it() {
     let scratch = Scratch::new("held");

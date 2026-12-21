@@ -218,18 +218,25 @@ fn report_empty_policy(
     })
 }
 
-/// Which destinations `public` stands for, if a rejected route ends with the sandbox itself
-/// reaching it.
+/// Which destinations of a policy count as `public` because the catalog does not list them.
+/// An approval rests on that, and a rejected route may end there.
 fn explain_public(plan: &Plan, unlisted: &[String], decisions: &[Decision]) -> String {
+    let is_approved = |decision: &Decision| matches!(decision, Decision::Approve(_));
     let reaches_public = |decision: &Decision| match (decision, plan.context()) {
         (Decision::Reject(route), Some(context)) => {
             matches!(route.as_slice(), [.., last, sink] if sink == PUBLIC && *last == context.subject)
         }
         _ => false,
     };
-    match decisions.iter().any(reaches_public) && !unlisted.is_empty() {
-        true => format!("\n   {PUBLIC} here is {}", unlisted.join(", ")),
-        false => String::new(),
+    let hosts = unlisted.join(", ");
+    if unlisted.is_empty() {
+        String::new()
+    } else if decisions.iter().all(is_approved) {
+        format!("\n   Not in the catalog, so taken to hold no secret: {hosts}")
+    } else if decisions.iter().any(reaches_public) {
+        format!("\n   {PUBLIC} here is {hosts}")
+    } else {
+        String::new()
     }
 }
 

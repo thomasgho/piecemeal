@@ -31,7 +31,7 @@ pub(super) enum Command {
     /// Decide changes without recording them
     ///
     /// Without a ledger, a plan starts from a fleet with no grants. With one it is decided on
-    /// top of what the ledger holds.
+    /// top of what the ledger holds. What providers would add to a policy is not counted here.
     Check {
         #[command(flatten)]
         input: InputArgs,
@@ -110,6 +110,9 @@ pub(super) enum Command {
     /// the start. Without --enforce every operation is allowed, and what would have been
     /// refused is only logged. The ledger then holds less than the sandboxes can reach, so a
     /// ledger that was started one way cannot go on the other.
+    ///
+    /// A refusal begins with PM001 if a secret could reach a sink, or with PM002 if it cannot
+    /// be told what the operation would do.
     Serve {
         #[command(flatten)]
         served: ServedArgs,

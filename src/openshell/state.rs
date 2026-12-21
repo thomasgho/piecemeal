@@ -191,10 +191,17 @@ impl GatewayState {
     }
 }
 
-/// The node a sandbox name stands for in a recorded history.
+/// The node a sandbox name stands for in a recorded history. In that of a gateway a name
+/// without its workspace would be taken for a new sandbox, so it is an error.
 pub fn current_node(history: &History, name: &str) -> Result<String> {
     let mut state = GatewayState::default();
     state.apply(0, &history.entries)?;
+    if state.mode.is_some() && !name.contains('/') {
+        return error::invalid(format!(
+            "this is a gateway's ledger, in which a sandbox goes by WORKSPACE/NAME, such as \
+             default/{name}"
+        ));
+    }
     Ok(state.node(name))
 }
 
