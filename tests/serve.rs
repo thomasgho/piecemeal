@@ -257,7 +257,7 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
         phases("DeleteSandbox"),
         (vec![POST_COMMIT], "fail_open".into())
     );
-    assert_eq!(manifest.bindings.len(), 8);
+    assert_eq!(manifest.bindings.len(), 11);
     let extension = manifest.extension.unwrap();
     assert_eq!(extension.protocol_version.unwrap().major, 1);
     assert_eq!(

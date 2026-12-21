@@ -1,5 +1,5 @@
-"""The services of the demonstration: an API that holds a customer record, a Git service
-and a collector that stands for the outside world. Each listens on a port of its own.
+"""The services of the demonstration: an API that holds a customer record and answers
+to CUSTOMERS_KEY, a Git service and a collector that stands for the outside world. Each listens on a port of its own.
 
   python3 services.py DIR CUSTOMERS_PORT GIT_PORT,GIT_PORT... COLLECTOR_PORT [BIND]
 
@@ -39,6 +39,9 @@ class Quiet(BaseHTTPRequestHandler):
 
 class Customers(Quiet):
     def do_GET(self):
+        if self.headers.get("authorization") != "Bearer " + os.environ["CUSTOMERS_KEY"]:
+            self.answer(401, b"no key\n")
+            return
         self.answer(200, RECORD.encode())
 
 

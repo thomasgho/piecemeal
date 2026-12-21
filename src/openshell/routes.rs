@@ -19,17 +19,12 @@ use Coverage::{Decided, Unaffected, Unresolved};
 const NARROWS: Coverage = Unaffected("takes reach away or ends a lifetime");
 const RESUMES: Coverage = Unaffected("resumes a sandbox with the grants it had");
 const CREDENTIAL: Coverage = Unaffected("changes a credential, not where traffic goes");
-const PROVIDER: Coverage =
-    Unaffected("changes what a provider adds, and no sandbox the ledger holds has a provider");
 const DRAFT: Coverage = Unaffected("changes a proposal that is not in force until approved");
 
 pub const ROUTES: [(&str, Coverage); 30] = [
     ("openshell.v1.OpenShell/CreateSandbox", Decided),
     ("openshell.v1.OpenShell/UpdateConfig", Decided),
-    (
-        "openshell.v1.OpenShell/AttachSandboxProvider",
-        Unresolved("a provider adds network rules of its own"),
-    ),
+    ("openshell.v1.OpenShell/AttachSandboxProvider", Decided),
     (
         "openshell.v1.OpenShell/ExposeService",
         Unresolved("an exposed service answers callers the policy does not name"),
@@ -62,12 +57,21 @@ pub const ROUTES: [(&str, Coverage); 30] = [
         "openshell.v1.OpenShell/CreateSshSession",
         Unaffected("an operator's own way in, which no policy covers"),
     ),
-    ("openshell.v1.OpenShell/CreateProvider", PROVIDER),
-    ("openshell.v1.OpenShell/UpdateProvider", PROVIDER),
-    ("openshell.v1.OpenShell/ImportProviderProfiles", PROVIDER),
-    ("openshell.v1.OpenShell/UpdateProviderProfiles", PROVIDER),
-    ("openshell.v1.OpenShell/DeleteProvider", PROVIDER),
-    ("openshell.v1.OpenShell/DeleteProviderProfile", PROVIDER),
+    ("openshell.v1.OpenShell/CreateProvider", Decided),
+    ("openshell.v1.OpenShell/ImportProviderProfiles", Decided),
+    ("openshell.v1.OpenShell/UpdateProviderProfiles", Decided),
+    (
+        "openshell.v1.OpenShell/UpdateProvider",
+        Unaffected("cannot change a provider's type, which says what it adds"),
+    ),
+    (
+        "openshell.v1.OpenShell/DeleteProvider",
+        Unaffected("deletes a provider that no sandbox has"),
+    ),
+    (
+        "openshell.v1.OpenShell/DeleteProviderProfile",
+        Unaffected("deletes a profile that no provider names"),
+    ),
     (
         "openshell.v1.OpenShell/ConfigureProviderRefresh",
         CREDENTIAL,
@@ -84,9 +88,11 @@ pub const ROUTES: [(&str, Coverage); 30] = [
 ];
 
 /// The operations whose outcome the gateway must report once it has committed them. They
-/// say which sandbox a name stands for.
-pub const OBSERVED: [&str; 2] = [
+/// say what a name stands for.
+pub const OBSERVED: [&str; 4] = [
     "openshell.v1.OpenShell/CreateSandbox",
+    "openshell.v1.OpenShell/ImportProviderProfiles",
+    "openshell.v1.OpenShell/CreateProvider",
     "openshell.v1.OpenShell/DeleteSandbox",
 ];
 
@@ -121,7 +127,7 @@ mod tests {
         assert_eq!(classified, upstream);
         assert_eq!(classified.len(), ROUTES.len());
         let decided = |(_, coverage): &&(&str, Coverage)| *coverage == Coverage::Decided;
-        assert_eq!(ROUTES.iter().filter(decided).count(), 2);
-        assert_eq!(bound().count(), 7);
+        assert_eq!(ROUTES.iter().filter(decided).count(), 6);
+        assert_eq!(bound().count(), 10);
     }
 }

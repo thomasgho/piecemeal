@@ -1,9 +1,9 @@
 //! Decides a gateway's operations and follows which sandbox each name stands for.
 
 use super::names::Names;
-use super::record::{Event, Record};
+use super::record::{Event, Reached, Record};
 use super::request::{self, Committed, Proposal};
-use super::{Failure, edges, unlisted};
+use super::{Failure, Policy, edges, unlisted};
 use crate::admission::{Gate, Grant, Ruling};
 use crate::error::{self, Result};
 use crate::ledger::History;
@@ -89,13 +89,7 @@ impl Adapter {
                  sandboxes are new. A store that may hold a secret by now is listed as a secret",
             ),
             Mode::Advisory if entries == 0 => {
-                let fleet = adapter.gate.catalog().fleet().to_string();
-                let start = Record {
-                    node: fleet.clone(),
-                    sandbox: String::new(),
-                    event: Event::Unenforced,
-                };
-                adapter.gate.note(&fleet, start.basis())?;
+                adapter.note(Event::Unenforced)?;
                 Ok((adapter, 1))
             }
             Mode::Advisory if !unenforced => error::ledger(
@@ -145,6 +139,11 @@ impl Adapter {
         };
         let (sandbox, creating, policy) = match request::read(method, operation) {
             Ok(Proposal::Unaffected) => return Ok(Ruling::Unaffected),
+            Ok(Proposal::Profiles {
+                importing,
+                profiles,
+            }) => return self.profiles(importing, profiles),
+            Ok(Proposal::Provider { provider, kind }) => return self.provider(provider, kind),
             Ok(Proposal::Grant {
                 sandbox,
                 creating,
@@ -159,11 +158,15 @@ impl Adapter {
         }
         let names = self.names()?;
         let subject = names.node(&sandbox);
+        let policy = match provided(&names, policy) {
+            Ok(policy) => policy,
+            Err(reason) => return Ok(Ruling::Unresolved(reason)),
+        };
         let edges = match edges(self.gate.catalog(), &subject, &policy) {
             Ok(edges) => edges,
             Err(failure) => return unresolved(failure),
         };
-        // A change that comes this far names an endpoint.
+        // A change that comes this far names an endpoint or a provider.
         if !creating && !speaks_for(&names, &sandbox, asking) {
             return Ok(Ruling::Unresolved(format!(
                 "the gateway has not reported creating {sandbox} through this interceptor, so \
@@ -181,8 +184,8 @@ impl Adapter {
             // The gateway keeps the sandbox's name, so it is taken exactly.
             typed: false,
             edges: edges.into_iter().collect(),
-            // An endpoint is recorded the first time it is given to the node, also where it
-            // adds no edge, since it may under another catalog. A running sandbox sends its
+            // An endpoint or provider is recorded the first time the node is given it, also
+            // where it adds no edge, since it may under another catalog. A running sandbox sends its
             // policy back, which tells nothing.
             news: (creating && names.counts(&sandbox)) || !names.knows(&record),
         })
@@ -197,8 +200,65 @@ impl Adapter {
         else {
             return None;
         };
-        let node = self.names().ok()?.node(&sandbox);
+        let names = self.names().ok()?;
+        let policy = provided(&names, policy).ok()?;
+        let node = names.node(&sandbox);
         Some((node, unlisted(self.gate.catalog(), &policy)))
+    }
+
+    /// Takes in what provider profiles would reach. No sandbox has a provider that would
+    /// bring it more by this, so there is nothing to decide yet.
+    fn profiles(&self, importing: bool, profiles: Vec<(String, Vec<Reached>)>) -> Result<Ruling> {
+        let names = self.names()?;
+        let known = &names.providers;
+        let refused = |(name, endpoints): &(String, Vec<Reached>)| {
+            let changed = known.may_reach(name, endpoints);
+            changed.err()
+        };
+        if let Some(reason) = profiles.iter().find_map(refused) {
+            return Ok(Ruling::Unresolved(reason));
+        }
+        let notes = profiles.into_iter().map(|(profile, endpoints)| {
+            let event = Event::Profile {
+                profile,
+                importing,
+                endpoints,
+            };
+            self.note(event)
+        });
+        let revisions: Vec<usize> = notes.collect::<Result<_>>()?;
+        Ok(match revisions.last() {
+            Some(revision) => Ruling::Approved {
+                revision: *revision,
+                newly_exposed: Vec::new(),
+            },
+            None => Ruling::Unaffected,
+        })
+    }
+
+    /// Takes in which profile a provider is of.
+    fn provider(&self, provider: String, kind: String) -> Result<Ruling> {
+        let names = self.names()?;
+        if let Err(reason) = names.providers.may_be(&provider, &kind) {
+            return Ok(Ruling::Unresolved(reason));
+        }
+        if names.providers.is_of(&provider, &kind) {
+            return Ok(Ruling::Unaffected);
+        }
+        Ok(Ruling::Approved {
+            revision: self.note(Event::Provider { provider, kind })?,
+            newly_exposed: Vec::new(),
+        })
+    }
+
+    /// Records what is not about one sandbox, for the fleet.
+    fn note(&self, event: Event) -> Result<usize> {
+        let record = Record {
+            node: self.gate.catalog().fleet().to_string(),
+            sandbox: String::new(),
+            event,
+        };
+        self.gate.note(&record.node, record.basis())
     }
 
     /// Takes in what a gateway reports once it has committed an operation. The revision
@@ -234,7 +294,32 @@ impl Adapter {
                     None
                 }
             }
+            Committed::Imports(outcomes) => {
+                for (id, outcome) in &outcomes {
+                    if let Some(event) = names.providers.reported(id, outcome) {
+                        self.note(event)?;
+                    }
+                }
+                None
+            }
+            Committed::Provided { provider } => {
+                if names.providers.awaits(&provider) {
+                    self.note(Event::ProviderCreated { provider })?;
+                }
+                None
+            }
             Committed::Created { .. } | Committed::Other => None,
         })
     }
+}
+
+/// A policy with what the sandbox's providers add to it.
+fn provided(names: &Names, mut policy: Policy) -> std::result::Result<Policy, String> {
+    for provider in &policy.providers {
+        let reached = names.providers.reach(provider)?;
+        policy
+            .endpoints
+            .extend(reached.iter().map(Reached::endpoint));
+    }
+    Ok(policy)
 }

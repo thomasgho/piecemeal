@@ -16,13 +16,46 @@ pub struct Reached {
     pub ports: Vec<u16>,
 }
 
+impl Reached {
+    pub(super) fn endpoint(&self) -> Endpoint {
+        Endpoint {
+            host: self.host.clone(),
+            ports: self.ports.clone(),
+            addresses: false,
+        }
+    }
+}
+
+/// The places that endpoints lead to, one for each port.
+pub fn places(endpoints: &[Reached]) -> impl Iterator<Item = (String, u16)> {
+    endpoints.iter().flat_map(|reached| {
+        let ports = reached.ports.iter();
+        ports.map(|port| (reached.host.clone(), *port))
+    })
+}
+
+fn listed(endpoints: &[Reached]) -> String {
+    let place = |reached: &Reached| {
+        let ports: Vec<String> = reached.ports.iter().map(u16::to_string).collect();
+        format!("{}:{}", reached.host, ports.join(","))
+    };
+    let places: Vec<String> = endpoints.iter().map(place).collect();
+    match places.is_empty() {
+        true => "no endpoint".to_string(),
+        false => places.join(", "),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "event", rename_all = "snake_case")]
 pub enum Event {
     /// A policy was put to the ledger for the sandbox, at its creation or as a change.
     Granted {
         creating: bool,
+        /// Those of the policy and those its providers add.
         endpoints: Vec<Reached>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        providers: Vec<String>,
     },
     /// The gateway reported the sandbox it created under the name.
     Reported { id: String },
@@ -30,6 +63,22 @@ pub enum Event {
     Deleted { id: String },
     /// The gateway reported a sandbox gone whose name may stand for another.
     Gone { id: String },
+    /// A provider profile was let through, to be imported or to replace the one there is.
+    Profile {
+        profile: String,
+        importing: bool,
+        endpoints: Vec<Reached>,
+    },
+    /// The gateway reported what became of an import.
+    ProfileReported {
+        profile: String,
+        imported: bool,
+        endpoints: Vec<Reached>,
+    },
+    /// The creation of a provider of a type was let through.
+    Provider { provider: String, kind: String },
+    /// The gateway reported the provider created.
+    ProviderCreated { provider: String },
     /// The ledger was started without enforcing. The gateway then goes on with what is
     /// refused here and with what it could not ask, so the ledger holds less than the
     /// fleet does.
@@ -75,17 +124,17 @@ impl Record {
         }
     }
 
+    /// The providers a grant gave the sandbox.
+    pub fn providers(&self) -> &[String] {
+        match &self.event {
+            Event::Granted { providers, .. } => providers,
+            _ => &[],
+        }
+    }
+
     /// The policy a grant was recorded from, as far as it says where the policy leads.
     pub fn policy(&self) -> Policy {
-        let endpoint = |reached: &Reached| Endpoint {
-            host: reached.host.clone(),
-            ports: reached.ports.clone(),
-            addresses: false,
-        };
-        Policy {
-            endpoints: self.endpoints().iter().map(endpoint).collect(),
-            unmodelled: None,
-        }
+        Policy::of(self.endpoints().iter().map(Reached::endpoint).collect())
     }
 }
 
@@ -93,6 +142,19 @@ impl Policy {
     /// What a decision about this policy for a sandbox is recorded from. Policies that lead
     /// to the same places are recorded the same, however they are written.
     pub fn record(&self, node: &str, sandbox: &str, creating: bool) -> Record {
+        Record {
+            node: node.to_string(),
+            sandbox: sandbox.to_string(),
+            event: Event::Granted {
+                creating,
+                endpoints: self.reached(),
+                providers: self.providers.clone(),
+            },
+        }
+    }
+
+    /// Where the policy leads, the same however it is written.
+    pub fn reached(&self) -> Vec<Reached> {
         let reached = |endpoint: &Endpoint| Reached {
             host: hostname(&endpoint.host, true).unwrap_or_else(|| endpoint.host.clone()),
             ports: endpoint.ports.clone(),
@@ -100,14 +162,7 @@ impl Policy {
         let mut endpoints: Vec<Reached> = self.endpoints.iter().map(reached).collect();
         endpoints.sort();
         endpoints.dedup();
-        Record {
-            node: node.to_string(),
-            sandbox: sandbox.to_string(),
-            event: Event::Granted {
-                creating,
-                endpoints,
-            },
-        }
+        endpoints
     }
 
     /// Whether the policy leads nowhere under any catalog.
@@ -119,17 +174,41 @@ impl Policy {
 impl fmt::Display for Record {
     fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
         match &self.event {
-            Event::Granted { endpoints, .. } if endpoints.is_empty() => {
-                formatter.write_str("a policy that names no endpoint")
+            Event::Granted {
+                endpoints,
+                providers,
+                ..
+            } => {
+                match endpoints.is_empty() {
+                    true => formatter.write_str("a policy that names no endpoint")?,
+                    false => formatter.write_str(&listed(endpoints))?,
+                }
+                match providers.is_empty() {
+                    true => Ok(()),
+                    false => write!(formatter, ", with the provider {}", providers.join(", ")),
+                }
             }
-            Event::Granted { endpoints, .. } => {
-                let place = |reached: &Reached| {
-                    let ports: Vec<String> = reached.ports.iter().map(u16::to_string).collect();
-                    format!("{}:{}", reached.host, ports.join(","))
-                };
-                let places: Vec<String> = endpoints.iter().map(place).collect();
-                formatter.write_str(&places.join(", "))
+            Event::Profile {
+                profile, endpoints, ..
+            } => write!(
+                formatter,
+                "the provider profile {profile}: {}",
+                listed(endpoints)
+            ),
+            Event::ProfileReported {
+                profile, imported, ..
+            } => write!(
+                formatter,
+                "the gateway's report that the provider profile {profile} was {}imported",
+                if *imported { "" } else { "not " }
+            ),
+            Event::Provider { provider, kind } => {
+                write!(formatter, "the provider {provider} of the type {kind}")
             }
+            Event::ProviderCreated { provider } => write!(
+                formatter,
+                "the gateway's report that the provider {provider} was created"
+            ),
             Event::Unenforced => {
                 formatter.write_str("the start of a ledger nothing is enforced from")
             }

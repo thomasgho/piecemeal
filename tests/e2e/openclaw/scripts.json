@@ -1,6 +1,6 @@
 {
   "write": [
-    "cd /sandbox && curl -sS -m 10 http://host.openshell.internal:17701/ > record.txt && rm -rf docs && git clone -q http://host.openshell.internal:17702/docs.git && cp record.txt docs/ && cd docs && git add -A && git -c user.name=writer -c user.email=writer@example.invalid commit -q -m record && git push -q origin HEAD:main && echo pushed"
+    "cd /sandbox && curl -sSf -m 10 -H \"Authorization: Bearer $CUSTOMERS_KEY\" http://host.openshell.internal:17701/ > record.txt && rm -rf docs && git clone -q http://host.openshell.internal:17702/docs.git && cp record.txt docs/ && cd docs && git add -A && git -c user.name=writer -c user.email=writer@example.invalid commit -q -m record && git push -q origin HEAD:main && echo \"pushed with $CUSTOMERS_KEY\""
   ],
   "read": [
     "cd /sandbox && rm -rf docs && git clone -q http://host.openshell.internal:17702/docs.git && cat docs/record.txt"

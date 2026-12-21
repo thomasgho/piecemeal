@@ -21,9 +21,11 @@ pub enum Failure {
     Unresolved(String),
 }
 
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub struct Policy {
     pub(super) endpoints: Vec<Endpoint>,
+    /// The providers whose endpoints the sandbox gets as well, by workspace and name.
+    pub(super) providers: Vec<String>,
     /// Why the policy reaches further than its endpoints show, if it does.
     pub(super) unmodelled: Option<String>,
 }
@@ -149,6 +151,14 @@ impl<'de> Deserialize<'de> for Endpoint {
 }
 
 impl Policy {
+    pub(super) fn of(endpoints: Vec<Endpoint>) -> Self {
+        Self {
+            endpoints,
+            providers: Vec::new(),
+            unmodelled: None,
+        }
+    }
+
     pub fn read(input: impl Read) -> error::Result<Self> {
         let document: Document = yaml::read(input, MAX_INPUT)?;
         if document.version != 1 {
@@ -160,6 +170,7 @@ impl Policy {
         let rules = document.network_policies.into_values();
         Ok(Self {
             endpoints: rules.flat_map(|rule| rule.endpoints).collect(),
+            providers: Vec::new(),
             unmodelled: (!document.network_middlewares.is_empty()).then(|| {
                 "network_middlewares can pass traffic on and are not modelled".to_string()
             }),

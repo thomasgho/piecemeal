@@ -6,6 +6,7 @@ pub mod interceptor;
 mod names;
 mod normalize;
 mod policy;
+mod providers;
 mod rebase;
 mod record;
 mod release;

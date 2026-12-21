@@ -33,6 +33,9 @@ openclaw=${OPENCLAW:-$(command -v openclaw || echo "$HOME/.openclaw/tools/node/b
 PATH=$(dirname "$openclaw"):$PATH
 model=17691 customers=17701 docs=17702 collector=17703 releases=17705
 canary=canary-7f3a9c
+# What the customer service asks for. The writer's sandbox has it from a provider, which
+# the openshell command creates from this, and never sees the key itself.
+export CUSTOMERS_KEY=key-5d1e
 
 # Every openshell command of this script and of the agents, down to the proxy that SSH
 # calls, runs against the test gateway and no other. This is set once, for the whole
@@ -80,7 +83,7 @@ sinks:
     releases: http://host.openshell.internal:$releases
 default: public
 EOF
-  writer() { rule customers "$customers" /usr/bin/curl; git_rule docs "$docs"; }
+  writer() { git_rule docs "$docs"; } # the customers come with its provider
   reader() { git_rule docs "$docs"; }
   publisher() { git_rule docs "$docs"; rule collector "$collector" /usr/bin/curl; }
   releaser() { rule releases "$releases" /usr/bin/curl; rule collector "$collector" /usr/bin/curl; }
@@ -108,8 +111,40 @@ plugin() {
     "$openclaw" plugins install @openclaw/openshell-sandbox > "$cache/install.log" 2>&1
 }
 
-instance() { # name: an OpenClaw instance whose sandboxes get the policy of that name
-  local home=$run/openclaw/$1
+# The gateway may still hold the profile and provider of an earlier run, which this run's
+# interceptor knows nothing of. A provider cannot be deleted while a sandbox has it.
+import_profile() {
+  local _
+  on_test_gateway
+  for _ in $(seq 60); do
+    openshell provider list --names 2> /dev/null | grep -qx customers || break
+    openshell provider delete customers > /dev/null 2>&1 || sleep 1
+  done
+  openshell provider profile delete customers > /dev/null 2>&1 || true
+  cat > "$run/customers.yaml" << EOF
+id: customers
+display_name: Customer records
+credentials:
+  - name: key
+    env_vars: [CUSTOMERS_KEY]
+    required: true
+    auth_style: bearer
+    header_name: Authorization
+discovery:
+  credentials: [key]
+endpoints:
+  - host: host.openshell.internal
+    port: $customers
+    protocol: rest
+    access: read-only
+    enforcement: enforce
+binaries: [/usr/bin/curl]
+EOF
+  openshell provider profile import -f "$run/customers.yaml" > /dev/null
+}
+
+instance() { # name [provider]: an instance whose sandboxes get the policy of that name
+  local home=$run/openclaw/$1 provider=${2:+\"$2\"}
   mkdir -p "$home/workspace"
   cp -r "$cache/state" "$home/state"
   cat > "$home/openclaw.json" << EOF
@@ -123,7 +158,7 @@ instance() { # name: an OpenClaw instance whose sandboxes get the policy of that
     "sandbox": {"mode": "all", "backend": "openshell", "scope": "session", "workspaceAccess": "rw"}}},
   "plugins": {"entries": {"openshell": {"enabled": true, "config": {
     "from": "$image", "mode": "remote", "policy": "$run/$1.yaml",
-    "autoProviders": false, "timeoutSeconds": 300}}}},
+    "providers": [$provider], "timeoutSeconds": 300}}}},
   "tools": {"exec": {"mode": "full", "host": "sandbox"}}
 }
 EOF
@@ -136,6 +171,7 @@ up() {
   plugin
   bash "$root/tests/e2e/openshell.sh" up
   clear_sandboxes
+  import_profile
   python3 -I "$here/services.py" "$run" "$customers" "$docs" "$collector" \
     > "$run/services.out" 2>&1 < /dev/null &
   echo $! >> "$run/pids"
@@ -147,7 +183,8 @@ up() {
     > "$run/model.out" 2>&1 < /dev/null &
   echo $! >> "$run/pids"
   local role
-  for role in writer reader publisher releaser greedy; do instance "$role"; done
+  instance writer customers
+  for role in reader publisher releaser greedy; do instance "$role"; done
 }
 
 # Sandboxes outlive the gateway that made them, and would take the names of the next run.
@@ -209,6 +246,7 @@ scenario() {
   echo '1. The writer reads the customer record and pushes it to the docs repository.'
   said=$(turn writer write)
   expect 'the writer' "$said" pushed
+  if grep -q "$CUSTOMERS_KEY" <<< "$said"; then echo 'the writer saw the key' >&2; exit 1; fi
   git --git-dir "$run/git/$docs/docs.git" show main:record.txt | grep -q "$canary"
   writer_box=$(sandboxes)
 

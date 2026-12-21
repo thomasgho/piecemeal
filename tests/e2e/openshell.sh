@@ -98,20 +98,56 @@ denied() { # code command...
   echo "$output" | grep "$code" | head -1
 }
 
-create() { # name policy
-  openshell sandbox create --name "$1" --policy "$2" --from "$image" -- sleep 600 \
-    > "$run/$1.log" 2>&1 < /dev/null &
+create() { # name policy flag...
+  local name=$1 policy=$2; shift 2
+  openshell sandbox create --name "$name" --policy "$policy" --from "$image" "$@" -- sleep 600 \
+    > "$run/$name.log" 2>&1 < /dev/null &
+}
+
+profile() { # id host
+  cat > "$run/$1.yaml" << EOF_PROFILE
+id: $1
+display_name: $1
+credentials:
+  - name: token
+    env_vars: [${1^^}_TOKEN]
+    required: true
+    auth_style: bearer
+    header_name: Authorization
+discovery:
+  credentials: [token]
+endpoints:
+  - host: $2
+    port: 443
+    protocol: rest
+    access: read-only
+    enforcement: enforce
+binaries: [/usr/bin/curl]
+EOF_PROFILE
+}
+
+delete_providers() { # a provider cannot be deleted while a sandbox has it
+  for _ in $(seq 60); do
+    openshell provider list --names 2> /dev/null | grep -qE '^(docs|records)$' || break
+    openshell provider delete docs records > /dev/null 2>&1 || sleep 1
+  done
+  openshell provider profile delete docs > /dev/null 2>&1 || true
+  openshell provider profile delete records --global > /dev/null 2>&1 || true
 }
 
 scenario() {
   local reader=$run/reader.yaml name
   sed '/^  collector:/,$d' "$example/publisher.yaml" > "$reader"
+  printf 'version: 1\nnetwork_policies: {}\n' > "$run/none.yaml"
+  { printf 'version: 1\nnetwork_policies:\n'
+    sed -n '/^  collector:/,$p' "$example/publisher.yaml"; } > "$run/sender.yaml"
 
   # Sandboxes a run that was cut short left behind were not created through this
   # interceptor, and their names would be taken.
   for name in $(openshell sandbox list --names 2> /dev/null); do
     openshell sandbox delete "$name" > /dev/null 2>&1 || true
   done
+  delete_providers
 
   # Every creation the gateway is allowed and every sandbox it reports is an entry, so
   # each step waits for the report of the one before it.
@@ -130,6 +166,34 @@ scenario() {
   denied PM002 openshell sandbox create --name bare --from "$image" -- sleep 600
   [[ $(revision) == 6 ]]
 
+  # A provider adds what its profile names to the sandbox that has it. The command creates
+  # the first from the environment, as it does for an agent that names a profile.
+  export DOCS_TOKEN=not-a-token RECORDS_TOKEN=not-a-token
+  profile docs docs.internal.test
+  profile records customers.internal.test
+  openshell provider profile import -f "$run/docs.yaml" > /dev/null
+  openshell provider profile import -f "$run/records.yaml" --global > /dev/null
+  openshell provider create --name records --type records --global-profile \
+    --credential RECORDS_TOKEN > /dev/null
+  await_revision 12
+  create helper "$run/none.yaml" --provider docs --auto-providers
+  await_created 3
+  await_revision 16
+  denied PM001 openshell policy update helper --add-endpoint example.com:443 \
+    --binary /usr/bin/curl
+  denied PM001 openshell sandbox create --name sender --policy "$run/sender.yaml" \
+    --provider records --from "$image" -- sleep 600
+  await_revision 18
+  openshell sandbox provider attach helper records > /dev/null
+  await_revision 19
+  profile docs example.com
+  sed -i '1i resource_version: 1' "$run/docs.yaml"
+  denied PM002 openshell provider profile update docs -f "$run/docs.yaml"
+  # The sandboxes send the policy they run by as they start, with what a provider added.
+  sleep 5
+  [[ $(revision) == 19 ]]
+  if grep 'UpdateConfig unresolved' "$run/interceptor.log"; then exit 1; fi
+
   "$piecemeal" status --ledger "$ledger"
   "$piecemeal" explain 3 --ledger "$ledger"
   echo 'The gateway refused what the interceptor refused.'
@@ -137,12 +201,12 @@ scenario() {
   # A sandbox the gateway reports deleted loses its grants. The gateway reports the
   # deletion of a running sandbox as accepted with cleanup pending, and says nothing when
   # the cleanup is done, so such a sandbox keeps its grants here.
-  for name in writer reader; do
+  for name in writer reader helper; do
     openshell sandbox delete "$name" > /dev/null 2>&1 || true
   done
   sleep 5
   "$piecemeal" status --ledger "$ledger"
-  echo "$(($(revision) - 6)) of 2 deletions were reported complete and ended grants."
+  echo "$(($(revision) - 19)) of 3 deletions were reported complete and ended grants."
 }
 
 case ${1:-run} in

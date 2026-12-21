@@ -6,7 +6,8 @@
 //! report that told which sandbox a name stands for and every deletion is an entry, and
 //! this is what they add up to.
 
-use super::record::{Event, Reached, Record};
+use super::providers::Providers;
+use super::record::{Event, Record, places};
 use crate::error::{self, Result};
 use crate::kernel::Decision;
 use crate::ledger::{Entry, History};
@@ -30,6 +31,7 @@ pub struct Names {
     gone: HashSet<String>,
     /// The endpoints that policies gave each node.
     granted: HashMap<String, HashSet<(String, u16)>>,
+    pub providers: Providers,
     /// Whether the ledger was started without enforcing.
     pub unenforced: bool,
     /// How many entries of the ledger were taken in.
@@ -63,7 +65,10 @@ impl Names {
         let went_ahead = approved || self.unenforced;
         if approved && !record.endpoints().is_empty() {
             let given = self.granted.entry(record.node.clone()).or_default();
-            given.extend(places(record));
+            given.extend(places(record.endpoints()));
+        }
+        if went_ahead {
+            self.providers.give(&record.node, record.providers());
         }
         let name = self.names.entry(record.sandbox.clone()).or_default();
         match &record.event {
@@ -77,6 +82,7 @@ impl Names {
                     ..Name::default()
                 };
                 self.gone.insert(id.clone());
+                self.providers.free(&record.node);
             }
             Event::Gone { id } => {
                 name.reported.remove(id);
@@ -84,6 +90,7 @@ impl Names {
             }
             Event::Unenforced => self.unenforced = true,
             Event::Released { .. } => {}
+            event => self.providers.take(event),
         }
     }
 
@@ -96,11 +103,15 @@ impl Names {
         }
     }
 
-    /// Whether a node was given every endpoint of this policy before, so that giving it again
-    /// tells nothing under any catalog.
+    /// Whether a node was given every endpoint and provider of this policy before, so that
+    /// giving it again tells nothing under any catalog.
     pub fn knows(&self, record: &Record) -> bool {
-        let given = self.granted.get(&record.node);
-        places(record).all(|place| given.is_some_and(|given| given.contains(&place)))
+        let node = &record.node;
+        let given = self.granted.get(node);
+        let mut places = places(record.endpoints());
+        let mut providers = record.providers().iter();
+        places.all(|place| given.is_some_and(|given| given.contains(&place)))
+            && providers.all(|provider| self.providers.has(node, provider))
     }
 
     /// Whether a sandbox, or for none any sandbox, was reported under a name.
@@ -150,16 +161,6 @@ pub fn node(history: &History, sandbox: &str) -> Result<String> {
     Ok(names.node(sandbox))
 }
 
-/// The places a policy names, one for each port.
-fn places(record: &Record) -> impl Iterator<Item = (String, u16)> {
-    let place = |reached: &Reached| {
-        let host = reached.host.clone();
-        let ports = reached.ports.clone().into_iter();
-        ports.map(move |port| (host.clone(), port))
-    };
-    record.endpoints().iter().flat_map(place)
-}
-
 #[cfg(test)]
 mod tests {
     use super::Names;
@@ -192,6 +193,7 @@ mod tests {
         Event::Granted {
             creating,
             endpoints: hosts.iter().map(reached).collect(),
+            providers: vec![],
         }
     }
 

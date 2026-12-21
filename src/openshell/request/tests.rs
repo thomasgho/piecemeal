@@ -1,5 +1,5 @@
 use super::super::Failure;
-use super::{Proposal, read};
+use super::{Committed, Outcome, Proposal, committed, read};
 use serde_json::{Value, json};
 
 /// Evaluations a v0.1.12 gateway sent, as its interceptor logged them.
@@ -161,8 +161,12 @@ fn an_operation_that_means_more_than_is_read_is_never_passed_over() {
             "exposed service",
         ),
         (
-            with(|o| o["spec"]["providers"] = json!(["github"])),
-            "a provider adds",
+            with(|o| o["spec"]["providers"] = json!([""])),
+            "names no provider",
+        ),
+        (
+            with(|o| o["spec"]["providers"] = json!(["a/b"])),
+            "\"a/b\" is not a provider's name",
         ),
         (with(|o| o["spec"]["gpu"] = json!(true)), "the field gpu"),
         (with(|o| o["later"] = json!(1.0)), "the field later"),
@@ -262,12 +266,7 @@ fn an_operation_that_means_more_than_is_read_is_never_passed_over() {
         read("UpdateConfig", &update(json!({}))),
         Ok(Proposal::Unaffected)
     ));
-    for method in [
-        "AttachSandboxProvider",
-        "ExposeService",
-        "DeleteSandbox",
-        "",
-    ] {
+    for method in ["ExposeService", "DeleteSandbox", ""] {
         assert!(reason(read(method, &json!({}))).contains("not an operation this version decides"));
     }
 }
@@ -353,4 +352,151 @@ fn what_could_bring_reach_from_outside_the_policy_is_unresolved() {
             "{refused}"
         );
     }
+}
+
+fn github(fields: Value) -> Value {
+    let mut profile = json!({
+        "id": "github",
+        "displayName": "GitHub",
+        "category": "PROVIDER_PROFILE_CATEGORY_OTHER",
+        "credentials": [{"name": "token", "envVars": ["TOKEN"], "authStyle": "bearer"}],
+        "endpoints": [{"host": "API.github.test.", "port": 443.0, "access": "x"}],
+        "binaries": [{"path": "/usr/bin/gh"}],
+    });
+    let fields = fields.as_object().unwrap().clone();
+    profile.as_object_mut().unwrap().extend(fields);
+    profile
+}
+
+fn reached(host: &str) -> crate::openshell::record::Reached {
+    crate::openshell::record::Reached {
+        host: host.into(),
+        ports: vec![443],
+    }
+}
+
+#[test]
+fn a_provider_s_type_and_its_profile_are_read_by_workspace_or_platform() {
+    let team = json!({"workspace": "team"});
+    let item = json!({"profile": github(json!({"id": " GitHub "})), "source": "g.yaml"});
+    let import = |fields: Value| {
+        let mut operation = json!({"profiles": [item.clone()]});
+        let fields = fields.as_object().unwrap().clone();
+        operation.as_object_mut().unwrap().extend(fields);
+        read("ImportProviderProfiles", &operation)
+    };
+    let expected = |name: &str, importing| Proposal::Profiles {
+        importing,
+        profiles: vec![(name.to_string(), vec![reached("api.github.test")])],
+    };
+    assert_eq!(import(json!({})), Ok(expected("github", true)));
+    let scoped = import(json!({"workspaceScope": team}));
+    assert_eq!(scoped, Ok(expected("team/github", true)));
+    let replaced = json!({"workspaceScope": team, "id": "github", "profile": item,
+        "expectedResourceVersion": "3"});
+    let replaced = read("UpdateProviderProfiles", &replaced);
+    assert_eq!(replaced, Ok(expected("team/github", false)));
+
+    let provider = |fields: Value| {
+        let mut provider = json!({"metadata": {"name": "Mine_1"}, "type": "GitHub"});
+        let fields = fields.as_object().unwrap().clone();
+        provider.as_object_mut().unwrap().extend(fields);
+        let operation = json!({"workspaceScope": team, "provider": provider});
+        read("CreateProvider", &operation)
+    };
+    let expected = |kind: &str| Proposal::Provider {
+        provider: "team/Mine_1".into(),
+        kind: kind.into(),
+    };
+    assert_eq!(provider(json!({})), Ok(expected("github")));
+    let scoped = provider(json!({"profileWorkspace": "team"}));
+    assert_eq!(scoped, Ok(expected("team/github")));
+
+    let attached = json!({"workspaceScope": team, "sandbox": "box", "provider": "Mine_1"});
+    let attached = read("AttachSandboxProvider", &attached).unwrap();
+    let Proposal::Grant {
+        sandbox,
+        creating: false,
+        policy,
+    } = attached
+    else {
+        panic!("{attached:?}");
+    };
+    assert_eq!((sandbox.as_str(), policy.endpoints), ("team/box", vec![]));
+    assert_eq!(policy.providers, ["team/Mine_1"]);
+
+    for (found, expected) in [
+        (
+            import(json!({"workspaceScope": {"allWorkspaces": {}}})),
+            "the field allWorkspaces",
+        ),
+        (import(json!({"profiles": {}})), "not a list"),
+        (
+            provider(json!({"metadata": {}})),
+            "names no provider, so the gateway would choose one",
+        ),
+        (
+            provider(json!({"profileWorkspace": "other"})),
+            "of another workspace",
+        ),
+        (provider(json!({"type": ""})), "\"\" is not a name"),
+        (provider(json!({"via": 1.0})), "the field via"),
+    ] {
+        let found = reason(found);
+        assert!(found.contains(expected), "{expected}: {found}");
+    }
+    // A profile can add more than its endpoints say.
+    for (fields, expected) in [
+        (
+            json!({"credentials": [{"tokenGrant": {"tokenEndpoint": "https://sts.test"}}]}),
+            "the field tokenGrant",
+        ),
+        (
+            json!({"endpoints": [{"host": "a.test", "port": 1.0, "allowedIps": ["10.0.0.1"]}]}),
+            "sets allowed_ips",
+        ),
+        (json!({"middlewares": []}), "the field middlewares"),
+        (json!({"id": "a/b"}), "\"a/b\" is not a name"),
+    ] {
+        let found = reason(import(json!({"profiles": [{"profile": github(fields)}]})));
+        assert!(found.contains(expected), "{expected}: {found}");
+    }
+}
+
+#[test]
+fn what_became_of_an_import_is_read_from_its_response() {
+    let covered = json!([{"field": "id", "severity": "warning", "profileId": "github"}]);
+    let imported = |covers| {
+        let endpoints = vec![reached("api.github.test")];
+        let outcome = Outcome::Imported { endpoints, covers };
+        Committed::Imports(vec![("github".into(), outcome)])
+    };
+    let response = |fields: Value| {
+        let mut response = json!({"imported": true, "profiles": [github(json!({}))]});
+        let fields = fields.as_object().unwrap().clone();
+        response.as_object_mut().unwrap().extend(fields);
+        committed("ImportProviderProfiles", &response)
+    };
+    assert_eq!(response(json!({})), imported(false));
+    assert_eq!(response(json!({"diagnostics": covered})), imported(true));
+
+    let refused = json!({"diagnostics": [
+        {"field": "id", "severity": "error", "profileId": "github"},
+        {"field": "endpoints", "severity": "error", "profileId": "github"},
+    ]});
+    assert_eq!(
+        committed("ImportProviderProfiles", &refused),
+        Committed::Imports(vec![("github".into(), Outcome::Refused)])
+    );
+
+    let created = json!({"provider": {"metadata": {"name": "mine", "workspace": "team"}}});
+    let provider = "team/mine".into();
+    assert_eq!(
+        committed("CreateProvider", &created),
+        Committed::Provided { provider }
+    );
+    assert_eq!(
+        committed("CreateProvider", &json!({"provider": {}})),
+        Committed::Other
+    );
 }

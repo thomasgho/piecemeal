@@ -2,11 +2,13 @@
 //! the request as sent, in protobuf's JSON form. The fields are those of OpenShell v0.1.12.
 //! A field it does not have is not passed over, since a newer gateway may mean more by it.
 
+use super::record::Reached;
 use super::{Endpoint, Failure, Policy};
 use serde_json::{Map, Value};
+use std::collections::BTreeSet;
 
 /// What an operation asks for, as far as it bears on what a sandbox can reach.
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum Proposal {
     Grant {
         /// The sandbox by workspace and name. A gateway gives a name out again.
@@ -15,6 +17,14 @@ pub enum Proposal {
         creating: bool,
         policy: Policy,
     },
+    /// Provider profiles to import, or one to replace: the name of each and where its
+    /// endpoints lead.
+    Profiles {
+        importing: bool,
+        profiles: Vec<(String, Vec<Reached>)>,
+    },
+    /// A provider to create, and the profile its type names.
+    Provider { provider: String, kind: String },
     /// Nothing that widens what any sandbox can reach.
     Unaffected,
 }
@@ -96,6 +106,59 @@ const ENDPOINT: [&str; 27] = [
     "allowUninspectedCredentials",
     "providerCredentialed",
     "tokenGrantOwner",
+];
+const ATTACH: [&str; 5] = [
+    "workspaceScope",
+    "sandbox",
+    "provider",
+    "expectedResourceVersion",
+    "requestId",
+];
+const IMPORT: [&str; 3] = ["workspaceScope", "profiles", "requestId"];
+const REPLACE: [&str; 5] = [
+    "workspaceScope",
+    "profile",
+    "expectedResourceVersion",
+    "id",
+    "requestId",
+];
+const PROFILE: [&str; 14] = [
+    "id",
+    "displayName",
+    "description",
+    "category",
+    "credentials",
+    "endpoints",
+    "binaries",
+    "inferenceCapable",
+    "discovery",
+    "resourceVersion",
+    "annotations",
+    "source",
+    "scope",
+    "files",
+];
+/// A credential may also have a `tokenGrant`, which has the sandbox's supervisor call a
+/// service that no endpoint names.
+const PROFILE_CREDENTIAL: [&str; 10] = [
+    "name",
+    "description",
+    "envVars",
+    "required",
+    "authStyle",
+    "headerName",
+    "queryParam",
+    "refresh",
+    "pathTemplate",
+    "stablePlaceholder",
+];
+const PROVIDER: [&str; 6] = [
+    "metadata",
+    "type",
+    "credentials",
+    "config",
+    "credentialExpirationTimes",
+    "profileWorkspace",
 ];
 /// Changes to a policy that leave where it leads as it was or take from it.
 const NARROWING: [&str; 5] = [
@@ -208,22 +271,134 @@ fn is_label(name: &str) -> bool {
     name.len() <= 63 && inner && ends
 }
 
+fn label(name: &str) -> Result<&str, Failure> {
+    match is_label(name) {
+        true => Ok(name),
+        false => unresolved(format!("{name:?} is not a name a gateway gives out")),
+    }
+}
+
+fn workspace(operation: &Fields) -> Result<&str, Failure> {
+    let scope = operation.get("workspaceScope").unwrap_or(&Value::Null);
+    let scope = fields(scope, "the workspace scope", &["workspace"])?;
+    match text(scope, "workspace", "the workspace scope")? {
+        "" => unresolved("the operation names no workspace"),
+        workspace => label(workspace),
+    }
+}
+
 /// A sandbox is named within its workspace.
 fn sandbox(operation: &Fields, field: &str) -> Result<String, Failure> {
     let name = text(operation, field, "the operation")?;
     if name.is_empty() {
         return unresolved("the operation names no sandbox, so the gateway would choose one");
     }
-    let scope = operation.get("workspaceScope").unwrap_or(&Value::Null);
-    let scope = fields(scope, "the workspace scope", &["workspace"])?;
-    let workspace = text(scope, "workspace", "the workspace scope")?;
-    if workspace.is_empty() {
-        return unresolved("the operation names no workspace");
+    Ok(format!("{}/{}", workspace(operation)?, label(name)?))
+}
+
+/// A provider is named within its workspace, by a name the gateway hardly limits.
+fn provider(workspace: &str, name: &str) -> Result<String, Failure> {
+    let plain = |c: u8| c.is_ascii_alphanumeric() || b"-_.".contains(&c);
+    match name.len() {
+        0 => unresolved("the operation names no provider, so the gateway would choose one"),
+        1..=253 if name.bytes().all(plain) => Ok(format!("{workspace}/{name}")),
+        _ => unresolved(format!(
+            "{name:?} is not a provider's name this version reads"
+        )),
     }
-    match [workspace, name].into_iter().find(|name| !is_label(name)) {
-        Some(odd) => unresolved(format!("{odd:?} is not a name a gateway gives out")),
-        None => Ok(format!("{workspace}/{name}")),
+}
+
+/// The name of a profile: its id, which the gateway takes without regard to case, within
+/// its workspace or for the whole platform.
+fn profile_name(workspace: &str, id: &str) -> Result<String, Failure> {
+    let id = id.trim().to_ascii_lowercase();
+    let id = label(&id)?;
+    Ok(match workspace {
+        "" => id.to_string(),
+        workspace => format!("{workspace}/{id}"),
+    })
+}
+
+/// A profile's id and where its endpoints lead.
+fn profile(value: &Value) -> Result<(&str, Vec<Reached>), Failure> {
+    let fields_of = fields(value, "a provider profile", &PROFILE)?;
+    for credential in list(fields_of, "credentials", "a provider profile")? {
+        fields(credential, "a profile's credential", &PROFILE_CREDENTIAL)?;
     }
+    let endpoints = list(fields_of, "endpoints", "a provider profile")?;
+    let endpoints = endpoints.iter().map(endpoint).collect::<Result<_, _>>()?;
+    let policy = Policy::of(endpoints);
+    if policy.endpoints.iter().any(|endpoint| endpoint.addresses) {
+        return unresolved("a provider profile sets allowed_ips, which lets a name be any address");
+    }
+    let id = text(fields_of, "id", "a provider profile")?;
+    Ok((id, policy.reached()))
+}
+
+fn import(value: &Value) -> Result<Proposal, Failure> {
+    let operation = fields(value, "ImportProviderProfiles", &IMPORT)?;
+    profiles(
+        operation,
+        list(operation, "profiles", "the operation")?,
+        true,
+    )
+}
+
+fn replace(value: &Value) -> Result<Proposal, Failure> {
+    let operation = fields(value, "UpdateProviderProfiles", &REPLACE)?;
+    profiles(operation, operation.get("profile"), false)
+}
+
+fn profiles<'a>(
+    operation: &Fields,
+    items: impl IntoIterator<Item = &'a Value>,
+    importing: bool,
+) -> Result<Proposal, Failure> {
+    // No workspace means the platform.
+    let workspace = match set(operation, "workspaceScope") {
+        Some(_) => workspace(operation)?,
+        None => "",
+    };
+    let read = |item| {
+        let item = fields(item, "a profile to import", &["profile", "source"])?;
+        let (id, endpoints) = profile(item.get("profile").unwrap_or(&Value::Null))?;
+        Ok((profile_name(workspace, id)?, endpoints))
+    };
+    Ok(Proposal::Profiles {
+        importing,
+        profiles: items.into_iter().map(read).collect::<Result<_, _>>()?,
+    })
+}
+
+fn create_provider(value: &Value) -> Result<Proposal, Failure> {
+    let known = ["workspaceScope", "provider", "requestId"];
+    let operation = fields(value, "CreateProvider", &known)?;
+    let workspace = workspace(operation)?;
+    let created = operation.get("provider").unwrap_or(&Value::Null);
+    let created = fields(created, "the provider", &PROVIDER)?;
+    let name = created
+        .get("metadata")
+        .and_then(|metadata| metadata["name"].as_str());
+    let scope = text(created, "profileWorkspace", "the provider")?;
+    if !["", workspace].contains(&scope) {
+        return unresolved("the provider's profile is of another workspace");
+    }
+    Ok(Proposal::Provider {
+        provider: provider(workspace, name.unwrap_or_default())?,
+        kind: profile_name(scope, text(created, "type", "the provider")?)?,
+    })
+}
+
+fn attach(value: &Value) -> Result<Proposal, Failure> {
+    let operation = fields(value, "AttachSandboxProvider", &ATTACH)?;
+    let name = text(operation, "provider", "the operation")?;
+    let mut policy = Policy::of(Vec::new());
+    policy.providers = vec![provider(workspace(operation)?, name)?];
+    Ok(Proposal::Grant {
+        sandbox: sandbox(operation, "sandbox")?,
+        creating: false,
+        policy,
+    })
 }
 
 fn create(value: &Value) -> Result<Proposal, Failure> {
@@ -237,9 +412,6 @@ fn create(value: &Value) -> Result<Proposal, Failure> {
     }
     let spec = operation.get("spec").unwrap_or(&Value::Null);
     let spec = fields(spec, "the sandbox spec", &SPEC)?;
-    if set(spec, "providers").is_some() {
-        return unresolved("a provider adds network rules of its own");
-    }
     if let Some(template) = spec.get("template") {
         fields(template, "the sandbox template", &TEMPLATE)?;
     }
@@ -248,13 +420,19 @@ fn create(value: &Value) -> Result<Proposal, Failure> {
     };
     let mut endpoints = Vec::new();
     policy(stated, &mut endpoints)?;
+    let mut policy = Policy::of(endpoints);
+    for name in list(spec, "providers", "the sandbox spec")? {
+        let name = name.as_str().unwrap_or_default();
+        policy
+            .providers
+            .push(provider(workspace(operation)?, name)?);
+    }
+    policy.providers.sort();
+    policy.providers.dedup();
     Ok(Proposal::Grant {
         sandbox,
         creating: true,
-        policy: Policy {
-            endpoints,
-            unmodelled: None,
-        },
+        policy,
     })
 }
 
@@ -289,10 +467,7 @@ fn update(value: &Value) -> Result<Proposal, Failure> {
     Ok(Proposal::Grant {
         sandbox,
         creating: false,
-        policy: Policy {
-            endpoints,
-            unmodelled: None,
-        },
+        policy: Policy::of(endpoints),
     })
 }
 
@@ -300,6 +475,10 @@ pub fn read(method: &str, operation: &Value) -> Result<Proposal, Failure> {
     match method {
         "CreateSandbox" => create(operation),
         "UpdateConfig" => update(operation),
+        "AttachSandboxProvider" => attach(operation),
+        "ImportProviderProfiles" => import(operation),
+        "UpdateProviderProfiles" => replace(operation),
+        "CreateProvider" => create_provider(operation),
         _ => unresolved(format!("{method} is not an operation this version decides")),
     }
 }
@@ -307,16 +486,33 @@ pub fn read(method: &str, operation: &Value) -> Result<Proposal, Failure> {
 #[cfg(test)]
 mod tests;
 
-/// What a gateway reports once it has committed an operation, as far as it says which
-/// sandbox a name stands for.
+/// What a gateway reports once it has committed an operation, as far as it says what a name
+/// stands for.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Committed {
     /// A sandbox was created under a name and given an id.
     Created { sandbox: String, id: String },
     /// The sandbox with this id is gone.
     Deleted { id: String },
-    /// Nothing that changes which sandbox a name stands for.
+    /// What became of an import of provider profiles, by the id of each.
+    Imports(Vec<(String, Outcome)>),
+    /// A provider was created, by workspace and name.
+    Provided { provider: String },
+    /// Nothing that changes what a name stands for.
     Other,
+}
+
+/// What became of a profile that was to be imported. The gateway does not report the
+/// workspace.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Imported {
+        endpoints: Vec<Reached>,
+        /// Whether the gateway had something to say about it. The one warning there is
+        /// means that it covers a profile of the platform.
+        covers: bool,
+    },
+    Refused,
 }
 
 /// Reads the response to an operation. A deletion counts only once the gateway says it is
@@ -342,6 +538,35 @@ pub fn committed(method: &str, response: &Value) -> Committed {
             match field(response, "sandboxId") {
                 Some(id) => Committed::Deleted { id },
                 None => Committed::Other,
+            }
+        }
+        "ImportProviderProfiles" => {
+            let listed = |name: &str| response[name].as_array().into_iter().flatten();
+            let named = |id: &str| profile_name("", id).ok();
+            let noted = listed("diagnostics");
+            let noted: BTreeSet<String> = noted
+                .filter_map(|noted| named(noted["profileId"].as_str()?))
+                .collect();
+            // Nothing is imported if one of the profiles is refused.
+            if response["imported"] != true {
+                let refused = |id| (id, Outcome::Refused);
+                return Committed::Imports(noted.into_iter().map(refused).collect());
+            }
+            let read = |value| {
+                let (id, endpoints) = profile(value).ok()?;
+                let id = named(id)?;
+                let covers = noted.contains(&id);
+                Some((id, Outcome::Imported { endpoints, covers }))
+            };
+            Committed::Imports(listed("profiles").filter_map(read).collect())
+        }
+        "CreateProvider" => {
+            let metadata = &response["provider"]["metadata"];
+            match (field(metadata, "workspace"), field(metadata, "name")) {
+                (Some(workspace), Some(name)) => Committed::Provided {
+                    provider: format!("{workspace}/{name}"),
+                },
+                _ => Committed::Other,
             }
         }
         _ => Committed::Other,

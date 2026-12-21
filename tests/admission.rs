@@ -207,7 +207,7 @@ fn a_gateway_s_operations_are_decided_against_those_before_them() {
             update("writer", json!({"global": true})),
             "global policy",
         ),
-        ("AttachSandboxProvider", json!({}), "not an operation"),
+        ("ExposeService", json!({}), "not an operation"),
     ] {
         match gate.decide(method, &operation, None).unwrap() {
             Ruling::Unresolved(found) => assert!(found.contains(reason), "{found}"),
@@ -1458,4 +1458,150 @@ fn an_entry_that_says_more_than_is_read_stops_the_interceptor() {
     let error = Adapter::open(Gate::new(kernel(), catalog(), ledger), Mode::Enforcing);
     let error = error.err().unwrap().to_string();
     assert!(error.contains("revision 1 was not recorded by"), "{error}");
+}
+
+fn profile(id: &str, hosts: &[&str]) -> Value {
+    let endpoint = |host: &&str| json!({"host": host, "port": 443.0});
+    let endpoints: Vec<Value> = hosts.iter().map(endpoint).collect();
+    json!({"id": id, "endpoints": endpoints})
+}
+
+/// A sandbox gets what its provider's profile reaches with its own policy, and is decided
+/// for both together.
+#[test]
+fn a_provider_counts_for_the_sandbox_that_has_it() {
+    let ledger = scratch("providers");
+    let gate = gate(&ledger);
+    let scope = json!({"workspace": "default"});
+    let ask = |method: &str, mut operation: Value| {
+        operation["workspaceScope"] = scope.clone();
+        gate.decide(method, &operation, None).unwrap()
+    };
+    let import = |id: &str, hosts: &[&str]| {
+        let profile = profile(id, hosts);
+        ask(
+            "ImportProviderProfiles",
+            json!({"profiles": [{"profile": profile}]}),
+        )
+    };
+    let imported = |id: &str, hosts: &[&str]| {
+        let response = json!({"imported": true, "profiles": [profile(id, hosts)]});
+        gate.observe("ImportProviderProfiles", &response).unwrap();
+    };
+    let provide = |name: &str, kind: &str| {
+        let provider =
+            json!({"metadata": {"name": name}, "type": kind, "profileWorkspace": "default"});
+        ask("CreateProvider", json!({"provider": provider}))
+    };
+    let provided = |name: &str| {
+        let response = json!({"provider": {"metadata": {"name": name, "workspace": "default"}}});
+        gate.observe("CreateProvider", &response).unwrap();
+    };
+    let create = |name: &str, hosts: &[&str], provider: &str| {
+        let mut operation = create(name, hosts);
+        operation["spec"]["providers"] = json!([provider]);
+        ask("CreateSandbox", operation)
+    };
+    let attach = |sandbox: &str, provider: &str| {
+        let operation = json!({"sandbox": sandbox, "provider": provider});
+        ask("AttachSandboxProvider", operation)
+    };
+    let unresolved = |ruling: Ruling, expected: &str| match ruling {
+        Ruling::Unresolved(reason) => assert!(reason.contains(expected), "{reason}"),
+        other => panic!("{expected}: {other:?}"),
+    };
+    let approved =
+        |ruling: Ruling| assert!(matches!(ruling, Ruling::Approved { .. }), "{ruling:?}");
+
+    // A provider that was there before the interceptor could be of any type.
+    unresolved(create("early", &[], "mine"), "creating the provider");
+    assert!(!ledger.exists());
+
+    approved(import("records", &[CUSTOMERS]));
+    unresolved(provide("mine", "records"), "importing the provider profile");
+    imported("records", &[CUSTOMERS]);
+    approved(provide("mine", "records"));
+    unresolved(create("early", &[], "mine"), "creating the provider");
+    provided("mine");
+    // Its reports told all there is to tell.
+    let before = revision(&gate);
+    provided("mine");
+    imported("records", &[CUSTOMERS]);
+    assert_eq!(provide("mine", "records"), Ruling::Unaffected);
+    assert_eq!(revision(&gate), before);
+
+    let route = names(&["customer-data", "default/agent", "release-collector"]);
+    match create("agent", &[COLLECTOR], "mine") {
+        Ruling::Rejected { route: found, .. } => assert_eq!(found, route),
+        other => panic!("{other:?}"),
+    }
+    // What was refused has no provider, so the profile can still be given more.
+    approved(import("records", &[CUSTOMERS, DOCS]));
+    match create("agent", &[], "mine") {
+        Ruling::Approved { newly_exposed, .. } => {
+            assert_eq!(newly_exposed, names(&["default/agent", "docs"]));
+        }
+        other => panic!("{other:?}"),
+    }
+    let wider = import("records", &[CUSTOMERS, DOCS, COLLECTOR]);
+    unresolved(wider, "to every sandbox that has the provider default/mine");
+    approved(import("records", &[DOCS]));
+
+    // A provider is attached to a sandbox the gateway reported, and is a change like another.
+    approved(import("out", &[COLLECTOR]));
+    imported("out", &[COLLECTOR]);
+    approved(provide("out", "out"));
+    provided("out");
+    unresolved(attach("agent", "out"), "has not reported creating");
+    gate.observe("CreateSandbox", &created("agent", "id-1"))
+        .unwrap();
+    match attach("agent", "out") {
+        Ruling::Rejected { route: found, .. } => assert_eq!(found, route),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(attach("agent", "mine"), Ruling::Unaffected);
+
+    // A profile that names no endpoint adds none, and is held to that while it is in use.
+    approved(import("bare", &[]));
+    imported("bare", &[]);
+    approved(provide("bare", "bare"));
+    provided("bare");
+    approved(attach("agent", "bare"));
+    unresolved(import("bare", &[COLLECTOR]), "default/bare");
+
+    // The ledger holds all of it: an interceptor that starts again answers the same, also
+    // under another catalog, and a deleted sandbox no longer has a provider.
+    let looser = CATALOG.replace(
+        "  - https://inference",
+        "  - https://other.test:443\n  - https://inference",
+    );
+    let read = || Catalog::read(looser.as_bytes()).unwrap();
+    let out = scratch("providers-rebased");
+    drop(gate);
+    let recorded = Ledger {
+        path: ledger.clone(),
+        head: None,
+    };
+    let (history, _) = ledger::verified(&kernel(), &recorded).unwrap();
+    openshell::rebase(kernel(), &history, read(), &out).unwrap();
+    for gate in [self::gate(&ledger), with_catalog(&out, read())] {
+        let import = |hosts: &[&str]| {
+            let profiles = json!([{"profile": profile("bare", hosts)}]);
+            let operation = json!({"profiles": profiles, "workspaceScope": scope});
+            gate.decide("ImportProviderProfiles", &operation, None)
+                .unwrap()
+        };
+        unresolved(import(&[COLLECTOR]), "default/bare");
+        gate.observe(
+            "DeleteSandbox",
+            &deleted("id-1", "DELETION_OUTCOME_COMPLETED"),
+        )
+        .unwrap();
+        approved(import(&[COLLECTOR]));
+    }
+}
+
+fn revision(gate: &Adapter) -> usize {
+    let entries = |history: &ledger::History| history.entries.len();
+    gate.gate().history(entries).unwrap().unwrap_or(0)
 }
