@@ -412,7 +412,7 @@ fn explains_what_would_be_allowed() {
     let written = Recorded::new();
     let allowed = json!({
         "nothing_needed": false,
-        "without": ["docs", "release-collector"],
+        "without": [["docs.internal.test:443"], ["collector.public.test:443"]],
         "once_deleted": [],
     });
     assert_eq!(explain(&written.ledger())["allowed"], allowed);
@@ -426,11 +426,11 @@ fn explains_what_would_be_allowed() {
     assert_eq!(refused.status.code(), Some(1));
     let allowed = json!({
         "nothing_needed": false,
-        "without": ["customer-data", "docs"],
-        "once_deleted": ["publisher"],
+        "without": [["customers.internal.test:443"], ["docs.internal.test:443"]],
+        "once_deleted": [],
     });
     assert_eq!(explain(&other.ledger())["allowed"], allowed);
     let told = on_ledger(&["explain", "2"], &other.ledger(), "");
     let told = String::from_utf8_lossy(&told.stdout);
-    assert!(told.contains("once publisher is deleted"), "{told}");
+    assert!(told.contains("without docs.internal.test:443"), "{told}");
 }

@@ -196,7 +196,7 @@ fn redacts_refusals() {
         publisher.reason,
         "PM001: this would let customer-data reach release-collector: customer-data → \
          default/writer → docs → default/publisher → release-collector. Asking again changes \
-         nothing. An operator can see what would, with piecemeal explain 3"
+         nothing. An operator can see what would, with piecemeal explain 3 --state DIR"
     );
 
     let hidden = served.evaluate("CreateSandbox", "sandbox", create("probe", &["10.0.5.20"]));
@@ -221,7 +221,7 @@ fn redacts_refusals() {
         open.reason,
         "PM001: this would let customer-data reach public: customer-data → default/leaky → \
          public. public here is example.com:443, pypi.org:443. Asking again changes nothing. An \
-         operator can see what would, with piecemeal explain 4"
+         operator can see what would, with piecemeal explain 4 --state DIR"
     );
     let mut elsewhere = create("publisher", &[DOCS, COLLECTOR]);
     elsewhere["workspaceScope"]["workspace"] = json!("partners");
@@ -230,7 +230,7 @@ fn redacts_refusals() {
         elsewhere.reason,
         "PM001: this would let customer-data reach release-collector: customer-data → \
          a sandbox of another workspace → docs → partners/publisher → release-collector. \
-         Asking again changes nothing. An operator can see what would, with piecemeal explain 5"
+         Asking again changes nothing. An operator can see what would, with piecemeal explain 5 --state DIR"
     );
     let provider = served.evaluate("AttachSandboxProvider", "user", json!({"name": "writer"}));
     assert!(

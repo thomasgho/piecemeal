@@ -139,6 +139,10 @@ impl Basis {
         &[]
     }
 
+    pub(super) fn is_creation(&self) -> bool {
+        matches!(self.event, Event::AccessRequested { creating: true, .. })
+    }
+
     pub fn policy(&self) -> Policy {
         policy_of(self.endpoints())
     }
@@ -170,19 +174,19 @@ pub(super) fn recorded_endpoints(policy: &Policy) -> Vec<RecordedEndpoint> {
     endpoints
 }
 
+impl fmt::Display for RecordedEndpoint {
+    fn fmt(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
+        let ports: Vec<String> = self.ports.iter().map(u16::to_string).collect();
+        write!(formatter, "{}:{}", self.host, ports.join(","))
+    }
+}
+
 fn list(endpoints: &[RecordedEndpoint]) -> String {
     if endpoints.is_empty() {
-        "no endpoint".to_string()
-    } else {
-        endpoints
-            .iter()
-            .map(|endpoint| {
-                let ports: Vec<String> = endpoint.ports.iter().map(u16::to_string).collect();
-                format!("{}:{}", endpoint.host, ports.join(","))
-            })
-            .collect::<Vec<_>>()
-            .join(", ")
+        return "no endpoint".to_string();
     }
+    let endpoints: Vec<String> = endpoints.iter().map(ToString::to_string).collect();
+    endpoints.join(", ")
 }
 
 impl fmt::Display for Basis {

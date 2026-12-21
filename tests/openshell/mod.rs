@@ -3,6 +3,7 @@ mod providers;
 mod prune;
 mod rebase;
 mod releases;
+mod remedies;
 mod sandboxes;
 mod service;
 mod starting;

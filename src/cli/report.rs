@@ -149,8 +149,8 @@ fn remedies_text(remedies: &Remedies) -> Vec<String> {
     if remedies.nothing_needed {
         lines.push("if it were asked for again".to_string());
     }
-    for place in &remedies.without {
-        lines.push(format!("without {place}"));
+    for left_out in &remedies.without {
+        lines.push(format!("without {}", left_out.join(" and ")));
     }
     for sandbox in &remedies.once_deleted {
         lines.push(format!("once {sandbox} is deleted"));

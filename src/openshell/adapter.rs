@@ -389,7 +389,7 @@ pub(super) fn end_node(transaction: &mut Transaction, basis: &Basis) -> Result<O
     Ok(ended)
 }
 
-fn with_provider_endpoints(
+pub(super) fn with_provider_endpoints(
     catalog: &Catalog,
     state: &GatewayState,
     node: &str,

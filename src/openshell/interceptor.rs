@@ -217,7 +217,7 @@ impl Interceptor {
                 let explanation = match caller {
                     Caller::Person => format!(
                         "{}. Asking again changes nothing. An operator can see what would, with \
-                         piecemeal explain {revision}",
+                         piecemeal explain {revision} --state DIR",
                         self.explain_route(method, operation, &route)
                     ),
                     // A sandbox learns nothing about the rest of the fleet.
