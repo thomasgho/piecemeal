@@ -15,7 +15,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/.." && pwd)
 run=${PIECEMEAL_E2E_RUN:-/tmp/piecemeal-e2e}
 piecemeal=$root/dist/bin/piecemeal
-example=$root/examples/release
+example=$root/examples
 catalog=${PIECEMEAL_E2E_CATALOG:-$example/piecemeal.yaml}
 ledger=$run/piecemeal/ledger.sqlite
 image=${PIECEMEAL_E2E_IMAGE:-docker.io/library/fedora:43}

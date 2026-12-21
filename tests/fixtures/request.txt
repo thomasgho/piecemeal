@@ -1,7 +1,0 @@
-piecemeal/1
-sources customer-data
-sinks public
-add customer-data writer
-remove customer-data writer
-add writer docs docs publisher
-add publisher public

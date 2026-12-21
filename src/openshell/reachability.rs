@@ -1,7 +1,7 @@
 use super::{Endpoint, Policy};
 use crate::catalog::{Catalog, PUBLIC, Role, is_address, normalize_host, release_violation};
 use crate::error::{self, Result};
-use crate::node::Edge;
+use crate::graph::Edge;
 use std::collections::BTreeSet;
 use wildmatch::WildMatch;
 

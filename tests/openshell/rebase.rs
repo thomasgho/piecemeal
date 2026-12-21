@@ -39,14 +39,15 @@ fn rebases_history() {
         )
         .unwrap();
     approved(create("sender", &["x.example", COLLECTOR]));
-    let history = verified(&ledger).0;
+    let before = verified(&ledger);
+    let history = &before.history;
     assert_eq!(history.entries.len(), 7);
 
     let trusting = CATALOG.replace("trusted:", "trusted:\n  - https://pypi.org");
     let trusting = || Catalog::read(trusting.as_bytes()).unwrap();
     let out = ledger.with_file_name("trusting.sqlite");
     assert_eq!(
-        openshell::rebase(kernel(), &history, trusting(), "operator", &out).unwrap(),
+        openshell::rebase(kernel(), &before, trusting(), "operator", &out).unwrap(),
         6
     );
     let rebased = with_catalog(&out, trusting());
@@ -73,14 +74,14 @@ fn rebases_history() {
     );
     let listing = Catalog::read(listing.as_bytes()).unwrap();
     let refused = ledger.with_file_name("listing.sqlite");
-    let error = openshell::rebase(kernel(), &history, listing, "operator", &refused).unwrap_err();
+    let error = openshell::rebase(kernel(), &before, listing, "operator", &refused).unwrap_err();
     let expected =
         "under this catalog revision 7 would have been refused: more → default/sender → ";
     assert!(error.to_string().contains(expected), "{error}");
     assert_eq!(error.kind(), piecemeal::ErrorKind::Invalid);
     assert!(!refused.exists());
 
-    let taken = openshell::rebase(kernel(), &history, trusting(), "operator", &out).unwrap_err();
+    let taken = openshell::rebase(kernel(), &before, trusting(), "operator", &out).unwrap_err();
     assert!(
         taken.to_string().contains("there is a ledger here already"),
         "{taken}"
@@ -127,7 +128,7 @@ fn rebase_reconsiders_empty_grants() {
     );
     assert_eq!(change(whole("reader", &[])), Ruling::Unaffected);
 
-    let history = |path: &Path| verified(path).0;
+    let history = |path: &Path| verified(path);
     let stricter = ledger.with_file_name("strict.sqlite");
     assert_eq!(
         openshell::rebase(kernel(), &history(&ledger), strict(), "operator", &stricter).unwrap(),
@@ -174,12 +175,12 @@ fn rebase_applies_release_rules() {
         matches!(wider, Ruling::Approved { revision: 4, .. }),
         "{wider:?}"
     );
-    let history = verified(&ledger).0;
+    let before = verified(&ledger);
     let endpoint = "    endpoint: https://collector.public.test:443";
     let serving = format!("{endpoint}\n    releases: https://{RELEASES}");
     let catalog = Catalog::read(CATALOG.replace(endpoint, &serving).as_bytes()).unwrap();
     let out = ledger.with_file_name("out.sqlite");
-    let error = openshell::rebase(kernel(), &history, catalog, "operator", &out).unwrap_err();
+    let error = openshell::rebase(kernel(), &before, catalog, "operator", &out).unwrap_err();
     let expected = "revision 4 cannot be classified: a sandbox that reads what was released";
     assert!(error.to_string().contains(expected), "{error}");
 }
@@ -202,17 +203,17 @@ fn rebase_keeps_releases() {
     let created = created("p", "id-1");
     adapter.observe("CreateSandbox", &created).unwrap();
     let rebase = |name: &str, catalog: Catalog| {
-        let history = verified(&ledger).0;
+        let before = verified(&ledger);
         let out = ledger.with_file_name(name);
         let _ = fs::remove_file(&out);
-        let rebased = openshell::rebase(kernel(), &history, catalog, "operator", &out);
+        let rebased = openshell::rebase(kernel(), &before, catalog, "operator", &out);
         assert_eq!(rebased.is_ok(), out.exists());
         rebased.map_err(|error| error.to_string())
     };
     rebase("before", catalog(COLLECTOR, "rel2.test", "")).unwrap();
 
     let release = openshell::Release {
-        export: "exp_0123456789ab".into(),
+        name: "notes.md".into(),
         digest: "sha256:00".into(),
         sink: "release-collector".into(),
         by: "operator".into(),
@@ -265,11 +266,12 @@ fn rebase_keeps_moved_secret() {
     let gone = deleted("id-1", "DELETION_OUTCOME_COMPLETED");
     serving.observe("DeleteSandbox", &gone).unwrap().unwrap();
     let recorded = |path: &Path| verified(path);
-    let (history, _) = recorded(&ledger);
+    let before = recorded(&ledger);
+    let history = &before.history;
     let rebase = |name: &str, listed: &str| {
         let out = ledger.with_file_name(name);
         let catalog = Catalog::read(listed.as_bytes()).unwrap();
-        openshell::rebase(kernel(), &history, catalog, "operator", &out).map(|_| out)
+        openshell::rebase(kernel(), &before, catalog, "operator", &out).map(|_| out)
     };
     let old = "endpoint: https://customers.internal.test:443";
     let new = "endpoint: https://new.internal.test";
@@ -283,11 +285,22 @@ fn rebase_keeps_moved_secret() {
 
     let both = CATALOG.replace(old, &format!("{new}\n    also: [https://{CUSTOMERS}]"));
     let out = rebase("both", &both).unwrap();
-    let (after, outcome) = recorded(&out);
-    assert!(outcome.exposed.contains(&"docs".to_string()));
-    let last = after.entries.last().unwrap().basis.as_ref().unwrap();
+    let after = recorded(&out);
+    assert!(after.exposed.contains(&"docs".to_string()));
+    let last = after
+        .history
+        .entries
+        .last()
+        .unwrap()
+        .basis
+        .as_ref()
+        .unwrap();
     assert_eq!(
-        (&last["event"], &last["previous_head"], &last["by"]),
+        (
+            &last["event"]["kind"],
+            &last["event"]["previous_head"],
+            &last["event"]["by"],
+        ),
         (
             &json!("ledger_rebased"),
             &json!(history.head),
@@ -303,7 +316,7 @@ fn rebase_keeps_moved_secret() {
 
 #[test]
 fn rebase_never_cleans_a_place() {
-    let docs = "docs:\n    kind: git\n    endpoint: https://docs.internal.test:443";
+    let docs = "docs:\n    endpoint: https://docs.internal.test:443";
     let mirrored = CATALOG.replace(docs, &format!("{docs}\n    also: [https://mirror.test]"));
     let ledger = scratch_ledger("places-kept");
     let serving = with_catalog(&ledger, Catalog::read(mirrored.as_bytes()).unwrap());
@@ -320,17 +333,17 @@ fn rebase_never_cleans_a_place() {
         .unwrap();
     let gone = deleted("id-1", "DELETION_OUTCOME_COMPLETED");
     serving.observe("DeleteSandbox", &gone).unwrap().unwrap();
-    let history = |path: &Path| verified(path).0;
-    let rebase = |history: &ledger::History, name: &str, listed: &str| {
+    let history = |path: &Path| verified(path);
+    let rebase = |before: &ledger::Verified, name: &str, listed: &str| {
         let out = ledger.with_file_name(name);
         let catalog = Catalog::read(listed.as_bytes()).unwrap();
-        let rebased = openshell::rebase(kernel(), history, catalog, "operator", &out);
+        let rebased = openshell::rebase(kernel(), before, catalog, "operator", &out);
         assert_eq!(rebased.is_ok(), out.exists());
         rebased.map(|_| out).map_err(|error| error.to_string())
     };
     let recorded = history(&ledger);
 
-    let archive = "archive:\n    kind: git\n    endpoint: https://mirror.test";
+    let archive = "archive:\n    endpoint: https://mirror.test";
     let split = CATALOG.replace(docs, &format!("{docs}\n  {archive}"));
     let error = rebase(&recorded, "split", &split).unwrap_err();
     assert!(
@@ -343,7 +356,7 @@ fn rebase_never_cleans_a_place() {
     }
 
     let secret = CATALOG
-        .replace(&format!("  {docs}\n"), "  wiki:\n    kind: git\n    endpoint: https://wiki.test\n")
+        .replace(&format!("  {docs}\n"), "  wiki:\n    endpoint: https://wiki.test\n")
         .replace("secret:\n", "secret:\n  docs:\n    endpoint: https://docs.internal.test\n    also: [https://mirror.test]\n");
     let between = rebase(&recorded, "between", &secret).unwrap();
     let moved = mirrored.replace(CUSTOMERS, "new.internal.test");
@@ -356,10 +369,7 @@ fn rebase_never_cleans_a_place() {
     rebase(&history(&between), "kept", &kept).unwrap();
 
     let split = CATALOG
-        .replace(
-            docs,
-            "docs:\n    kind: git\n    endpoint: https://docs.internal.test",
-        )
+        .replace(docs, "docs:\n    endpoint: https://docs.internal.test")
         .replace(
             "secret:\n",
             "secret:\n  archive:\n    endpoint: https://mirror.test\n",
@@ -369,28 +379,11 @@ fn rebase_never_cleans_a_place() {
         .replace("  archive:\n    endpoint: https://mirror.test\n", "")
         .replace(
             "stores:\n",
-            "stores:\n  archive:\n    kind: git\n    endpoint: https://mirror.test\n",
+            "stores:\n  archive:\n    endpoint: https://mirror.test\n",
         );
     let error = rebase(&history(&apart), "clean", &archive).unwrap_err();
     assert!(
         error.contains("may hold a secret at mirror.test:443"),
         "{error}"
     );
-
-    let agent = with_catalog(&ledger, Catalog::read(mirrored.as_bytes()).unwrap());
-    let ruling = agent
-        .decide(
-            "CreateSandbox",
-            &create("agent", &[CUSTOMERS]),
-            Caller::Person,
-        )
-        .unwrap();
-    assert!(matches!(ruling, Ruling::Approved { .. }));
-    let live = history(&ledger);
-    let read = ledger::History::read(serde_json::to_vec(&live).unwrap().as_slice()).unwrap();
-    assert_eq!(
-        read.edges_in_force("default/agent"),
-        live.edges_in_force("default/agent")
-    );
-    assert!(!read.edges_in_force("default/agent").is_empty());
 }

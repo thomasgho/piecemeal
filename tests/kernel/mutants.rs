@@ -236,14 +236,14 @@ const TESTED: [Mutant; 8] = [
     (
         "a change may name anything",
         "Worker/Protocol.lean",
-        "  unless (names (change, none)).all validName do throw \"invalid node name\"\n",
-        "",
+        "  unless (flat edges).all validName do throw \"invalid node name\"\n  unless renderChange",
+        "  unless (flat edges).all (fun _ ↦ true) do throw \"\"\n  unless renderChange",
     ),
     (
         "a question may name anything",
         "Worker/Protocol.lean",
-        "  unless (flat edges).all validName do throw \"invalid node name\"\n",
-        "",
+        "  unless (flat edges).all validName do throw \"invalid node name\"\n  unless line \"granted\"",
+        "  unless line \"granted\"",
     ),
     (
         "a name may hold a comma",

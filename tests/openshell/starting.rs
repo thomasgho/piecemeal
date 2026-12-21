@@ -19,7 +19,7 @@ fn ledger_keeps_its_mode() {
         assert!(refused(open(&ledger)).contains("there is no ledger here"));
         assert!(!ledger.exists());
         fs::write(&ledger, "").unwrap();
-        assert!(refused(open(&ledger)).contains("only an empty file"));
+        assert!(refused(open(&ledger)).contains("the ledger is empty"));
         assert_eq!(revision(&start(&ledger, mode).unwrap()), 1);
         assert_eq!(open(&ledger).unwrap().mode(), mode);
         assert!(refused(start(&ledger, mode)).contains("a ledger here already"));
@@ -32,7 +32,7 @@ fn ledger_keeps_its_mode() {
         .decide("CreateSandbox", &leaky, Caller::Person)
         .unwrap();
     assert!(matches!(ruling, Ruling::Rejected { revision: 2, .. }));
-    let history = verified(&ledger).0;
+    let history = verified(&ledger);
     let out = ledger.with_file_name("again.sqlite");
     let error = openshell::rebase(kernel(), &history, catalog(), "operator", &out).unwrap_err();
     assert!(
@@ -45,12 +45,20 @@ fn ledger_keeps_its_mode() {
 #[test]
 fn rejects_unknown_entry_fields() {
     let catalog = || catalog(CATALOG);
-    let ledger = scratch_ledger("more");
-    let more = json!({"node": "default/a", "sandbox_name": "default/a", "event": "access_requested",
-        "creating": true, "endpoints": [], "advisory": true});
-    let first = |transaction: &mut Transaction| transaction.record_event("default/a", &more);
-    drop(Decider::create(kernel(), catalog(), ledger.clone(), first).unwrap());
-    let error = Adapter::open(kernel(), catalog(), ledger);
-    let error = error.err().unwrap().to_string();
-    assert!(error.contains("revision 1 was not recorded by"), "{error}");
+    for (name, event) in [
+        (
+            "more",
+            json!({"kind": "access_requested", "creating": true, "endpoints": [], "more": 1}),
+        ),
+        ("freed", json!({"kind": "name_freed", "more": 1})),
+        ("kind", json!({"kind": "renamed"})),
+    ] {
+        let ledger = scratch_ledger(name);
+        let basis = json!({"node": "default/a", "sandbox_name": "default/a", "event": event});
+        let first = |transaction: &mut Transaction| transaction.record_event(basis);
+        drop(Decider::create(kernel(), catalog(), ledger.clone(), first).unwrap());
+        let error = Adapter::open(kernel(), catalog(), ledger);
+        let error = error.err().unwrap().to_string();
+        assert!(error.contains("revision 1 was not recorded by"), "{error}");
+    }
 }

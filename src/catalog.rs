@@ -1,5 +1,5 @@
 use crate::error::{self, Error, Result};
-use crate::node::{Edge, similarity_key, validate_name};
+use crate::graph::{Edge, similarity_key, validate_name};
 use crate::yaml;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -85,9 +85,9 @@ struct RecordedPlace {
 struct CatalogFile {
     version: u32,
     fleet: String,
-    secret: BTreeMap<String, SecretEntry>,
+    secret: BTreeMap<String, PlaceEntry>,
     #[serde(default)]
-    stores: BTreeMap<String, StoreEntry>,
+    stores: BTreeMap<String, PlaceEntry>,
     #[serde(default)]
     sinks: BTreeMap<String, SinkEntry>,
     #[serde(default)]
@@ -97,7 +97,7 @@ struct CatalogFile {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct SecretEntry {
+struct PlaceEntry {
     endpoint: String,
     #[serde(default)]
     also: Vec<String>,
@@ -109,15 +109,6 @@ struct SinkEntry {
     endpoint: String,
     #[serde(default)]
     releases: Option<String>,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct StoreEntry {
-    kind: String,
-    endpoint: String,
-    #[serde(default)]
-    also: Vec<String>,
 }
 
 pub fn normalize_host(text: &str, allow_wildcard: bool) -> Option<String> {
@@ -154,12 +145,7 @@ impl CatalogFile {
         if self.secret.is_empty() {
             return error::invalid("the catalog names no secret");
         }
-        match self.stores.iter().find(|(_, store)| store.kind != "git") {
-            Some((name, store)) => {
-                error::invalid(format!("{name} has the unknown kind {}", store.kind))
-            }
-            None => Ok(()),
-        }
+        Ok(())
     }
 
     fn check_releases(&self) -> Result<()> {
@@ -389,7 +375,7 @@ impl Catalog {
 mod tests {
     use super::{Catalog, ReleasePoint, Role, is_address};
 
-    const RELEASE: &str = include_str!("../examples/release/piecemeal.yaml");
+    const RELEASE: &str = include_str!("../examples/piecemeal.yaml");
 
     #[test]
     fn reads_example() {
@@ -522,7 +508,6 @@ mod tests {
             ("default: public", "", "missing field `default`"),
             ("fleet: release", "fleet: 'a b'", "invalid node name"),
             ("fleet: release", "fleet: null", "null is not allowed"),
-            ("kind: git", "kind: s3", "unknown kind"),
             ("  docs:", "  Customer_Data:", "differ only in case"),
             ("  release-collector:", "  Public:", "differ only in case"),
             ("  release-collector:", "  docs:", "docs is listed twice"),
@@ -560,7 +545,7 @@ mod tests {
             ),
             (
                 "stores:",
-                "stores:\n  docs: {kind: git, endpoint: 'https://d.test'}",
+                "stores:\n  docs: {endpoint: 'https://d.test'}",
                 "duplicate mapping key",
             ),
         ] {

@@ -8,19 +8,18 @@
 pub mod catalog;
 pub mod decider;
 pub mod error;
-pub mod export;
+mod graph;
 mod kernel;
 pub mod ledger;
-mod node;
 #[cfg(feature = "openshell")]
 pub mod openshell;
 mod plan;
 mod yaml;
 
 pub use error::{Error, ErrorKind};
-pub use kernel::{Decision, Kernel, Outcome, PROTOCOL, ReplayAnswer, Session};
-pub use node::Edge;
-pub use plan::{Change, ExpectedNode, GrantContext, Plan};
+pub use graph::{Change, Edge};
+pub use kernel::{Decision, Kernel, PROTOCOL, Session};
+pub use plan::Plan;
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()

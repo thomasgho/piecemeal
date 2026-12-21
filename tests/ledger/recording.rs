@@ -1,7 +1,8 @@
 use crate::support::command::{installed, on_ledger, refused, report, run, status, with_command};
-use crate::support::{NEXT_PLAN, PLAN, Scratch};
+use crate::support::{KERNEL, NEXT_PLAN, PLAN, Scratch};
 use serde_json::{Value, json};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 #[test]
@@ -127,20 +128,26 @@ fn records_all_or_nothing() {
     let kernel = broken.join("libexec/piecemeal/kernel");
     let copied = Command::new("cp").arg(installed()).arg(&binary).status();
     assert!(copied.unwrap().success());
-    let script = "printf '#!/bin/sh\\nexit 1\\n' > \"$1\" && chmod 755 \"$1\"";
-    let written = Command::new("sh")
-        .args(["-c", script, "sh"])
-        .arg(&kernel)
-        .status();
-    assert!(written.unwrap().success());
+    let real = fs::canonicalize(KERNEL).unwrap();
+    let stop_after = |lines: usize| {
+        let script = format!(
+            "#!/bin/sh\nfor _ in $(seq {lines}); do read -r line; echo \"$line\"; done | {}\n",
+            real.display()
+        );
+        fs::write(&kernel, script).unwrap();
+        fs::set_permissions(&kernel, fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    // The opening, the four recorded changes and the first of two new ones.
+    stop_after(8);
     refused(
         &with_command(&binary, &["record", "-"], &ledger, NEXT_PLAN),
-        "kernel failed",
+        "the kernel stopped",
     );
     let fresh = scratch.file("fresh.sqlite");
+    stop_after(5);
     refused(
         &with_command(&binary, &["record", "-", "--create"], &fresh, PLAN),
-        "kernel failed",
+        "the kernel stopped",
     );
 
     assert_eq!(status(&ledger), before);
@@ -190,7 +197,7 @@ fn create_and_expected_head() {
     let head = first["head"].as_str().unwrap();
     refused(
         &on_ledger(&["record", "-", "--create"], &ledger, NEXT_PLAN),
-        "the ledger already exists",
+        "there is a ledger here already",
     );
     let twin = NEXT_PLAN.replace("docs", "Docs");
     refused(

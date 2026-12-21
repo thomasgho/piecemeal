@@ -59,27 +59,12 @@ impl StateDirectory {
         self.0.join("ledger.sqlite.rebased")
     }
 
-    pub(super) fn exports(&self) -> PathBuf {
-        self.0.join("exports")
-    }
-
     pub(super) fn released_for(&self, sink: &str) -> PathBuf {
         self.0.join("released").join(sink)
     }
 
     pub(super) fn lock_for_serving(&self) -> Result<Lock> {
-        self.lock(
-            "lock",
-            "an interceptor is serving this state. Stop it first",
-        )
-    }
-
-    pub(super) fn lock_for_release(&self) -> Result<Lock> {
-        self.lock("release.lock", "another release is being made. Try again")
-    }
-
-    fn lock(&self, name: &str, busy: &str) -> Result<Lock> {
-        let path = self.0.join(name);
+        let path = self.0.join("lock");
         let mut options = File::options();
         let file = in_file(
             &path,
@@ -92,7 +77,10 @@ impl StateDirectory {
         )?;
         match file.try_lock() {
             Ok(()) => Ok(Lock { _file: file }),
-            Err(TryLockError::WouldBlock) => in_file(&self.0, error::ledger(busy)),
+            Err(TryLockError::WouldBlock) => {
+                let busy = "an interceptor is serving this state. Stop it first";
+                in_file(&self.0, error::ledger(busy))
+            }
             Err(TryLockError::Error(error)) => in_file(&path, error::ledger(error)),
         }
     }

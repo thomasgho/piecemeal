@@ -1,31 +1,5 @@
 import Worker.Protocol
 
-private def request := "piecemeal/1
-sources s
-sinks t u
-add s a
-approve a
-add a t t u
-"
-
--- The answer repeats the request as understood, then decides the step with no recorded
--- decision. The proofs are about `Plan.runFast`; this checks what the worker makes of it.
-#guard (Worker.check request).toOption == some (request ++ "
-reject s a t
-grants s a
-exposed s a
-")
-
-#guard (Worker.check (request.replace "approve a" "approve")).toOption == some
-  (request.replace "approve a" "approve" ++ "
-diverged 1 approve a
-")
-
-#guard (Worker.check (request.replace "add a t t u" "add a t t")).toOption.isNone
-#guard (Worker.check (request.replace "sinks t u" "sinks t s")).toOption.isNone
-#guard (Worker.check (request ++ "approve\napprove\n")).toOption.isNone
-#guard (Worker.check (request.replace "approve a" "reject")).toOption.isNone
-
 private def answers (session : Worker.Session) : List String → Option (List String)
   | [] => some []
   | text :: rest => do
@@ -34,8 +8,7 @@ private def answers (session : Worker.Session) : List String → Option (List St
 
 private def started := Worker.Session.start "piecemeal/1" "sources s" "sinks t u"
 
--- A session answers each change as it arrives, with the decisions `check` gives for the
--- same changes at once. A rejected change leaves the state as it was.
+-- A rejected change leaves the state as it was.
 #guard started.toOption.map (·.2) == some "piecemeal/1\nsources s\nsinks t u\n"
 #guard (started.toOption.bind fun (session, _) ↦
     answers session ["add s a", "add a t t u", "state", "remove s a", "add a b"]) == some

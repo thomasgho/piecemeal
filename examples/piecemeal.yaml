@@ -5,7 +5,6 @@ secret:
     endpoint: https://customers.internal.test:443
 stores:
   docs:
-    kind: git
     endpoint: https://docs.internal.test:443
 sinks:
   release-collector:

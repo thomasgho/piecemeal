@@ -25,7 +25,7 @@ pub struct Served {
 impl Served {
     pub fn start(name: &str, flags: &[&str]) -> Self {
         let state = scratch_ledger(name).with_file_name("state");
-        let mut args = vec!["--create", "--catalog", "examples/release/piecemeal.yaml"];
+        let mut args = vec!["--create", "--catalog", "examples/piecemeal.yaml"];
         args.extend(flags);
         Self::resume(state, &args)
     }

@@ -17,6 +17,7 @@ use std::io::Write;
 const OPENSHELL_SERVICE: &str = "openshell.v1.OpenShell";
 const CONTRACT: &str = "openshell.gateway-interceptor.contract";
 const UNRESOLVED: &str = "PM002";
+const TESTED_GATEWAY: &str = "0.1.12";
 
 #[derive(Clone, Copy)]
 enum Outcome {
@@ -73,7 +74,17 @@ impl Interceptor {
         let major = version.map_or(1, |version| version.major);
         let mut required = gateway.required_capabilities.iter();
         match (major, required.find(|required| *required != CONTRACT)) {
-            (1, None) => Ok(self.manifest()),
+            (1, None) => {
+                let version = gateway.implementation_version.trim_start_matches('v');
+                if version != TESTED_GATEWAY {
+                    eprintln!(
+                        "piecemeal: warning: the gateway is OpenShell {version:?} and this was \
+                         tested with {TESTED_GATEWAY}. Operations with fields it does not know \
+                         are unresolved"
+                    );
+                }
+                Ok(self.manifest())
+            }
             (1, Some(missing)) => Err(tonic::Status::failed_precondition(format!(
                 "the gateway requires {missing}, which this interceptor does not offer"
             ))),

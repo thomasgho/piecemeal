@@ -1,15 +1,22 @@
 use crate::catalog::{Catalog, PUBLIC};
-use crate::error::{self, Result};
+use crate::error::{self, ErrorKind, Result};
+use crate::graph::{Change, Edge, similarity_key, validate_name};
 use crate::kernel::{Decision, Kernel};
 use crate::ledger::{History, OpenLedger};
-use crate::node::{Edge, similarity_key, validate_name};
-use crate::plan::{Change, ExpectedNode, GrantContext, Plan};
 use parking_lot::Mutex;
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const UNSAFE_FLOW: &str = "PM001";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExpectedNode {
+    New,
+    Existing,
+    Either,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grant {
@@ -19,47 +26,6 @@ pub struct Grant {
     pub edges: Vec<Edge>,
     pub basis: Option<Value>,
     pub always_record: bool,
-}
-
-impl Grant {
-    pub fn plan(&self, catalog: &Catalog) -> Result<(GrantContext, Option<Plan>)> {
-        let subject = &self.subject;
-        validate_name(subject)?;
-        let (sources, sinks) = (catalog.sources(), sinks_with_public(catalog));
-        let mut nodes = catalog.nodes();
-        if let Some(other) = sources.iter().chain(&sinks).chain(&nodes).find(|name| {
-            if self.typed_by_person {
-                similarity_key(name) == similarity_key(subject)
-            } else {
-                *name == subject
-            }
-        }) {
-            return error::invalid(if other == subject {
-                format!("{subject} is a name the catalog gives to something else")
-            } else {
-                format!(
-                    "{subject} differs only in case or punctuation from {other}, which the \
-                     catalog names"
-                )
-            });
-        }
-        nodes.push(subject.clone());
-
-        let context = GrantContext {
-            catalog: catalog.text().to_string(),
-            release_points: catalog.release_points(),
-            subject: subject.clone(),
-            expected_node: self.expected_node,
-            typed_by_person: self.typed_by_person,
-            basis: self.basis.clone(),
-        };
-        if self.edges.is_empty() && !self.always_record {
-            return Ok((context, None));
-        }
-        let change = Change::Add(self.edges.clone());
-        let plan = Plan::from_change(sources, sinks, nodes, change, context.clone())?;
-        Ok((context, Some(plan)))
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -104,6 +70,18 @@ fn sinks_with_public(catalog: &Catalog) -> Vec<String> {
     sinks
 }
 
+fn open_with_catalog(kernel: &Kernel, catalog: &Catalog, path: &Path) -> Result<OpenLedger> {
+    let ledger = OpenLedger::open(kernel, path)?;
+    match ledger.history().catalog() {
+        Some(text) if text == catalog.text() => Ok(ledger),
+        Some(_) => error::invalid(
+            "the ledger was started with another catalog. To go on with this one, stop serving \
+             and run rebase",
+        ),
+        None => error::invalid("the ledger was started without a catalog"),
+    }
+}
+
 impl Decider {
     pub fn create<T>(
         kernel: Kernel,
@@ -113,7 +91,7 @@ impl Decider {
     ) -> Result<(Self, T)> {
         let is_new_file = !path.exists();
         let (sources, sinks) = (catalog.sources(), sinks_with_public(&catalog));
-        let text = catalog.text().to_string();
+        let text = Some(catalog.text().to_string());
         let mut ledger = OpenLedger::create(&kernel, &path, sources, sinks, text)?;
         let result = first(&mut Transaction {
             catalog: &catalog,
@@ -135,18 +113,32 @@ impl Decider {
     }
 
     pub fn open(kernel: Kernel, catalog: Catalog, path: PathBuf) -> Result<Self> {
-        let ledger = OpenLedger::open(&kernel, &path)?;
-        if ledger.history().catalog() != Some(catalog.text()) {
-            return error::invalid(
-                "the ledger was started with another catalog. To go on with this one, stop \
-                 serving and run rebase",
-            );
-        }
+        let ledger = open_with_catalog(&kernel, &catalog, &path)?;
         Ok(Self {
             kernel,
             catalog,
             path,
             ledger: Mutex::new(LedgerState::new(ledger)),
+        })
+    }
+
+    /// Decides as a ledger would, or a new one if none is given, and stores nothing.
+    pub fn preview<T>(
+        kernel: &Kernel,
+        catalog: &Catalog,
+        path: Option<&Path>,
+        action: impl FnOnce(&mut Transaction) -> Result<T>,
+    ) -> Result<T> {
+        let mut ledger = match path {
+            Some(path) => open_with_catalog(kernel, catalog, path)?,
+            None => {
+                let (sources, sinks) = (catalog.sources(), sinks_with_public(catalog));
+                OpenLedger::unsaved(kernel, sources, sinks, Some(catalog.text().to_string()))?
+            }
+        };
+        action(&mut Transaction {
+            catalog,
+            ledger: &mut ledger,
         })
     }
 
@@ -216,89 +208,106 @@ impl Transaction<'_> {
     }
 
     pub fn exposed(&mut self) -> Result<Vec<String>> {
-        self.ledger.exposed()
+        Ok(self.ledger.state()?.1)
+    }
+
+    /// Whether the grant is for a sandbox by a name it may have, and names nothing unlisted.
+    pub fn check(&self, grant: &Grant) -> Result<()> {
+        let subject = &grant.subject;
+        validate_name(subject)?;
+        let listed = self.listed_nodes();
+        if listed.contains(subject) {
+            return error::invalid(format!(
+                "{subject} is a name the catalog gives to something else"
+            ));
+        }
+        let mut named = grant.edges.iter().flatten();
+        if let Some(unlisted) = named.find(|name| *name != subject && !listed.contains(*name)) {
+            return error::invalid(format!("{unlisted} is not in the catalog"));
+        }
+        if grant.typed_by_person {
+            let key = similarity_key(subject);
+            if let Some(other) = listed.iter().find(|other| similarity_key(other) == key) {
+                return error::invalid(format!(
+                    "{subject} differs only in case or punctuation from {other}, which the \
+                     catalog names"
+                ));
+            }
+            let name = std::iter::once(subject.as_str());
+            self.history().check_similar_names(name)?;
+        }
+        match grant.expected_node {
+            ExpectedNode::New if self.history().names_approved(subject) => error::invalid(format!(
+                "{subject} is already in the ledger, so it is not new"
+            )),
+            ExpectedNode::Existing if !self.history().names_approved(subject) => {
+                error::invalid(format!("{subject} is not in the ledger, so it is new"))
+            }
+            ExpectedNode::New | ExpectedNode::Existing | ExpectedNode::Either => Ok(()),
+        }
+    }
+
+    fn listed_nodes(&self) -> BTreeSet<String> {
+        let catalog = self.catalog;
+        let nodes = [
+            catalog.sources(),
+            sinks_with_public(catalog),
+            catalog.nodes(),
+        ];
+        nodes.into_iter().flatten().collect()
     }
 
     pub fn decide(&mut self, grant: &Grant) -> Result<Ruling> {
-        match grant.plan(self.catalog) {
-            Ok((context, plan)) => self.decide_plan(&context, plan.as_ref(), grant.always_record),
-            Err(reason) => Ok(Ruling::Unresolved(reason.to_string())),
-        }
-    }
-
-    pub fn record_event(&mut self, node: &str, basis: &Value) -> Result<usize> {
-        let context = self.context(node, ExpectedNode::Either, basis);
-        let nodes = self.catalog.nodes();
-        let plan = self.plan(nodes, Change::Add(Vec::new()), &context)?;
-        match self.decide_plan(&context, Some(&plan), true)? {
-            Ruling::Approved { revision, .. } => Ok(revision),
-            Ruling::Unresolved(reason) => error::invalid(reason),
-            Ruling::Unaffected | Ruling::Rejected { .. } => {
-                error::ledger("an event was not recorded")
-            }
-        }
-    }
-
-    pub fn end_grants(&mut self, node: &str, basis: &Value) -> Result<Option<usize>> {
-        let edges: Vec<Edge> = self.history().edges_in_force(node).into_iter().collect();
-        if edges.is_empty() {
-            return Ok(None);
-        }
-        let context = self.context(node, ExpectedNode::Existing, basis);
-        let mut nodes = self.catalog.nodes();
-        nodes.push(node.to_string());
-        let plan = self.plan(nodes, Change::Remove(edges), &context)?;
-        let recorded = self.ledger.record(&plan)?;
-        Ok(Some(recorded.baseline + 1))
-    }
-
-    fn plan(&self, nodes: Vec<String>, change: Change, context: &GrantContext) -> Result<Plan> {
-        let (sources, sinks) = (self.catalog.sources(), sinks_with_public(self.catalog));
-        Plan::from_change(sources, sinks, nodes, change, context.clone())
-    }
-
-    fn context(&self, node: &str, expected_node: ExpectedNode, basis: &Value) -> GrantContext {
-        GrantContext {
-            catalog: self.catalog.text().to_string(),
-            release_points: self.catalog.release_points(),
-            subject: node.to_string(),
-            expected_node,
-            typed_by_person: false,
-            basis: Some(basis.clone()),
-        }
-    }
-
-    fn decide_plan(
-        &mut self,
-        context: &GrantContext,
-        plan: Option<&Plan>,
-        always_record: bool,
-    ) -> Result<Ruling> {
-        let added = plan.map(Plan::added).unwrap_or_default();
-        if let Err(reason) = self.history().check_context(Some(context), &added) {
+        if let Err(reason) = self.check(grant) {
             return Ok(Ruling::Unresolved(reason.to_string()));
         }
-        let Some(plan) = plan else {
-            return Ok(Ruling::Unaffected);
-        };
-        if !always_record && self.ledger.are_in_force(&added)? {
+        if !grant.always_record && self.ledger.are_in_force(&grant.edges)? {
             return Ok(Ruling::Unaffected);
         }
-        if let [change] = plan.steps.as_slice()
-            && let Some((revision, route)) = self.history().standing_rejection(change)
+        let change = Change::Add(grant.edges.clone());
+        // A gateway repeats itself. What a person asks to be recorded is recorded.
+        if !grant.typed_by_person
+            && let Some((revision, route)) = self.history().standing_rejection(&change)
         {
             let route = route.to_vec();
             return Ok(Ruling::Rejected { revision, route });
         }
-        let recorded = self.ledger.record(plan)?;
-        let revision = recorded.baseline + 1;
-        match recorded.decisions.into_iter().next() {
-            Some(Decision::Approve(newly_exposed)) => Ok(Ruling::Approved {
+        let decided = self.ledger.record(change, grant.basis.clone());
+        let revision = self.history().entries.len();
+        match decided {
+            Ok(Decision::Approve(newly_exposed)) => Ok(Ruling::Approved {
                 revision,
                 newly_exposed,
             }),
-            Some(Decision::Reject(route)) => Ok(Ruling::Rejected { revision, route }),
-            None => error::kernel("the kernel decided nothing"),
+            Ok(Decision::Reject(route)) => Ok(Ruling::Rejected { revision, route }),
+            Err(error) if error.kind() == ErrorKind::Unresolved => {
+                Ok(Ruling::Unresolved(error.to_string()))
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    pub fn record_event(&mut self, basis: Value) -> Result<usize> {
+        self.record_harmless(Change::Add(Vec::new()), basis)
+    }
+
+    pub fn end_grants(&mut self, node: &str, basis: Value) -> Result<Option<usize>> {
+        if self.listed_nodes().contains(node) {
+            return error::invalid(format!("{node} is in the catalog and is no sandbox"));
+        }
+        let edges: Vec<Edge> = self.history().edges_in_force(node).into_iter().collect();
+        if edges.is_empty() {
+            return Ok(None);
+        }
+        self.record_harmless(Change::Remove(edges), basis).map(Some)
+    }
+
+    fn record_harmless(&mut self, change: Change, basis: Value) -> Result<usize> {
+        match self.ledger.record(change, Some(basis))? {
+            Decision::Approve(exposed) if exposed.is_empty() => Ok(self.history().entries.len()),
+            Decision::Approve(_) | Decision::Reject(_) => {
+                error::kernel("a change that grants nothing was not simply approved")
+            }
         }
     }
 }

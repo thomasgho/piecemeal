@@ -110,15 +110,18 @@ example {sources sinks : List Node} {timeline : Timeline} {changes : List Change
     decisions.length = changes.length :=
   justified_length justified
 
--- The worker runs the fast kernel, so what it reports is what the proofs are about.
-example (plan : Plan) : plan.runFast = plan.run := plan.runFast_eq
+-- The worker decides and holds what the proofs are about.
+example (plan : Plan) :
+    (((Indexed.start plan.sources).after plan.sinks plan.changes).fleet,
+      followFast plan.sinks (Indexed.start plan.sources) plan.changes) = plan.run :=
+  plan.followFast_run
 
 -- The grants and the exposed nodes are printed without repeats.
 example (plan : Plan) :
-    plan.runFast.1.edges.Nodup ∧
-      (distinct plan.sources = true →
-        (plan.runFast.1.paths.reverse.map Trail.node).Nodup) :=
-  plan.runFast_distinct
+    let fleet := ((Indexed.start plan.sources).after plan.sinks plan.changes).fleet
+    fleet.edges.Nodup ∧
+      (distinct plan.sources = true → (fleet.paths.reverse.map Trail.node).Nodup) :=
+  plan.after_distinct
 
 example {sources : List Node} {timeline : Timeline} {node : Node} :
     MayHold sources timeline node ↔ ∃ previous, Flow sources timeline node previous :=

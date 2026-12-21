@@ -2,21 +2,21 @@ use super::adapter::{end_node, record, record_for_fleet};
 use super::edges;
 use super::events::{self, Basis, Event, Mode, RecordedEndpoint};
 use crate::catalog::{Catalog, Place, Role};
-use crate::decider::{Decider, Grant, Ruling, Transaction};
+use crate::decider::{Decider, ExpectedNode, Grant, Ruling, Transaction};
 use crate::error::{self, Error, Result};
 use crate::kernel::{Decision, Kernel};
-use crate::ledger::{Entry, History, Replay};
-use crate::plan::{Change, ExpectedNode};
+use crate::ledger::{Entry, Verified};
 use std::collections::BTreeSet;
 use std::path::Path;
 
 pub fn rebase(
     kernel: Kernel,
-    history: &History,
+    ledger: &Verified,
     catalog: Catalog,
     by: &str,
     out: &Path,
 ) -> Result<usize> {
+    let history = &ledger.history;
     let events: Vec<Event> = history
         .entries
         .iter()
@@ -34,7 +34,7 @@ pub fn rebase(
              sandboxes are new. List a store that may hold a secret by now as a secret",
         );
     }
-    let exposed_places = exposed_places(&kernel, history, &events)?;
+    let exposed_places = exposed_places(ledger, &events)?;
     let replay = |transaction: &mut Transaction| {
         let mut count = 0;
         for (index, entry) in history.entries.iter().enumerate() {
@@ -62,30 +62,18 @@ pub fn rebase(
     Ok(count)
 }
 
-fn exposed_places(
-    kernel: &Kernel,
-    history: &History,
-    events: &[Event],
-) -> Result<Vec<(Place, String)>> {
+fn exposed_places(ledger: &Verified, events: &[Event]) -> Result<Vec<(Place, String)>> {
+    let history = &ledger.history;
     let Some(text) = history.catalog() else {
         return error::invalid(
             "this ledger was not started with a catalog, so there is none to replace",
         );
     };
-    let outcome = match history.replay(kernel)? {
-        Replay::Consistent(outcome) => outcome,
-        Replay::Invalid(reason) => {
-            return error::ledger(format!("the ledger does not replay: {reason}"));
-        }
-    };
     let approved = history
         .entries
         .iter()
         .filter(|entry| matches!(entry.decision, Decision::Approve(_)))
-        .flat_map(|entry| {
-            let (Change::Add(edges) | Change::Remove(edges)) = &entry.change;
-            edges
-        });
+        .flat_map(|entry| entry.change.edges());
     let reached: BTreeSet<&String> = approved.flatten().collect();
     let mut before = BTreeSet::new();
     for event in events {
@@ -98,7 +86,7 @@ fn exposed_places(
         .places()
         .filter_map(|(place, role)| Some((place.clone(), role.node()?.to_string())))
         .filter(|(place, node)| {
-            before.contains(place) || (outcome.exposed.contains(node) && reached.contains(node))
+            before.contains(place) || (ledger.exposed.contains(node) && reached.contains(node))
         })
         .collect())
 }
@@ -133,11 +121,11 @@ fn decide_again(transaction: &mut Transaction, revision: usize, entry: &Entry) -
     };
     match &basis.event {
         Event::AccessRequested { .. } => {}
-        Event::NameFreed
+        Event::NameFreed {}
         | Event::SandboxDeleted {
             name_shared: false, ..
         } => return end_node(transaction, &basis).map(drop),
-        Event::ExportReleased {
+        Event::FileReleased {
             sink_address,
             served_from,
             ..

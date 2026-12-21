@@ -1,16 +1,61 @@
-use super::protocol::{check_route, edge, line, read_decision};
-use super::{Decision, PROTOCOL, process};
+use super::{Decision, PROTOCOL};
 use crate::error::{self, Error, Result};
-use crate::node::{Edge, validate_name};
-use crate::plan::Change;
+use crate::graph::{Change, Edge, validate_name};
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
+use std::time::Duration;
 
 const INVALID: &str = "invalid kernel response";
+const TIMEOUT: Duration = Duration::from_secs(5);
+
+fn line<'a>(kind: &str, names: impl IntoIterator<Item = &'a String>) -> String {
+    let mut line = kind.to_string();
+    for name in names {
+        line.push(' ');
+        line.push_str(name);
+    }
+    line.push('\n');
+    line
+}
+
+fn read_decision(words: &[&str]) -> Option<Decision> {
+    let nodes = words
+        .get(1..)?
+        .iter()
+        .map(std::string::ToString::to_string)
+        .collect();
+    match *words.first()? {
+        "approve" => Some(Decision::Approve(nodes)),
+        "reject" => Some(Decision::Reject(nodes)),
+        _ => None,
+    }
+}
+
+fn edge<T: AsRef<str>>(names: &[T]) -> Option<Edge> {
+    match names {
+        [from, to] => Some([from.as_ref().to_string(), to.as_ref().to_string()]),
+        _ => None,
+    }
+}
+
+fn check_route(sources: &[String], sinks: &[String], route: &[String]) -> Result<()> {
+    let distinct: BTreeSet<_> = route.iter().collect();
+    match route {
+        [first, between @ .., last]
+            if sources.contains(first)
+                && sinks.contains(last)
+                && between.iter().all(|node| !sinks.contains(node))
+                && distinct.len() == route.len() =>
+        {
+            Ok(())
+        }
+        _ => error::kernel("invalid kernel route"),
+    }
+}
 
 pub struct Session {
     child: Child,
@@ -24,7 +69,6 @@ pub struct Session {
 impl Session {
     pub(super) fn start(path: &Path, sources: &[String], sinks: &[String]) -> Result<Self> {
         let mut child = Command::new(path)
-            .arg("follow")
             .env_clear()
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -34,11 +78,15 @@ impl Session {
         let output = child.stdout.take().expect("piped stdout");
         let (found, lines) = mpsc::channel();
         thread::spawn(move || {
-            let answers = BufReader::new(output)
-                .lines()
-                .map_while(std::result::Result::ok);
-            for answer in answers {
-                if found.send(answer).is_err() {
+            let mut output = BufReader::new(output);
+            loop {
+                let mut line = String::new();
+                // A line without its end was cut short.
+                match output.read_line(&mut line) {
+                    Ok(_) if line.ends_with('\n') => line.pop(),
+                    _ => break,
+                };
+                if found.send(line).is_err() {
                     break;
                 }
             }
@@ -83,10 +131,12 @@ impl Session {
     }
 
     fn read_line(&mut self) -> Result<String> {
-        self.lines.recv_timeout(process::TIMEOUT).map_err(|_| {
-            let _ = self.child.kill();
-            Error::kernel("the kernel did not answer")
-        })
+        self.lines
+            .recv_timeout(TIMEOUT)
+            .map_err(|error| match error {
+                RecvTimeoutError::Timeout => Error::kernel("the kernel did not answer"),
+                RecvTimeoutError::Disconnected => Error::kernel("the kernel stopped"),
+            })
     }
 
     fn expect_echo(&mut self, sent: &str) -> Result<()> {
@@ -110,11 +160,11 @@ impl Session {
     }
 
     pub fn decide(&mut self, change: &Change) -> Result<Decision> {
-        let (kind, edges) = match change {
-            Change::Add(edges) => ("add", edges),
-            Change::Remove(edges) => ("remove", edges),
+        let kind = match change {
+            Change::Add(_) => "add",
+            Change::Remove(_) => "remove",
         };
-        let sent = self.name_line(kind, edges.iter().flatten())?;
+        let sent = self.name_line(kind, change.edges().iter().flatten())?;
         self.send(&sent)?;
         self.expect_echo(&sent)?;
         let answer = self.read_line()?;
@@ -154,5 +204,77 @@ impl Drop for Session {
     fn drop(&mut self) {
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Session;
+    use crate::graph::Change;
+    use crate::kernel::Decision;
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    /// Decides two changes with a kernel that says what it is told to.
+    fn decide(answers: &str) -> Result<Decision, String> {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("kernel");
+        let opening = "piecemeal/1\\nsources s\\nsinks t u\\n";
+        let script = format!("#!/bin/sh\nprintf '{opening}{answers}'\nexec cat > /dev/null\n");
+        fs::write(&path, script).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        let names =
+            |names: &[&str]| -> Vec<String> { names.iter().map(ToString::to_string).collect() };
+        let edge = |from: &str, to: &str| [from.to_string(), to.to_string()];
+        let mut session = Session::start(&path, &names(&["s"]), &names(&["t", "u"]))
+            .map_err(|error| error.to_string())?;
+        let added = Change::Add(vec![edge("s", "a"), edge("a", "t"), edge("t", "u")]);
+        session.decide(&added).map_err(|error| error.to_string())
+    }
+
+    #[test]
+    fn rejects_malformed_answers() {
+        let sent = "add s a a t t u\\n";
+        let rejected = Decision::Reject(["s", "a", "t"].map(String::from).to_vec());
+        assert_eq!(decide(&format!("{sent}reject s a t\\n")), Ok(rejected));
+        for answer in [
+            "allow",
+            "approve stranger",
+            "approve  a",
+            "reject",
+            "reject s",
+            "reject a t",
+            "reject s a",
+            "reject s stranger t",
+            "reject s a a t",
+            "reject s a t u",
+        ] {
+            let error = decide(&format!("{sent}{answer}\\n")).unwrap_err();
+            assert!(error.contains("invalid kernel"), "{answer}: {error}");
+        }
+        let error = decide(&format!("{sent}approve")).unwrap_err();
+        assert!(error.contains("the kernel stopped"), "{error}");
+        let error = decide("add s a a t\\napprove\\n").unwrap_err();
+        assert!(
+            error.contains("understood the request differently"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn never_sends_injected_names() {
+        let long = "a".repeat(161);
+        for name in ["", "a b", "a\nadd a b", "a\tb", "caf\u{e9}", &long] {
+            let start = |sources: &str, sinks: &str| {
+                let path = std::path::Path::new("/bin/cat");
+                Session::start(path, &[sources.to_string()], &[sinks.to_string()])
+            };
+            assert!(start(name, "t").is_err(), "{name:?}");
+            assert!(start("s", name).is_err(), "{name:?}");
+            let mut session = start("s", "t").unwrap();
+            let change = Change::Add(vec![["s".to_string(), name.to_string()]]);
+            let error = session.decide(&change).unwrap_err().to_string();
+            assert!(error.contains("node name"), "{name:?}: {error}");
+        }
     }
 }

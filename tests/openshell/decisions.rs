@@ -150,9 +150,10 @@ fn decides_operations_in_order() {
         }
     }
 
-    let (history, outcome) = verified(&ledger);
+    let after = verified(&ledger);
+    let history = &after.history;
     assert_eq!(history.entries.len(), 10);
-    assert!(outcome.exposed.contains(&"default/publisher".to_string()));
+    assert!(after.exposed.contains(&"default/publisher".to_string()));
 
     let other = CATALOG.replace("  docs:", "  wiki:");
     let other = Catalog::read(other.as_bytes()).unwrap();
@@ -197,7 +198,7 @@ fn records_policy_once_approved() {
         .decide("UpdateConfig", &wider, Caller::Person)
         .unwrap();
     assert!(matches!(approved, Ruling::Approved { .. }), "{approved:?}");
-    let history = verified(&ledger).0;
+    let history = verified(&ledger).history;
     assert!(history.entries.last().unwrap().basis.is_some());
 }
 
@@ -233,9 +234,13 @@ fn equivalent_policy_is_not_recorded() {
     let twice = ["same.example", "SAME.example", "same.example"];
     let made = adapter.decide("CreateSandbox", &create("b", &twice), Caller::Person);
     assert!(matches!(made, Ok(Ruling::Approved { revision: 5, .. })));
-    let history = verified(&ledger).0;
+    let history = verified(&ledger).history;
     let basis = history.entries[4].basis.as_ref().unwrap();
-    assert_eq!(basis["endpoints"].as_array().unwrap().len(), 1, "{basis}");
+    assert_eq!(
+        basis["event"]["endpoints"].as_array().unwrap().len(),
+        1,
+        "{basis}"
+    );
     let many: Vec<String> = (0..10_001)
         .map(|index| format!("h{index}.example"))
         .collect();

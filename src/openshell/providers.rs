@@ -59,8 +59,8 @@ impl Providers {
             | Event::AccessRequested { .. }
             | Event::SandboxCreated { .. }
             | Event::SandboxDeleted { .. }
-            | Event::NameFreed
-            | Event::ExportReleased { .. } => {}
+            | Event::NameFreed {}
+            | Event::FileReleased { .. } => {}
         }
     }
 

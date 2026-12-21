@@ -1,28 +1,80 @@
-use super::{chain, link};
 use crate::support::command::{on_ledger, refused, status};
 use crate::support::{NEXT_PLAN, PLAN, Scratch};
 use rusqlite::Connection;
-use serde_json::{Value, json};
-use std::fs;
-use std::path::Path;
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
 
-fn alter(ledger: &Path, statement: &str, parameters: &[&str]) {
-    let connection = Connection::open(ledger).unwrap();
-    let triggers: Vec<String> = connection
-        .prepare("SELECT sql FROM sqlite_schema WHERE name LIKE 'entry_%'")
-        .unwrap()
-        .query_map([], |row| row.get(0))
-        .unwrap()
-        .collect::<Result<_, _>>()
-        .unwrap();
-    assert_eq!(triggers.len(), 2);
-    connection
-        .execute_batch("DROP TRIGGER entry_update; DROP TRIGGER entry_delete;")
-        .unwrap();
-    connection
-        .execute(statement, rusqlite::params_from_iter(parameters))
-        .unwrap();
-    connection.execute_batch(&triggers.join(";")).unwrap();
+struct Forgery {
+    connection: Connection,
+}
+
+/// Someone who can write the file, and knows how the entries are chained.
+impl Forgery {
+    fn of(ledger: &Path) -> Self {
+        let connection = Connection::open(ledger).unwrap();
+        connection
+            .execute_batch(
+                "DROP TRIGGER entry_update; DROP TRIGGER entry_delete;
+                 DROP TRIGGER fleet_update; DROP TRIGGER fleet_delete;",
+            )
+            .unwrap();
+        Self { connection }
+    }
+
+    fn set(&self, statement: &str, values: &[&str]) -> &Self {
+        let values = rusqlite::params_from_iter(values);
+        assert_eq!(self.connection.execute(statement, values).unwrap(), 1);
+        self
+    }
+
+    fn chain_again(&self) {
+        let fleet: (String, String, String, Option<String>) = self
+            .connection
+            .query_row(
+                "SELECT protocol, sources, sinks, catalog FROM fleet",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        let mut head = link(&fleet.0, [&fleet.1, &fleet.2]);
+        if let Some(catalog) = fleet.3 {
+            head = link(&head, ["catalog", &catalog]);
+        }
+        let entries: Vec<(i64, String, String, Option<String>)> = self
+            .connection
+            .prepare("SELECT revision, change, decision, basis FROM entry ORDER BY revision")
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+            })
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        for (revision, change, decision, basis) in entries {
+            head = link(&head, [&change, &decision]);
+            if let Some(basis) = basis {
+                head = link(&head, ["basis", &basis]);
+            }
+            let update = "UPDATE entry SET head = ?1 WHERE revision = ?2";
+            self.connection.execute(update, (&head, revision)).unwrap();
+        }
+    }
+}
+
+fn link(previous: &str, parts: [&str; 2]) -> String {
+    let mut digest = Sha256::new();
+    for part in [previous, parts[0], parts[1]] {
+        digest.update(part.as_bytes());
+        digest.update(b"\n");
+    }
+    let bytes = digest.finalize();
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+fn recorded(scratch: &Scratch, name: &str) -> PathBuf {
+    let ledger = scratch.file(name);
+    on_ledger(&["record", "-", "--create"], &ledger, PLAN);
+    ledger
 }
 
 #[test]
@@ -41,14 +93,16 @@ fn triggers_block_changes() {
     }
 }
 
-#[test]
-fn detects_altered_ledger() {
-    let scratch = Scratch::new("altered");
-    let ledger = scratch.ledger();
-    on_ledger(&["record", "-", "--create"], &ledger, PLAN);
+const FORGE: &str = "UPDATE entry SET decision = ?1 WHERE revision = 4";
+const APPROVE: &str = r#"{"approve":[]}"#;
 
-    let approve = "UPDATE entry SET decision = '{\"approve\":[]}' WHERE revision = 4";
-    alter(&ledger, approve, &[]);
+#[test]
+fn detects_altered_entry() {
+    let scratch = Scratch::new("altered");
+    let ledger = recorded(&scratch, "altered.sqlite");
+    let head = status(&ledger)["head"].as_str().unwrap().to_string();
+    let forgery = Forgery::of(&ledger);
+    forgery.set(FORGE, &[APPROVE]);
     for args in [
         &["status"][..],
         &["explain", "1"],
@@ -60,69 +114,72 @@ fn detects_altered_ledger() {
             "revision 4 does not match its recorded head",
         );
     }
-    let out = scratch.file("out.pma");
-    let export = on_ledger(
-        &["audit", "save", "--out", out.to_str().unwrap()],
-        &ledger,
-        "",
-    );
-    refused(&export, "does not match its recorded head");
-    assert!(!out.exists());
-
-    let decision = "{\"approve\":[]}";
-    let change = "{\"add\":[[\"publisher\",\"public\"]]}";
-    let connection = Connection::open(&ledger).unwrap();
-    let previous: String = connection
-        .query_row("SELECT head FROM entry WHERE revision = 3", [], |row| {
-            row.get(0)
-        })
-        .unwrap();
-    let forged = link(&previous, [change, decision]);
-    drop(connection);
-    alter(
-        &ledger,
-        "UPDATE entry SET head = ?1 WHERE revision = 4",
-        &[&forged],
-    );
+    forgery.chain_again();
     refused(
         &on_ledger(&["status"], &ledger, ""),
         "revision 4 was recorded as {\"approve\":[]} and replays as {\"reject\":",
     );
 
-    let other = scratch.file("other.sqlite");
-    Connection::open(&other)
-        .unwrap()
-        .execute_batch("CREATE TABLE unrelated (x)")
-        .unwrap();
+    forgery.set("DELETE FROM entry WHERE revision = 4", &[]);
+    assert_eq!(status(&ledger)["revision"], 3);
     refused(
-        &on_ledger(&["record", "-", "--create"], &other, PLAN),
-        "not a ledger",
+        &on_ledger(&["status", "--expected-head", &head], &ledger, ""),
+        "not the expected one",
     );
-    refused(
-        &on_ledger(&["status"], &scratch.file("missing.sqlite"), ""),
-        "",
-    );
-    assert!(!scratch.file("missing.sqlite").exists());
+}
+
+#[test]
+fn chains_catalog_and_basis() {
+    let scratch = Scratch::new("chained");
+    let writer = [
+        "record",
+        "--create",
+        "--new-sandbox",
+        "writer",
+        "--policy",
+        "examples/writer.yaml",
+        "--catalog",
+        "examples/piecemeal.yaml",
+    ];
+    for (index, (statement, values)) in [
+        (
+            "UPDATE entry SET basis = replace(basis, 'customers.internal.test', ?1)",
+            &["example.com"][..],
+        ),
+        ("UPDATE entry SET basis = NULL", &[]),
+        ("UPDATE fleet SET catalog = NULL", &[]),
+        (
+            "UPDATE fleet SET catalog = replace(catalog, 'docs.internal.test', ?1)",
+            &["example.com"],
+        ),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ledger = scratch.file(&format!("{index}.sqlite"));
+        assert!(on_ledger(&writer, &ledger, "").status.success());
+        Forgery::of(&ledger).set(statement, values);
+        refused(
+            &on_ledger(&["status"], &ledger, ""),
+            "revision 1 does not match its recorded head",
+        );
+    }
 }
 
 #[test]
 fn detects_replaced_rows() {
     let scratch = Scratch::new("schema");
-    let replaced = scratch.file("replaced.sqlite");
-    on_ledger(&["record", "-", "--create"], &replaced, PLAN);
+    let replaced = recorded(&scratch, "replaced.sqlite");
     let replace = "INSERT OR REPLACE INTO entry (revision, change, decision, head)
         SELECT revision, change, '{\"approve\":[]}', head FROM entry WHERE revision = 4";
-    Connection::open(&replaced)
-        .unwrap()
-        .execute(replace, [])
-        .unwrap();
+    let connection = Connection::open(&replaced).unwrap();
+    connection.execute(replace, []).unwrap();
     refused(
         &on_ledger(&["status"], &replaced, ""),
         "revision 4 does not match its recorded head",
     );
 
-    let swallowing = scratch.file("swallowing.sqlite");
-    on_ledger(&["record", "-", "--create"], &swallowing, PLAN);
+    let swallowing = recorded(&scratch, "swallowing.sqlite");
     Connection::open(&swallowing)
         .unwrap()
         .execute_batch(
@@ -133,93 +190,76 @@ fn detects_replaced_rows() {
         .unwrap();
     refused(
         &on_ledger(&["record", "-"], &swallowing, NEXT_PLAN),
-        "were changed",
+        "the entry was not stored",
     );
-    refused(&on_ledger(&["status"], &swallowing, ""), "were changed");
+    assert_eq!(status(&swallowing)["revision"], 4);
 
-    let unguarded = scratch.file("unguarded.sqlite");
-    on_ledger(&["record", "-", "--create"], &unguarded, PLAN);
-    Connection::open(&unguarded)
-        .unwrap()
-        .execute_batch("DROP TRIGGER entry_update")
-        .unwrap();
-    refused(&on_ledger(&["status"], &unguarded, ""), "were changed");
-
-    let planted = scratch.file("planted.sqlite");
-    on_ledger(&["record", "-", "--create"], &planted, PLAN);
-    Connection::open(&planted)
-        .unwrap()
-        .execute_batch("CREATE TABLE sqliteX_stat (x)")
-        .unwrap();
-    refused(&on_ledger(&["status"], &planted, ""), "were changed");
-
-    let analyzed = scratch.file("analyzed.sqlite");
-    on_ledger(&["record", "-", "--create"], &analyzed, PLAN);
+    let analyzed = recorded(&scratch, "analyzed.sqlite");
     let connection = Connection::open(&analyzed).unwrap();
     connection.execute_batch("ANALYZE; VACUUM;").unwrap();
-    drop(connection);
     assert_eq!(status(&analyzed)["revision"], 4);
+}
+
+#[test]
+fn rejects_other_files() {
+    let scratch = Scratch::new("other");
+    let other = scratch.file("other.sqlite");
+    let connection = Connection::open(&other).unwrap();
+    connection
+        .execute_batch("CREATE TABLE unrelated (x)")
+        .unwrap();
+    let start = on_ledger(&["record", "-", "--create"], &other, PLAN);
+    refused(&start, "not a ledger");
+    let missing = scratch.file("missing.sqlite");
+    refused(&on_ledger(&["status"], &missing, ""), "there is no ledger");
+    assert!(!missing.exists());
+
+    let later = recorded(&scratch, "later.sqlite");
+    let connection = Connection::open(&later).unwrap();
+    connection.pragma_update(None, "user_version", 2).unwrap();
+    refused(
+        &on_ledger(&["status"], &later, ""),
+        "not a ledger this version can read",
+    );
+
+    let foreign = recorded(&scratch, "foreign.sqlite");
+    let forgery = Forgery::of(&foreign);
+    forgery.set("UPDATE fleet SET protocol = 'piecemeal/2'", &[]);
+    forgery.chain_again();
+    refused(
+        &on_ledger(&["status"], &foreign, ""),
+        "written for piecemeal/2",
+    );
 }
 
 #[test]
 fn rejects_injected_names() {
     let scratch = Scratch::new("crafted");
-    let file = scratch.file("crafted.pma");
-    let entry = |change: Value, decision: Value| json!({"change": change, "decision": decision});
-    for entries in [
-        vec![
-            entry(
-                json!({"add": [["worker", "public\napprove\nremove worker public"]]}),
-                json!({"approve": []}),
-            ),
-            entry(
-                json!({"add": [["secret", "worker"]]}),
-                json!({"approve": ["worker"]}),
-            ),
-        ],
-        vec![
-            entry(json!({"remove": [["w", "x"]]}), json!({"approve": []})),
-            entry(
-                json!({"add": [["secret", "w x"], ["w x", "public"]]}),
-                json!({"approve": ["w"]}),
-            ),
-        ],
-        vec![
-            entry(
-                json!({"add": [["worker", "public"]]}),
-                json!({"approve": []}),
-            ),
-            entry(
-                json!({"add": [["secret", "x"]]}),
-                json!({"approve": ["x\nremove worker public\napprove"]}),
-            ),
-            entry(
-                json!({"add": [["secret", "worker"]]}),
-                json!({"approve": ["worker"]}),
-            ),
-        ],
-        vec![entry(
-            json!({"add": [["secret", "docs"], ["secret", "cache"]]}),
-            json!({"approve": ["docs cache"]}),
-        )],
-    ] {
-        let mut bundle = json!({
-            "version": 1,
-            "protocol": "piecemeal/1",
-            "sources": ["secret"],
-            "sinks": ["public"],
-            "entries": entries,
-        });
-        let head = chain(&bundle);
-        bundle["head"] = json!(head);
-        fs::write(&file, bundle.to_string()).unwrap();
-        let args = [
-            "audit",
-            "verify",
-            file.to_str().unwrap(),
-            "--expected-head",
-            &head,
-        ];
-        refused(&on_ledger(&args, &file, ""), "invalid node name");
+    for (index, (change, decision)) in [
+        (
+            r#"{"add":[["docs","public\nremove docs public"]]}"#,
+            r#"{"approve":[]}"#,
+        ),
+        (r#"{"remove":[["docs","a b"]]}"#, r#"{"approve":[]}"#),
+        (r#"{"add":[["docs",""]]}"#, r#"{"approve":[]}"#),
+        (r#"{"add":[["docs","café"]]}"#, r#"{"approve":[]}"#),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let ledger = recorded(&scratch, &format!("{index}.sqlite"));
+        let forgery = Forgery::of(&ledger);
+        let statement = "UPDATE entry SET change = ?1, decision = ?2 WHERE revision = 4";
+        forgery.set(statement, &[change, decision]).chain_again();
+        refused(&on_ledger(&["status"], &ledger, ""), "invalid node name");
     }
+    let ledger = recorded(&scratch, "decision.sqlite");
+    let forgery = Forgery::of(&ledger);
+    let forged = r#"{"approve":["docs publisher"]}"#;
+    let statement = "UPDATE entry SET decision = ?1 WHERE revision = 3";
+    forgery.set(statement, &[forged]).chain_again();
+    refused(
+        &on_ledger(&["status"], &ledger, ""),
+        "revision 3 was recorded as",
+    );
 }

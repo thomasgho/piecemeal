@@ -67,23 +67,9 @@ def stepFast (indexed : Indexed) (sinks : List Node) : Change → Indexed × Dec
 def Indexed.holds (indexed : Indexed) (edges : List Edge) : Bool :=
   edges.all indexed.granted.contains
 
-def advanceFast (sinks : List Node) (history : Indexed × List Decision) (change : Change) :
-    Indexed × List Decision :=
-  match history with
-  | (indexed, decisions) =>
-    match stepFast indexed sinks change with
-    | (next, decision) => (next, decision :: decisions)
-
 def Indexed.start (sources : List Node) : Indexed :=
   let fleet := initialFleet sources
   ⟨fleet, insertTrails ∅ fleet.paths, ∅, ∅, 0⟩
-
-def runHistoryFast (sources sinks : List Node) (changes : List Change) : History :=
-  let (indexed, decisions) := changes.foldl (advanceFast sinks) (.start sources, [])
-  (indexed.fleet, decisions.reverse)
-
-def Plan.runFast (plan : Plan) : History :=
-  runHistoryFast plan.sources plan.sinks plan.changes
 
 /-- What a session holds after some changes. -/
 def Indexed.after (sinks : List Node) (indexed : Indexed) (changes : List Change) : Indexed :=

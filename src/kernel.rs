@@ -1,11 +1,7 @@
-mod process;
-mod protocol;
 mod session;
 
-use crate::Plan;
 use crate::error::{self, Error, Result};
-use crate::node::Edge;
-use protocol::Request;
+use crate::graph::Change;
 use serde::{Deserialize, Serialize};
 pub use session::Session;
 use sha2::{Digest, Sha256};
@@ -13,7 +9,6 @@ use std::env;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 pub const PROTOCOL: &str = "piecemeal/1";
 
@@ -28,17 +23,6 @@ const _: () = assert!(
     "a release build needs PIECEMEAL_KERNEL_SHA256, which make build sets"
 );
 
-const KNOWN_LEAK: &str = "version: 1
-sources: [secret]
-sinks: [public, mirror]
-nodes: [worker]
-steps:
-  - add: [[secret, worker]]
-  - add: [[worker, public], [public, mirror]]
-";
-
-const STEP_ALLOWANCE: Duration = Duration::from_millis(20);
-
 #[derive(Clone)]
 pub struct Kernel {
     path: PathBuf,
@@ -49,19 +33,6 @@ pub struct Kernel {
 pub enum Decision {
     Approve(Vec<String>),
     Reject(Vec<String>),
-}
-
-#[derive(Debug, Default, PartialEq, Eq)]
-pub struct Outcome {
-    pub decisions: Vec<Decision>,
-    pub grants: Vec<Edge>,
-    pub exposed: Vec<String>,
-}
-
-#[derive(Debug, PartialEq, Eq)]
-pub enum ReplayAnswer {
-    Decided(Outcome),
-    Diverged { revision: usize, decision: Decision },
 }
 
 impl Kernel {
@@ -100,12 +71,7 @@ impl Kernel {
         }
     }
 
-    fn run(&self, command: &str, input: &[u8], timeout: Duration) -> Result<Vec<u8>> {
-        self.verify()?;
-        process::run(&self.path, command, input, timeout)
-    }
-
-    pub fn start_session(&self, sources: &[String], sinks: &[String]) -> Result<Session> {
+    pub fn start(&self, sources: &[String], sinks: &[String]) -> Result<Session> {
         self.verify()?;
         Session::start(&self.path, sources, sinks)
     }
@@ -115,34 +81,19 @@ impl Kernel {
     }
 
     pub fn self_test(&self) -> Result<&Path> {
-        let output = self.run("--protocol", &[], process::TIMEOUT)?;
-        if output != format!("{PROTOCOL}\n").as_bytes() {
-            return error::kernel(format!("unexpected kernel response, expected {PROTOCOL}"));
+        let names =
+            |names: &[&str]| -> Vec<String> { names.iter().map(ToString::to_string).collect() };
+        let edge = |from: &str, to: &str| [from.to_string(), to.to_string()];
+        let mut session = self.start(&names(&["secret"]), &names(&["public", "mirror"]))?;
+        let exposing = session.decide(&Change::Add(vec![edge("secret", "worker")]))?;
+        let leaking = vec![edge("worker", "public"), edge("public", "mirror")];
+        let leaking = session.decide(&Change::Add(leaking))?;
+        if exposing == Decision::Approve(names(&["worker"]))
+            && leaking == Decision::Reject(names(&["secret", "worker", "public"]))
+        {
+            Ok(&self.path)
+        } else {
+            error::kernel("the kernel did not reject a known leak")
         }
-        let plan = Plan::read(KNOWN_LEAK.as_bytes())?;
-        let node = |name: &str| name.to_string();
-        let expected = [
-            Decision::Approve(vec![node("worker")]),
-            Decision::Reject(vec![node("secret"), node("worker"), node("public")]),
-        ];
-        if self.check(&plan)?.decisions != expected {
-            return error::kernel("the kernel did not reject a known leak");
-        }
-        Ok(&self.path)
-    }
-
-    pub fn check(&self, plan: &Plan) -> Result<Outcome> {
-        match self.replay(plan, &[])? {
-            ReplayAnswer::Decided(outcome) => Ok(outcome),
-            ReplayAnswer::Diverged { .. } => error::kernel("invalid kernel response"),
-        }
-    }
-
-    pub fn replay(&self, plan: &Plan, recorded: &[Decision]) -> Result<ReplayAnswer> {
-        let request = Request::new(plan, recorded)?;
-        let steps = u32::try_from(plan.steps.len()).unwrap_or(u32::MAX);
-        let timeout = process::TIMEOUT + STEP_ALLOWANCE.saturating_mul(steps);
-        let output = self.run("check", request.encode(), timeout)?;
-        request.decode(&output)
     }
 }

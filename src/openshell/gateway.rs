@@ -83,7 +83,7 @@ impl GatewayState {
                     self.providers.detach_all(&basis.node);
                 }
             }
-            Event::NameFreed => {
+            Event::NameFreed {} => {
                 self.deleted_ids.extend(name.end_node());
                 self.providers.detach_all(&basis.node);
             }
@@ -91,7 +91,7 @@ impl GatewayState {
             | Event::ProfileImported { .. }
             | Event::ProviderAllowed { .. }
             | Event::ProviderCreated { .. } => self.providers.apply(&basis.event),
-            Event::ExportReleased { .. } | Event::LedgerRebased { .. } => {}
+            Event::FileReleased { .. } | Event::LedgerRebased { .. } => {}
         }
     }
 
@@ -196,11 +196,11 @@ pub fn current_node(history: &History, name: &str) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::{GatewayState, NameUse};
+    use crate::graph::Change;
     use crate::kernel::Decision;
     use crate::ledger::Entry;
     use crate::openshell::Mode;
     use crate::openshell::events::{Basis, Event, RecordedEndpoint};
-    use crate::plan::Change;
 
     fn entry(name: &str, event: Event, approved: bool) -> Entry {
         let basis = Basis {
@@ -331,7 +331,7 @@ mod tests {
         assert!(state.is_shared("a") && !state.is_new_report("a", "id-1"));
 
         assert_eq!(state.uncertain_names(), [("a".into(), used("a", 2))].into());
-        entries.push(entry("a", Event::NameFreed, true));
+        entries.push(entry("a", Event::NameFreed {}, true));
         entries.push(entry("a", requested(true, &[]), true));
         let state = state_of(&entries);
         assert_eq!(state.node("a"), "a:2");
@@ -366,7 +366,7 @@ mod tests {
     #[test]
     fn rejects_unreadable_entry() {
         let mut unknown = entry("a", created("id-1"), true);
-        unknown.basis = Some(serde_json::json!({"node": "a", "event": "renamed"}));
+        unknown.basis = Some(serde_json::json!({"node": "a", "event": {"kind": "renamed"}}));
         let mut state = GatewayState::default();
         let error = state.apply(3, &[unknown]).unwrap_err().to_string();
         assert!(error.contains("revision 4 was not recorded by"), "{error}");

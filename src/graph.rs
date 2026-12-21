@@ -1,8 +1,27 @@
 use crate::error::{self, Result};
+use serde::{Deserialize, Serialize};
 
 const MAX_NAME: usize = 160;
 
 pub type Edge = [String; 2];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Change {
+    Add(Vec<Edge>),
+    Remove(Vec<Edge>),
+}
+
+impl Change {
+    pub fn edges(&self) -> &[Edge] {
+        let (Self::Add(edges) | Self::Remove(edges)) = self;
+        edges
+    }
+
+    pub(crate) fn names(&self) -> impl Iterator<Item = &String> {
+        self.edges().iter().flatten()
+    }
+}
 
 pub(crate) fn similarity_key(name: &str) -> String {
     name.chars()

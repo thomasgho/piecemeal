@@ -1,7 +1,7 @@
 use piecemeal::decider::UNSAFE_FLOW;
-use piecemeal::ledger::{Entry, History};
+use piecemeal::ledger::{Entry, History, Verified};
 use piecemeal::openshell::Basis;
-use piecemeal::{Change, Decision, Edge, Outcome, PROTOCOL};
+use piecemeal::{Change, Decision, Edge, PROTOCOL};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -52,11 +52,11 @@ fn edges(edges: &[Edge]) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn steps_text(title: String, baseline: usize, decisions: &[Decision]) -> String {
+pub(super) fn steps_text(title: String, first: usize, decisions: &[Decision]) -> String {
     let steps = decisions
         .iter()
         .enumerate()
-        .map(|(index, decision)| decision_text(baseline + index + 1, decision));
+        .map(|(index, decision)| decision_text(first + index, decision));
     std::iter::once(title)
         .chain(steps)
         .collect::<Vec<_>>()
@@ -88,15 +88,16 @@ pub(super) fn steps_json(
     .to_string()
 }
 
-pub(super) fn status_text(file: &Path, history: &History, outcome: &Outcome) -> String {
+pub(super) fn status_text(file: &Path, ledger: &Verified) -> String {
+    let history = &ledger.history;
     let count = history.entries.len();
-    let grants = edges(&outcome.grants);
+    let grants = edges(&ledger.grants);
     let mut lines = vec![
         format!("Ledger   {} · revision {count}", file.display()),
         format!("Head     {}", history.head),
         format!("Sources  {}", history.sources.join(", ")),
         format!("Sinks    {}", history.sinks.join(", ")),
-        format!("Exposed  {}", outcome.exposed.join(", ")),
+        format!("Exposed  {}", ledger.exposed.join(", ")),
         format!("Grants   {}", grants.first().map_or("none", String::as_str)),
     ];
     lines.extend(
@@ -108,7 +109,8 @@ pub(super) fn status_text(file: &Path, history: &History, outcome: &Outcome) -> 
     lines.join("\n")
 }
 
-pub(super) fn status_json(history: &History, outcome: &Outcome) -> String {
+pub(super) fn status_json(ledger: &Verified) -> String {
+    let history = &ledger.history;
     json!({
         "version": 1,
         "protocol": PROTOCOL,
@@ -116,8 +118,8 @@ pub(super) fn status_json(history: &History, outcome: &Outcome) -> String {
         "head": history.head,
         "sources": history.sources,
         "sinks": history.sinks,
-        "exposed": outcome.exposed,
-        "grants": outcome.grants,
+        "exposed": ledger.exposed,
+        "grants": ledger.grants,
     })
     .to_string()
 }

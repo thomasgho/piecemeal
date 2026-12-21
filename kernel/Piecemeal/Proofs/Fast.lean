@@ -336,6 +336,13 @@ theorem stepFast_eq (indexed : Indexed) (sinks : List Node) (change : Change)
           show (enter indexed.leaving _).getD node [] = _
           rw [getD_enter, listed, List.filter_append]
 
+def advanceFast (sinks : List Node) (history : Indexed × List Decision) (change : Change) :
+    Indexed × List Decision :=
+  match history with
+  | (indexed, decisions) =>
+    match stepFast indexed sinks change with
+    | (next, decision) => (next, decision :: decisions)
+
 theorem foldFast_eq (sinks : List Node) (changes : List Change) (indexed : Indexed)
     (decisions : List Decision) (follows : Follows indexed)
     (closed : Closed indexed.fleet) (safe : Safe indexed.fleet sinks) :
@@ -379,39 +386,42 @@ theorem start_follows (sources : List Node) : Follows (Indexed.start sources) :=
   · intro node
     simp [Indexed.start]
 
-theorem runHistoryFast_eq (sources sinks : List Node) (changes : List Change)
-    (separate : ∀ node ∈ sinks, node ∉ sources) :
-    runHistoryFast sources sinks changes = runHistory sources sinks changes := by
-  have closed : Closed (initialFleet sources) := (initial_tracks (sinks := sinks) separate).closed
-  have same := foldFast_eq sinks changes (Indexed.start sources) [] (start_follows sources)
-    closed (initial_safe sources sinks separate)
-  have fleet := congrArg Prod.fst same
-  have decisions := congrArg Prod.snd same
-  unfold runHistoryFast runHistory
-  exact Prod.ext fleet (congrArg List.reverse decisions)
-
-theorem Plan.runFast_eq (plan : Plan) : plan.runFast = plan.run :=
-  runHistoryFast_eq plan.sources plan.sinks plan.changes plan.separate
-
 theorem foldFast_follow (sinks : List Node) (changes : List Change) (indexed : Indexed)
     (decisions : List Decision) :
-    (changes.foldl (advanceFast sinks) (indexed, decisions)).2.reverse =
-      decisions.reverse ++ followFast sinks indexed changes := by
+    changes.foldl (advanceFast sinks) (indexed, decisions) =
+      (indexed.after sinks changes, (followFast sinks indexed changes).reverse ++ decisions) := by
   induction changes generalizing indexed decisions with
-  | nil => simp [followFast]
+  | nil => simp [followFast, Indexed.after]
   | cons change rest next =>
     have step : advanceFast sinks (indexed, decisions) change =
         ((stepFast indexed sinks change).1, (stepFast indexed sinks change).2 :: decisions) :=
       rfl
     rw [List.foldl_cons, step, next]
-    simp [followFast]
+    simp [followFast, Indexed.after]
 
-/-- A worker that answers each change as it arrives decides as the plan run in one go. -/
+/-- A worker that answers each change as it arrives decides as the specification's kernel
+does for the whole plan, and then holds the same fleet. -/
+theorem Plan.followFast_run (plan : Plan) :
+    (((Indexed.start plan.sources).after plan.sinks plan.changes).fleet,
+      followFast plan.sinks (Indexed.start plan.sources) plan.changes) = plan.run := by
+  have separate := plan.separate
+  have closed : Closed (initialFleet plan.sources) :=
+    (initial_tracks (sinks := plan.sinks) separate).closed
+  have same := foldFast_eq plan.sinks plan.changes (Indexed.start plan.sources) []
+    (start_follows plan.sources) closed (initial_safe plan.sources plan.sinks separate)
+  rw [foldFast_follow] at same
+  have fleet := congrArg Prod.fst same
+  have decisions := congrArg (List.reverse ∘ Prod.snd) same
+  simp only [Function.comp, List.append_nil, List.reverse_reverse] at decisions
+  exact Prod.ext fleet decisions
+
+theorem Plan.after_eq (plan : Plan) :
+    ((Indexed.start plan.sources).after plan.sinks plan.changes).fleet = plan.run.1 :=
+  congrArg Prod.fst plan.followFast_run
+
 theorem Plan.followFast_eq (plan : Plan) :
-    followFast plan.sinks (Indexed.start plan.sources) plan.changes = plan.run.2 := by
-  have folded := foldFast_follow plan.sinks plan.changes (Indexed.start plan.sources) []
-  rw [← Plan.runFast_eq]
-  simpa [Plan.runFast, runHistoryFast, Indexed.start] using folded.symm
+    followFast plan.sinks (Indexed.start plan.sources) plan.changes = plan.run.2 :=
+  congrArg Prod.snd plan.followFast_run
 
 /-- Edges that are all in force need no decision. Deciding them would approve and expose
 nothing, and add nothing to the fleet. -/

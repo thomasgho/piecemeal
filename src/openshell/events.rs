@@ -54,7 +54,7 @@ pub fn places(endpoints: &[RecordedEndpoint]) -> impl Iterator<Item = Place> {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "event", rename_all = "snake_case")]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Event {
     LedgerStarted {
         mode: Mode,
@@ -78,7 +78,7 @@ pub enum Event {
         id: String,
         name_shared: bool,
     },
-    NameFreed,
+    NameFreed {},
     ProfileAllowed {
         profile: String,
         endpoints: Vec<RecordedEndpoint>,
@@ -93,8 +93,8 @@ pub enum Event {
     ProviderCreated {
         provider: String,
     },
-    ExportReleased {
-        export: String,
+    FileReleased {
+        name: String,
         digest: String,
         sink_address: String,
         served_from: String,
@@ -104,18 +104,17 @@ pub enum Event {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct Basis {
     pub node: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sandbox_name: String,
-    #[serde(flatten)]
     pub event: Event,
 }
 
 impl Basis {
     pub fn read(value: &Value) -> Option<Self> {
-        let basis: Self = serde_json::from_value(value.clone()).ok()?;
-        (basis.to_value() == *value).then_some(basis)
+        Self::deserialize(value).ok()
     }
 
     pub fn to_value(&self) -> Value {
@@ -225,7 +224,7 @@ impl fmt::Display for Basis {
             Event::SandboxDeleted { id, .. } => format!(
                 "the deletion of sandbox {id}. Another may have its name, so no grant was ended"
             ),
-            Event::NameFreed => {
+            Event::NameFreed {} => {
                 format!(
                     "that the gateway has no sandbox named {}",
                     self.sandbox_name
@@ -243,14 +242,16 @@ impl fmt::Display for Basis {
             Event::ProviderCreated { provider } => {
                 format!("the gateway's report that it created the provider {provider}")
             }
-            Event::ExportReleased {
-                export,
+            Event::FileReleased {
+                name,
                 digest,
                 sink_address,
                 by,
                 reason,
                 ..
-            } => format!("the release of {export} ({digest}) to {sink_address} by {by}: {reason}"),
+            } => format!(
+                "the release of {name} (SHA-256 {digest}) to {sink_address} by {by}: {reason}"
+            ),
         };
         formatter.write_str(&text)
     }

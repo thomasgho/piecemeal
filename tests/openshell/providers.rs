@@ -129,7 +129,7 @@ fn providers_add_endpoints() {
     let read = || Catalog::read(looser.as_bytes()).unwrap();
     let out = scratch_ledger("providers-rebased");
     drop(adapter);
-    let (history, _) = verified(&ledger);
+    let history = verified(&ledger);
     openshell::rebase(kernel(), &history, read(), "operator", &out).unwrap();
     for adapter in [gateway::adapter(&ledger), with_catalog(&out, read())] {
         let import = |hosts: &[&str]| {

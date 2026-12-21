@@ -1,15 +1,13 @@
 use super::super::Policy;
 use super::{Pattern, edges};
 use crate::catalog::{Catalog, PUBLIC, Role};
-use crate::decider::Grant;
 use crate::error::{Error, ErrorKind, Result};
-use crate::node::Edge;
-use crate::plan::{ExpectedNode, GrantContext, Plan};
+use crate::graph::Edge;
 use std::collections::BTreeSet;
 
-const CATALOG: &str = include_str!("../../../examples/release/piecemeal.yaml");
-const WRITER: &str = include_str!("../../../examples/release/writer.yaml");
-const PUBLISHER: &str = include_str!("../../../examples/release/publisher.yaml");
+const CATALOG: &str = include_str!("../../../examples/piecemeal.yaml");
+const WRITER: &str = include_str!("../../../examples/writer.yaml");
+const PUBLISHER: &str = include_str!("../../../examples/publisher.yaml");
 
 fn is_unresolved(error: &Error) -> bool {
     error.kind() == ErrorKind::Unresolved
@@ -17,23 +15,6 @@ fn is_unresolved(error: &Error) -> bool {
 
 fn catalog() -> Catalog {
     Catalog::read(CATALOG.as_bytes()).unwrap()
-}
-
-fn plan(
-    catalog: &Catalog,
-    sandbox: &str,
-    expected_node: ExpectedNode,
-    policy: &Policy,
-) -> Result<(GrantContext, Option<Plan>)> {
-    let grant = Grant {
-        subject: sandbox.to_string(),
-        expected_node,
-        typed_by_person: true,
-        edges: edges(catalog, sandbox, policy)?.into_iter().collect(),
-        basis: None,
-        always_record: false,
-    };
-    grant.plan(catalog)
 }
 
 fn policy(endpoints: &str) -> Policy {
@@ -69,21 +50,6 @@ fn example_policies_match_plan() {
             edge("publisher", "release-collector"),
         ])
     );
-    let (origin, built) = plan(&catalog(), "writer", ExpectedNode::New, &read(WRITER)).unwrap();
-    let built = built.unwrap();
-    assert_eq!(built.sources, ["customer-data"]);
-    assert_eq!(built.sinks, ["release-collector", PUBLIC]);
-    assert_eq!(built.context(), Some(&origin));
-    assert_eq!(origin.subject, "writer");
-    assert_eq!(origin.catalog, catalog().text());
-    let (_, idle) = plan(
-        &catalog(),
-        "idle",
-        ExpectedNode::Existing,
-        &read("version: 1"),
-    )
-    .unwrap();
-    assert!(idle.is_none());
 }
 
 #[test]
@@ -232,15 +198,6 @@ fn rejects_unclassifiable_hosts() {
         edges(&catalog(), "box", &relayed),
         Err(error) if is_unresolved(&error)
     ));
-    let anywhere = policy("{host: example.com, port: 443}");
-    for name in ["docs", "Public", "customer_data", "customerdata", "a b"] {
-        let invalid = plan(&catalog(), name, ExpectedNode::New, &anywhere);
-        assert_eq!(invalid.err().unwrap().kind(), ErrorKind::Invalid, "{name}");
-        let idle = Policy::read(&b"version: 1"[..]).unwrap();
-        let invalid = plan(&catalog(), name, ExpectedNode::New, &idle);
-        assert_eq!(invalid.err().unwrap().kind(), ErrorKind::Invalid, "{name}");
-    }
-
     let wildcards: Vec<_> = (0..1001)
         .map(|n| format!("{{host: '*.w{n}.test', port: 443}}"))
         .collect();

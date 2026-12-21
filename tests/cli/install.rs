@@ -83,34 +83,29 @@ fn init_never_overwrites() {
     let installed = Installation::debug();
     let work = installed.work();
     assert!(installed.run(&["doctor"]).status.success());
-    assert!(
-        installed
-            .run(&["init", "--example", "release"])
-            .status
-            .success()
-    );
-    for name in [
-        "plan.yaml",
-        "piecemeal.yaml",
-        "writer.yaml",
-        "publisher.yaml",
-    ] {
+    assert!(installed.run(&["init"]).status.success());
+    for name in ["piecemeal.yaml", "writer.yaml", "publisher.yaml"] {
         assert!(exists(&work, name), "{name}");
     }
-    let checked = installed.run(&["check"]);
+    let ledger = ["--ledger", "try.sqlite"];
+    let writer = [
+        "--create",
+        "--new-sandbox",
+        "writer",
+        "--policy",
+        "writer.yaml",
+    ];
+    let recorded = installed.run(&[&["record"], &ledger[..], &writer].concat());
+    assert!(recorded.status.success());
+    let publisher = ["--new-sandbox", "publisher", "--policy", "publisher.yaml"];
+    let checked = installed.run(&[&["check"], &ledger[..], &publisher].concat());
     assert_eq!(checked.status.code(), Some(1));
-    let route = "customer-data → writer → docs → publisher → public";
+    let route = "customer-data → writer → docs → publisher → release-collector";
     assert!(String::from_utf8(checked.stdout).unwrap().contains(route));
 
     fs::remove_file(work.join("writer.yaml")).unwrap();
-    assert!(
-        !installed
-            .run(&["init", "--example", "release"])
-            .status
-            .success()
-    );
-    assert!(!exists(&work, "writer.yaml"));
     assert!(!installed.run(&["init"]).status.success());
+    assert!(!exists(&work, "writer.yaml"));
 }
 
 #[test]
@@ -126,20 +121,21 @@ fn release_runs_only_its_own_kernel() {
 #[test]
 fn doctor_detects_broken_kernels() {
     let installed = Installation::debug();
-    let version = "if [ \"$1\" = --protocol ]; then echo piecemeal/1; exit; fi\n";
-    let approves_a_leak =
-        format!("{version}cat\nprintf '\\napprove\\napprove\\ngrants\\nexposed secret\\n'");
-    let misreads_the_plan = format!(
-        "{version}sed 's/secret worker/worker secret/'\nprintf '\\napprove worker\\nreject secret \
-         worker public\\ngrants secret worker\\nexposed secret worker\\n'"
+    let opening = "printf 'piecemeal/1\\nsources secret\\nsinks public mirror\\n'; ";
+    let approves_a_leak = format!(
+        "{opening}printf 'add secret worker\\napprove worker\\nadd worker public public mirror\\n\
+         approve public mirror\\n'; sleep 9"
     );
+    let misreads_the_change = format!("{opening}printf 'add worker secret\\napprove\\n'; sleep 9");
     for (script, reason) in [
-        ("echo piecemeal/0", "unexpected kernel response"),
-        ("exit 1", "kernel failed"),
+        (
+            "echo piecemeal/0; sleep 9",
+            "understood the request differently",
+        ),
+        ("exit 1", "the kernel stopped"),
         (&approves_a_leak, "did not reject a known leak"),
-        (&misreads_the_plan, "understood the request differently"),
-        ("head -c 70000000 /dev/zero", "response too large"),
-        ("exec sleep 30", "did not respond"),
+        (&misreads_the_change, "understood the request differently"),
+        ("exec sleep 30", "did not answer"),
     ] {
         installed.replace_kernel(script);
         installed.doctor_fails(reason);

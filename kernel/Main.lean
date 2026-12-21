@@ -1,9 +1,5 @@
 import Worker.Protocol
 
-partial def readAll (input : IO.FS.Stream) (text : String := "") : IO String := do
-  let next ← input.getLine
-  if next.isEmpty then return text else readAll input (text ++ next)
-
 def refuse (message : String) : IO UInt32 := do
   IO.eprintln message
   return 2
@@ -25,26 +21,14 @@ partial def follow (input output : IO.FS.Stream) (session : Worker.Session) : IO
     follow input output next
   | .error message => refuse message
 
-def main (args : List String) : IO UInt32 := do
-  match args with
-  | ["--protocol"] =>
-    IO.println Worker.protocol
-    return 0
-  | ["check"] =>
-    match Worker.check (← readAll (← IO.getStdin)) with
-    | .ok answer =>
-      IO.print answer
-      return 0
-    | .error message => refuse message
-  | ["follow"] =>
-    let (input, output) := (← IO.getStdin, ← IO.getStdout)
-    let some version ← readLine input | refuse "incomplete request"
-    let some sources ← readLine input | refuse "incomplete request"
-    let some sinks ← readLine input | refuse "incomplete request"
-    match Worker.Session.start version sources sinks with
-    | .ok (session, understood) =>
-      output.putStr understood
-      output.flush
-      follow input output session
-    | .error message => refuse message
-  | _ => refuse "expected --protocol, check or follow"
+def main : IO UInt32 := do
+  let (input, output) := (← IO.getStdin, ← IO.getStdout)
+  let some version ← readLine input | refuse "incomplete request"
+  let some sources ← readLine input | refuse "incomplete request"
+  let some sinks ← readLine input | refuse "incomplete request"
+  match Worker.Session.start version sources sinks with
+  | .ok (session, understood) =>
+    output.putStr understood
+    output.flush
+    follow input output session
+  | .error message => refuse message

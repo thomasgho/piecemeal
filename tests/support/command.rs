@@ -24,11 +24,7 @@ pub fn on_ledger(args: &[&str], ledger: &Path, input: &str) -> Output {
 
 pub fn with_command(binary: &Path, args: &[&str], ledger: &Path, input: &str) -> Output {
     let mut command = Command::new(binary);
-    command.args(args);
-    if !args.starts_with(&["audit", "verify"]) {
-        command.arg("--ledger").arg(ledger);
-    }
-    run(&mut command, input)
+    run(command.args(args).arg("--ledger").arg(ledger), input)
 }
 
 pub fn report(output: &Output) -> Value {

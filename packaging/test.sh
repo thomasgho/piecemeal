@@ -10,12 +10,13 @@ use='
   cd "$(mktemp -d)"
   piecemeal --version
   piecemeal doctor
-  piecemeal init --example release
-  piecemeal check --new-sandbox writer --policy writer.yaml
+  piecemeal init
+  piecemeal record --ledger try.sqlite --create --new-sandbox writer --policy writer.yaml
   status=0
-  piecemeal check > result || status=$?
+  piecemeal check --ledger try.sqlite --new-sandbox publisher --policy publisher.yaml > result ||
+    status=$?
   [ "$status" = 1 ]
-  grep -q "customer-data → writer → docs → publisher → public" result
+  grep -q "customer-data → writer → docs → publisher → release-collector" result
   kernel=$(dirname "$(readlink -f "$(command -v piecemeal)")")/../libexec/piecemeal/kernel
   echo >> "$kernel"
   if piecemeal doctor 2> refusal; then exit 1; fi

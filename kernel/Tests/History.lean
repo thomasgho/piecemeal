@@ -9,7 +9,7 @@ private def checkHistory (changes : List Change) : List Decision :=
   (runHistory ["s"] ["t"] changes).2
 
 private def checkHistoryFast (changes : List Change) : List Decision :=
-  (runHistoryFast ["s"] ["t"] changes).2
+  followFast ["t"] (.start ["s"]) changes
 
 #guard match checkHistory [grant ("s", "a"), revoke ("s", "a"), grant ("a", "t")] with
   | [.approve ["a"], .approve [], .reject ["s", "a", "t"]] => true
@@ -30,6 +30,6 @@ private def checkHistoryFast (changes : List Change) : List Decision :=
   | _ => false
 
 -- With two sinks the route stops at the first one it reaches.
-#guard match (runHistoryFast ["s"] ["t", "u"] [.add [("s", "t"), ("t", "u")]]).2 with
+#guard match followFast ["t", "u"] (.start ["s"]) [.add [("s", "t"), ("t", "u")]] with
   | [.reject ["s", "t"]] => true
   | _ => false

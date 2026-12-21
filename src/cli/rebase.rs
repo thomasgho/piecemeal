@@ -2,16 +2,16 @@ use super::state::{Lock, StateDirectory, user};
 use super::{in_file, print, read_catalog, read_verified};
 use piecemeal::Kernel;
 use piecemeal::error::{Error, Result};
-use piecemeal::ledger::{self, History, LedgerFile};
+use piecemeal::ledger::{self, History, LedgerFile, Verified};
 use piecemeal::openshell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 pub(super) fn to_file(ledger: &LedgerFile, catalog: &Path, out: &Path) -> Result<ExitCode> {
-    let (history, _) = read_verified(ledger)?;
-    let count = decide_again(&history, catalog, out)?;
-    report(&history, count, catalog, out)
+    let before = read_verified(ledger)?;
+    let count = decide_again(&before, catalog, out)?;
+    report(&before.history, count, catalog, out)
 }
 
 pub(super) fn in_state(
@@ -25,21 +25,22 @@ pub(super) fn in_state(
         expected_head,
     };
     let _lock: Lock = state.lock_for_serving()?;
-    let (history, _) = read_verified(&ledger)?;
+    let before = read_verified(&ledger)?;
     let out = state.rebased_ledger();
     let _ = fs::remove_file(&out);
-    let count = decide_again(&history, catalog, &out)?;
-    let backup = replace(&ledger, &history, &out).inspect_err(|_| _ = fs::remove_file(&out))?;
+    let count = decide_again(&before, catalog, &out)?;
+    let backup =
+        replace(&ledger, &before.history, &out).inspect_err(|_| _ = fs::remove_file(&out))?;
     println!("The ledger before is kept as {}", backup.display());
-    report(&history, count, catalog, &ledger.path)
+    report(&before.history, count, catalog, &ledger.path)
 }
 
-fn decide_again(history: &History, catalog: &Path, out: &Path) -> Result<usize> {
+fn decide_again(ledger: &Verified, catalog: &Path, out: &Path) -> Result<usize> {
     let (by, _) = user()?;
     let catalog = read_catalog(catalog)?;
     in_file(
         out,
-        openshell::rebase(Kernel::bundled()?, history, catalog, &by, out),
+        openshell::rebase(Kernel::bundled()?, ledger, catalog, &by, out),
     )
 }
 
@@ -53,7 +54,7 @@ fn replace(ledger: &LedgerFile, history: &History, new: &Path) -> Result<PathBuf
                 expected_head: Some(history.head.clone()),
             };
             let is_file = fs::symlink_metadata(&backup).is_ok_and(|found| found.is_file());
-            if !is_file || ledger::read_unverified(&same).is_err() {
+            if !is_file || read_verified(&same).is_err() {
                 return Err(Error::ledger(error).context(backup.display()));
             }
         }

@@ -130,27 +130,21 @@ fn ask_kernel(steps: &[Step], labels: &[&str]) -> Vec<Decision> {
             .collect();
         format!("{} {}", step.kind(), names(&nodes))
     }));
-    let request = lines.join("\n") + "\n";
-    let checked = run(kernel().arg("check"), &request);
-    assert!(checked.status.success());
-    let checked = String::from_utf8(checked.stdout).unwrap();
-    let answer: Vec<&str> = checked
-        .strip_prefix(&format!("{request}\n"))
-        .unwrap()
-        .lines()
+    let answered = run(&mut kernel(), &(lines.join("\n") + "\nstate\n"));
+    assert!(answered.status.success());
+    let answered = String::from_utf8(answered.stdout).unwrap();
+    let mut answered = answered.lines();
+    assert!(answered.by_ref().take(3).eq(&lines[..3]));
+    let answer: Vec<&str> = lines[3..]
+        .iter()
+        .map(|line| {
+            assert_eq!(answered.next(), Some(line.as_str()));
+            answered.next().unwrap()
+        })
         .collect();
+    assert_eq!(answered.count(), 2);
 
-    let followed = run(kernel().arg("follow"), &(request + "state\n"));
-    assert!(followed.status.success());
-    let followed = String::from_utf8(followed.stdout).unwrap();
-    let mut expected: Vec<&str> = lines[..3].iter().map(String::as_str).collect();
-    for (line, decision) in lines[3..].iter().zip(&answer) {
-        expected.extend([line.as_str(), decision]);
-    }
-    expected.extend(&answer[steps.len()..]);
-    assert_eq!(followed.lines().collect::<Vec<_>>(), expected);
-
-    answer[..steps.len()]
+    answer
         .iter()
         .map(|line| {
             let mut words = line.split(' ');
@@ -223,17 +217,6 @@ fn check_ledger(
         .iter()
         .map(|(from, to)| [labels[*from], labels[*to]].map(String::from));
     assert_eq!(found, grants.collect());
-
-    let saved = scratch.file("saved.json");
-    let saved = saved.to_str().unwrap();
-    assert!(
-        on_ledger(&["audit", "save", "--out", saved], &ledger, "")
-            .status
-            .success()
-    );
-    let head = status["head"].as_str().unwrap();
-    let verify = ["audit", "verify", saved, "--expected-head", head];
-    assert!(on_ledger(&verify, &ledger, "").status.success());
 }
 
 fn check_history(seed: u64) {

@@ -4,11 +4,10 @@ use super::requests::{self, Request};
 use super::responses::{self, Report};
 use super::{Policy, edges, unlisted_destinations};
 use crate::catalog::Catalog;
-use crate::decider::{Decider, Grant, Ruling, Transaction};
+use crate::decider::{Decider, ExpectedNode, Grant, Ruling, Transaction};
 use crate::error::{self, Result};
 use crate::kernel::Kernel;
 use crate::ledger::History;
-use crate::plan::ExpectedNode;
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -313,7 +312,7 @@ impl Adapter {
             let basis = Basis {
                 node: state.node(name),
                 sandbox_name: name.to_string(),
-                event: Event::NameFreed,
+                event: Event::NameFreed {},
             };
             end_node(transaction, &basis)?;
             Ok(Some(transaction.history().entries.len()))
@@ -349,7 +348,7 @@ pub struct Snapshot {
 }
 
 pub(super) fn record(transaction: &mut Transaction, basis: &Basis) -> Result<usize> {
-    transaction.record_event(&basis.node, &basis.to_value())
+    transaction.record_event(basis.to_value())
 }
 
 pub(super) fn record_for_fleet(transaction: &mut Transaction, event: Event) -> Result<usize> {
@@ -383,7 +382,7 @@ fn record_deletion(
 }
 
 pub(super) fn end_node(transaction: &mut Transaction, basis: &Basis) -> Result<Option<usize>> {
-    let ended = transaction.end_grants(&basis.node, &basis.to_value())?;
+    let ended = transaction.end_grants(&basis.node, basis.to_value())?;
     if ended.is_none() {
         record(transaction, basis)?;
     }

@@ -6,10 +6,7 @@ use std::process::Command;
 const HEADER: [&str; 3] = ["piecemeal/1", "sources data", "sinks out"];
 
 fn follow(kernel: &Path, lines: &[&str], end: &str) -> (bool, Vec<String>) {
-    let output = run(
-        Command::new(kernel).arg("follow"),
-        &(lines.join("\n") + end),
-    );
+    let output = run(&mut Command::new(kernel), &(lines.join("\n") + end));
     assert_eq!(output.status.success(), output.stderr.is_empty());
     let answer = String::from_utf8(output.stdout).unwrap();
     (

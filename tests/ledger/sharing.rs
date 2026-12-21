@@ -4,8 +4,7 @@ use crate::support::{
     CATALOG, COLLECTOR, CUSTOMERS, DOCS, NEXT_PLAN, PLAN, Scratch, catalog, kernel, scratch_ledger,
     verified,
 };
-use piecemeal::ExpectedNode;
-use piecemeal::decider::{Decider, Grant, Ruling};
+use piecemeal::decider::{Decider, ExpectedNode, Grant, Ruling};
 use piecemeal::ledger;
 use piecemeal::openshell::Caller;
 use piecemeal::openshell::{Adapter, Mode};
@@ -106,7 +105,7 @@ fn concurrent_operations() {
         Some(_) => assert!(readers.is_empty()),
         None => assert!(!readers.is_empty()),
     }
-    assert_eq!(verified(&ledger).0.entries.len(), 5);
+    assert_eq!(verified(&ledger).history.entries.len(), 5);
 }
 
 #[test]
@@ -203,7 +202,7 @@ fn deciders_see_each_other() {
     ));
     assert_eq!(
         second
-            .transaction(|transaction| transaction.end_grants("default/a", &json!({})))
+            .transaction(|transaction| transaction.end_grants("default/a", json!({})))
             .unwrap(),
         Some(2)
     );
@@ -222,7 +221,7 @@ fn deciders_see_each_other() {
     ));
     assert_eq!(
         second
-            .transaction(|transaction| transaction.end_grants("default/a", &json!({})))
+            .transaction(|transaction| transaction.end_grants("default/a", json!({})))
             .unwrap(),
         Some(5)
     );
@@ -281,7 +280,7 @@ fn lock_requires_head() {
         adapter.decide("CreateSandbox", &made, Caller::Person)
     };
     make("a").unwrap();
-    let history = || verified(&ledger).0;
+    let history = || verified(&ledger).history;
     let before = history();
     make("b").unwrap();
     let error = ledger::with_lock_at_head(&ledger, &before.head, || Ok(())).unwrap_err();

@@ -19,7 +19,7 @@ fn deletion_ends_grants() {
             .unwrap()
     };
     let observe = |method: &str, response: Value| adapter.observe(method, &response).unwrap();
-    let grants = || verified(&ledger).1.grants;
+    let grants = || verified(&ledger).grants;
 
     assert!(matches!(
         create("reader", &[CUSTOMERS]),
@@ -363,8 +363,9 @@ fn restart_restores_names() {
             .unwrap()
             .is_some()
     );
-    let (history, outcome) = verified(&ledger);
-    let grants = outcome.grants;
+    let after = verified(&ledger);
+    let history = &after.history;
+    let grants = after.grants;
     assert!(history.edges_in_force("default/a:2").is_empty());
     assert!(!history.edges_in_force("default/twice").is_empty());
     for (name, node) in [
@@ -372,7 +373,7 @@ fn restart_restores_names() {
         ("default/twice", "default/twice"),
         ("default/z", "default/z"),
     ] {
-        assert_eq!(openshell::current_node(&history, name).unwrap(), node);
+        assert_eq!(openshell::current_node(history, name).unwrap(), node);
     }
     assert!(
         grants
@@ -417,7 +418,7 @@ fn late_report_is_ignored() {
     assert!(matches!(sync("id-9"), Ruling::Unresolved(_)));
     adapter.observe("CreateSandbox", &created("a", "")).unwrap();
     assert!(matches!(sync(""), Ruling::Unresolved(_)));
-    assert_eq!(verified(&ledger).0.entries.len(), 5);
+    assert_eq!(verified(&ledger).history.entries.len(), 5);
 }
 
 #[test]
@@ -446,7 +447,7 @@ fn concurrent_deletion_and_creation() {
             }),
         };
     }
-    let (history, _) = verified(&ledger);
+    let history = verified(&ledger).history;
     let mut ended = std::collections::BTreeSet::new();
     let mut after = 0;
     for entry in &history.entries[1..] {
@@ -459,7 +460,7 @@ fn concurrent_deletion_and_creation() {
         };
         assert_eq!(record.node, node);
         after += usize::from(node != record.sandbox_name);
-        if basis["event"] == "sandbox_deleted" {
+        if basis["event"]["kind"] == "sandbox_deleted" {
             ended.insert(record.sandbox_name);
         }
     }

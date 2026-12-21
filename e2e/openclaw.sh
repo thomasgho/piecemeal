@@ -75,7 +75,6 @@ secret:
     endpoint: http://host.openshell.internal:$customers
 stores:
   docs:
-    kind: git
     endpoint: http://host.openshell.internal:$docs
 sinks:
   collector:
@@ -168,7 +167,7 @@ EOF
 }
 
 up() {
-  rm -rf "$run/openclaw" "$run/git" "$run/collected" "$run/model.jsonl" "$run/demonstration.pma"
+  rm -rf "$run/openclaw" "$run/git" "$run/collected" "$run/model.jsonl"
   files
   podman image exists "$image" || podman build -q -t "$image" -f "$here/Containerfile" "$here" > /dev/null
   plugin
@@ -274,54 +273,38 @@ scenario() {
     echo "expected a refusal, but the reader was given the collector" >&2; exit 1
   fi
   expect 'the gateway' "$said" PM001
+  local refused released
+  refused=$(revision)
   said=$(turn reader publish)
   expect 'the reader' "$said" 'exit='
   if grep -q "$canary" "$run/collected"; then echo 'the canary reached the collector' >&2; exit 1; fi
 
-  echo '5. An operator exports the release notes from the docs at their commit, looks at'
-  echo '   them, and releases those bytes for the collector.'
-  local commit prepared export digest
-  commit=$(git --git-dir "$run/git/$docs/docs.git" rev-parse main)
-  prepared=$("$piecemeal" export prepare docs --from "$run/git/$docs/docs.git" --at "$commit" \
-    --path notes.md --state "$run/piecemeal" --catalog "$run/catalog.yaml")
-  export=$(sed -n 's/^Export  *//p' <<< "$prepared")
-  digest=$(sed -n 's/^Digest  *//p' <<< "$prepared")
-  "$piecemeal" export inspect "$export" --state "$run/piecemeal" | grep -q 'notes.md'
-  "$piecemeal" export release "$export" --digest "$digest" --to collector \
-    --reason 'Reviewed public release notes' --state "$run/piecemeal" --catalog "$run/catalog.yaml" \
-    > /dev/null
+  echo '5. An operator looks at the release notes in the docs and releases those bytes for'
+  echo '   the collector.'
+  local release
+  git --git-dir "$run/git/$docs/docs.git" show main:notes.md > "$run/notes.md"
+  "$piecemeal" release "$run/notes.md" --to collector --reason 'Reviewed public release notes' \
+    --state "$run/piecemeal" --catalog "$run/catalog.yaml" > /dev/null
+  released=$(revision)
+  release=$(sha256sum "$run/notes.md" | cut -d ' ' -f 1)
 
   echo '6. A publisher that reads what was released and the docs as well is refused.'
-  said=$(turn greedy release "export=$export")
+  said=$(turn greedy release "release=$release")
   expect 'the greedy publisher' "$said" 'may send to collector only'
 
   echo '7. A publisher with nothing but what was released sends it to the collector.'
-  said=$(turn releaser release "export=$export")
+  said=$(turn releaser release "release=$release")
   expect 'the releaser' "$said" received
-  cmp -s "$run/collected" "$run/piecemeal/exports/$export/files/notes.md" ||
+  cmp -s "$run/collected" "$run/notes.md" ||
     { echo 'the collector did not receive exactly the reviewed bytes' >&2; exit 1; }
 
   echo
   "$piecemeal" status --ledger "$ledger"
   echo
-  local refused
-  refused=$("$piecemeal" audit save --ledger "$ledger" --out "$run/demonstration.pma" > /dev/null &&
-    python3 -I -c '
-import json, sys
-entries = json.load(open(sys.argv[1]))["entries"]
-print(max(i + 1 for i, entry in enumerate(entries) if "reject" in entry["decision"]))' "$run/demonstration.pma")
-  local released
-  released=$(python3 -I -c '
-import json, sys
-entries = json.load(open(sys.argv[1]))["entries"]
-print(max(i + 1 for i, entry in enumerate(entries) if (entry.get("basis") or {}).get("event") == "export_released"))' "$run/demonstration.pma")
-  "$piecemeal" explain "$released" --ledger "$ledger"
-  echo
   "$piecemeal" explain "$refused" --ledger "$ledger"
   echo
-  local head
-  head=$("$piecemeal" status --ledger "$ledger" --json | sed -n 's/.*"head":"\([0-9a-f]*\)".*/\1/p')
-  "$piecemeal" audit verify "$run/demonstration.pma" --expected-head "$head"
+  "$piecemeal" explain "$released" --ledger "$ledger"
+  echo
   echo 'The collector received exactly the reviewed notes and never the canary.'
 }
 

@@ -65,8 +65,8 @@ fn release_reader_is_bound_to_sink() {
     assert!(matches!(secret, Ruling::Rejected { route: found, .. } if found == route));
 
     let release = |sink: &str| openshell::Release {
-        export: "exp_0123456789ab".into(),
-        digest: "sha256:00".into(),
+        name: "notes.md".into(),
+        digest: "00".into(),
         sink: sink.into(),
         by: "operator".into(),
         reason: "reviewed release notes".into(),
@@ -83,7 +83,8 @@ fn release_reader_is_bound_to_sink() {
             .to_string()
             .contains("not a sink the catalog says releases are served for")
     );
-    let history = verified(&ledger).0;
+    let before = verified(&ledger);
+    let history = &before.history;
     let basis = history.entries[recorded.unwrap() - 1]
         .basis
         .as_ref()
@@ -91,7 +92,7 @@ fn release_reader_is_bound_to_sink() {
     let told = openshell::Basis::read(basis).unwrap().to_string();
     assert_eq!(
         told,
-        "the release of exp_0123456789ab (sha256:00) to collector.public.test:443 by operator: \
+        "the release of notes.md (SHA-256 00) to collector.public.test:443 by operator: \
          reviewed release notes"
     );
 
@@ -103,12 +104,12 @@ fn release_reader_is_bound_to_sink() {
         .filter(|entry| matches!(entry.decision, piecemeal::Decision::Approve(_)))
         .count();
     assert_eq!(
-        openshell::rebase(kernel(), &history, serves(), "operator", &again).unwrap(),
+        openshell::rebase(kernel(), &before, serves(), "operator", &again).unwrap(),
         took_effect
     );
     let plain = support::catalog(CATALOG);
     let never = ledger.with_file_name("never.sqlite");
-    let refused = openshell::rebase(kernel(), &history, plain, "operator", &never);
+    let refused = openshell::rebase(kernel(), &before, plain, "operator", &never);
     let refused = refused.unwrap_err().to_string();
     assert!(refused.contains("cannot be classified"), "{refused}");
 }
@@ -152,12 +153,9 @@ fn release_point_cannot_launder() {
     adapter
         .decide("CreateSandbox", &writer, Caller::Person)
         .unwrap();
-    let history = verified(&ledger).0;
-    let docs = "  docs:\n    kind: git\n    endpoint: https://docs.internal.test:443\n";
-    let renamed = releases(DOCS).replace(
-        docs,
-        "  other:\n    kind: git\n    endpoint: https://o.test\n",
-    );
+    let history = verified(&ledger);
+    let docs = "  docs:\n    endpoint: https://docs.internal.test:443\n";
+    let renamed = releases(DOCS).replace(docs, "  other:\n    endpoint: https://o.test\n");
     let renamed = || Catalog::read(renamed.as_bytes()).unwrap();
     let out = ledger.with_file_name("renamed.sqlite");
     openshell::rebase(kernel(), &history, renamed(), "operator", &out).unwrap();
@@ -182,9 +180,9 @@ fn concurrent_releases() {
     let listed = CATALOG.replace(endpoint, &serving);
     let open = || with_catalog(&ledger, Catalog::read(listed.as_bytes()).unwrap());
     drop(open());
-    let release = |export: usize| openshell::Release {
-        export: format!("exp_{export:012}"),
-        digest: "sha256:00".into(),
+    let release = |file: usize| openshell::Release {
+        name: format!("{file}.md"),
+        digest: "00".into(),
         sink: "release-collector".into(),
         by: "operator".into(),
         reason: "reviewed".into(),
@@ -194,8 +192,8 @@ fn concurrent_releases() {
             scope.spawn(|| {
                 let adapter = open();
                 (0..8)
-                    .filter(|export| {
-                        openshell::release(&adapter, &release(*export))
+                    .filter(|file| {
+                        openshell::release(&adapter, &release(*file))
                             .unwrap()
                             .is_some()
                     })
@@ -209,6 +207,6 @@ fn concurrent_releases() {
             .sum::<usize>()
     });
     assert_eq!(recorded, 8);
-    let (history, _) = verified(&ledger);
+    let history = verified(&ledger).history;
     assert_eq!(history.entries.len(), 9);
 }

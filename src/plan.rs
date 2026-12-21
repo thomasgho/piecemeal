@@ -1,8 +1,7 @@
-use crate::catalog::ReleasePoint;
 use crate::error::{self, Result};
-use crate::node::{Edge, similarity_key, validate_name};
+use crate::graph::{Change, Edge, similarity_key, validate_name};
 use crate::yaml;
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
@@ -12,31 +11,6 @@ pub struct Plan {
     pub(crate) sources: Vec<String>,
     pub(crate) sinks: Vec<String>,
     pub(crate) steps: Vec<Change>,
-    pub(crate) context: Option<GrantContext>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GrantContext {
-    pub(crate) catalog: String,
-    pub(crate) release_points: Vec<ReleasePoint>,
-    pub subject: String,
-    pub expected_node: ExpectedNode,
-    pub typed_by_person: bool,
-    pub basis: Option<serde_json::Value>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ExpectedNode {
-    New,
-    Existing,
-    Either,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Change {
-    Add(Vec<Edge>),
-    Remove(Vec<Edge>),
 }
 
 #[derive(Deserialize)]
@@ -60,79 +34,19 @@ struct Step {
 }
 
 impl Plan {
-    pub fn unused_source_or_sink(&self) -> Option<&str> {
-        let used: BTreeSet<&str> = self.names().collect();
-        self.sources
-            .iter()
-            .chain(&self.sinks)
-            .map(String::as_str)
-            .find(|name| !used.contains(name))
-    }
-
-    pub(crate) fn added(&self) -> Vec<Edge> {
-        self.steps
-            .iter()
-            .filter_map(|change| match change {
-                Change::Add(edges) => Some(edges),
-                Change::Remove(_) => None,
-            })
-            .flatten()
-            .cloned()
-            .collect()
-    }
-
-    pub(crate) fn basis(&self) -> Option<serde_json::Value> {
-        let basis = self.context.as_ref()?.basis.clone();
-        basis.filter(|basis| !basis.is_null())
-    }
-
-    pub fn context(&self) -> Option<&GrantContext> {
-        self.context.as_ref()
-    }
-
-    pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
-        self.steps.iter().flat_map(|change| {
-            let (Change::Add(edges) | Change::Remove(edges)) = change;
-            edges.iter().flatten().map(String::as_str)
-        })
-    }
-
     pub fn read(input: impl Read) -> Result<Self> {
-        yaml::read::<PlanFile>(input, MAX_INPUT)?.validate(false)
+        yaml::read::<PlanFile>(input, MAX_INPUT)?.validate()
     }
 
-    pub(crate) fn from_change(
-        sources: Vec<String>,
-        sinks: Vec<String>,
-        nodes: Vec<String>,
-        change: Change,
-        origin: GrantContext,
-    ) -> Result<Self> {
-        let step = match change {
-            Change::Add(add) => Step {
-                add,
-                remove: Vec::new(),
-            },
-            Change::Remove(remove) => Step {
-                add: Vec::new(),
-                remove,
-            },
-        };
-        let document = PlanFile {
-            version: 1,
-            sources,
-            sinks,
-            nodes,
-            steps: vec![step],
-        };
-        let mut plan = document.validate(true)?;
-        plan.context = Some(origin);
-        Ok(plan)
+    pub fn unused_source_or_sink(&self) -> Option<&str> {
+        let used: BTreeSet<&String> = self.steps.iter().flat_map(Change::names).collect();
+        let mut listed = self.sources.iter().chain(&self.sinks);
+        listed.find(|name| !used.contains(name)).map(String::as_str)
     }
 }
 
 impl PlanFile {
-    fn validate(self, may_be_empty: bool) -> Result<Plan> {
+    fn validate(self) -> Result<Plan> {
         if self.version != 1 {
             return error::invalid(format!("unsupported plan version {}", self.version));
         }
@@ -156,7 +70,7 @@ impl PlanFile {
         let mut steps = Vec::with_capacity(self.steps.len());
         for (index, step) in self.steps.into_iter().enumerate() {
             let change = step
-                .validate(&declared, may_be_empty)
+                .validate(&declared)
                 .map_err(|error| error.context(format!("step {}", index + 1)))?;
             steps.push(change);
         }
@@ -164,13 +78,12 @@ impl PlanFile {
             sources: self.sources,
             sinks: self.sinks,
             steps,
-            context: None,
         })
     }
 }
 
 impl Step {
-    fn validate(self, declared: &BTreeSet<&str>, may_be_empty: bool) -> Result<Change> {
+    fn validate(self, declared: &BTreeSet<&str>) -> Result<Change> {
         for name in self.add.iter().chain(&self.remove).flatten() {
             validate_name(name)?;
             if !declared.contains(name.as_str()) {
@@ -182,7 +95,6 @@ impl Step {
         match (self.add.is_empty(), self.remove.is_empty()) {
             (false, true) => Ok(Change::Add(self.add)),
             (true, false) => Ok(Change::Remove(self.remove)),
-            (true, true) if may_be_empty => Ok(Change::Add(Vec::new())),
             _ => error::invalid("specify either add or remove with at least one edge"),
         }
     }

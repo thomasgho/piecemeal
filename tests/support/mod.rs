@@ -3,9 +3,9 @@ pub mod gateway;
 pub mod random;
 pub mod served;
 
+use piecemeal::Kernel;
 use piecemeal::catalog::Catalog;
-use piecemeal::ledger::{self, History, LedgerFile};
-use piecemeal::{Kernel, Outcome};
+use piecemeal::ledger::{self, LedgerFile, Verified};
 use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -13,12 +13,12 @@ use tempfile::TempDir;
 
 pub const KERNEL: &str = "target/libexec/piecemeal/kernel";
 
-pub const CATALOG: &str = include_str!("../../examples/release/piecemeal.yaml");
+pub const CATALOG: &str = include_str!("../../examples/piecemeal.yaml");
 pub const CUSTOMERS: &str = "customers.internal.test";
 pub const DOCS: &str = "docs.internal.test";
 pub const COLLECTOR: &str = "collector.public.test";
 
-pub const PLAN: &str = include_str!("../../examples/release/plan.yaml");
+pub const PLAN: &str = include_str!("../fixtures/plan.yaml");
 pub const NEXT_PLAN: &str = "version: 1
 sources: [customer-data]
 sinks: [public]
@@ -64,7 +64,7 @@ pub fn catalog(text: &str) -> Catalog {
     Catalog::read(text.as_bytes()).unwrap()
 }
 
-pub fn verified(path: &Path) -> (History, Outcome) {
+pub fn verified(path: &Path) -> Verified {
     let ledger = LedgerFile {
         path: path.to_path_buf(),
         expected_head: None,

@@ -7,5 +7,4 @@
 .env
 .env.*
 *.pm
-*.pma
 *.sqlite*

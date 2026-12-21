@@ -115,11 +115,12 @@ theorem distinct_nodup {nodes : List Node} (unique : distinct nodes = true) : no
     rw [counted, Std.HashSet.size_empty, Nat.zero_add]
   exact (insertMany_full ∅ nodes full).1
 
-theorem Plan.runFast_distinct (plan : Plan) :
-    plan.runFast.1.edges.Nodup ∧
+theorem Plan.after_distinct (plan : Plan) :
+    let fleet := ((Indexed.start plan.sources).after plan.sinks plan.changes).fleet
+    fleet.edges.Nodup ∧
       (distinct plan.sources = true →
-        (plan.runFast.1.paths.reverse.map Trail.node).Nodup) := by
-  rw [plan.runFast_eq]
+        (fleet.paths.reverse.map Trail.node).Nodup) := by
+  rw [plan.after_eq]
   constructor
   · exact changes_edges_nodup plan.sinks plan.changes (initialFleet plan.sources, [])
       List.nodup_nil

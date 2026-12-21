@@ -1,14 +1,14 @@
 use super::state::StateDirectory;
-use clap::{ArgGroup, Args, Parser, Subcommand, ValueEnum};
-use piecemeal::ExpectedNode;
+use clap::{ArgGroup, Args, Parser, Subcommand};
+use piecemeal::decider::ExpectedNode;
 use piecemeal::ledger::LedgerFile;
 use std::path::PathBuf;
 
 const ABOUT: &str =
     "Decides whether a change to what agents' sandboxes may reach lets a secret out";
 const EXIT_CODES: &str = "Exit codes:
-  0  approved or verified
-  1  a rejected step, a history that does not verify, or a failed doctor
+  0  approved
+  1  a rejected step, or a failed doctor
   2  an error
   3  unresolved: the catalog cannot say what a policy reaches";
 
@@ -21,11 +21,8 @@ pub(super) struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum Command {
-    /// Create plan.yaml, or the files of an example
-    Init {
-        #[arg(long, value_enum)]
-        example: Option<Example>,
-    },
+    /// Create an example: a catalog and two sandbox policies
+    Init,
     /// Check that the installed kernel works
     Doctor,
     /// Decide changes without recording them
@@ -79,9 +76,6 @@ pub(super) enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Save a ledger's history to a file, or verify such a file without the ledger
-    #[command(subcommand)]
-    Audit(AuditCommand),
     /// Decide a ledger's history again under another catalog
     ///
     /// The result is a new ledger. It is written only if the catalog would have approved
@@ -151,62 +145,16 @@ pub(super) enum Command {
         #[arg(long, value_name = "NAME")]
         gateway: String,
     },
-    /// Copy a file out of a store, review it, and release it for one sink
-    #[command(subcommand)]
-    Export(ExportCommand),
-}
-
-#[derive(Debug, Subcommand)]
-pub(super) enum AuditCommand {
-    /// Write the history to a new file and print its head
-    Save {
-        #[command(flatten)]
-        ledger: RequiredLedgerArgs,
-        #[arg(long, value_name = "FILE")]
-        out: PathBuf,
-    },
-    /// Check a saved history: that it has this head and that the kernel decides it the same
-    Verify {
-        file: PathBuf,
-        #[arg(long, value_name = "HEAD")]
-        expected_head: String,
-    },
-}
-
-#[derive(Debug, Subcommand)]
-pub(super) enum ExportCommand {
-    /// Copy one file of a store's repository at one commit, for review
-    Prepare {
-        /// A store in the catalog
-        store: String,
-        /// The store's repository, as git takes it
-        #[arg(long, value_name = "REPOSITORY")]
-        from: String,
-        /// The commit, by its full object id
-        #[arg(long, value_name = "COMMIT")]
-        at: String,
-        /// The file's path in the repository
-        #[arg(long)]
-        path: String,
-        #[command(flatten)]
-        served: ServedArgs,
-    },
-    /// Show the files of an export and its digest
-    Inspect {
-        export: String,
-        #[arg(long, value_name = "DIR")]
-        state: PathBuf,
-    },
-    /// Release an export that you reviewed, for one sink
+    /// Release a file that you reviewed, for one sink
     ///
-    /// Records who released which bytes and why, and puts the files where the catalog says
-    /// releases for the sink are served. Nothing is sent. A sandbox that reads them there may
+    /// Records who released which bytes and why, and puts a copy where the catalog says
+    /// releases for the sink are served. Nothing is sent. A sandbox that reads it there may
     /// send to that sink only. Only the owner of DIR may release.
     Release {
-        export: String,
-        /// The digest of the export, as inspect prints it
-        #[arg(long)]
-        digest: String,
+        file: PathBuf,
+        /// Stop unless the file has this SHA-256
+        #[arg(long, value_name = "SHA256")]
+        digest: Option<String>,
         /// The sink, by its name in the catalog
         #[arg(long, value_name = "SINK")]
         to: String,
@@ -218,18 +166,13 @@ pub(super) enum ExportCommand {
     },
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub(super) enum Example {
-    Release,
-}
-
 /// What to decide: a plan, or a policy for a sandbox.
 #[derive(Debug, Args)]
+#[command(group = ArgGroup::new("input").args(["plan", "policy"]).required(true))]
 pub(super) struct InputArgs {
-    /// A plan, or - for the standard input
-    #[arg(default_value = "plan.yaml", conflicts_with = "policy")]
-    plan: PathBuf,
-    /// An OpenShell policy to decide instead, for --sandbox or --new-sandbox
+    /// A list of changes to a graph instead of a policy, or - for the standard input
+    plan: Option<PathBuf>,
+    /// An OpenShell policy, for --sandbox or --new-sandbox
     #[arg(long, value_name = "FILE", requires = "sandbox_name")]
     policy: Option<PathBuf>,
     /// A sandbox the ledger holds. A served gateway's go by WORKSPACE/NAME
@@ -239,19 +182,27 @@ pub(super) struct InputArgs {
     #[arg(long, value_name = "NAME", group = "sandbox_name", requires = "policy")]
     new_sandbox: Option<String>,
     /// What each place is that the policy could reach
-    #[arg(long, value_name = "FILE", default_value = "piecemeal.yaml")]
+    #[arg(
+        long,
+        value_name = "FILE",
+        default_value = "piecemeal.yaml",
+        requires = "policy"
+    )]
     catalog: PathBuf,
 }
 
 #[derive(Debug, PartialEq)]
 pub(super) enum Input {
     Plan(PathBuf),
-    Policy {
-        sandbox: String,
-        expected_node: ExpectedNode,
-        policy: PathBuf,
-        catalog: PathBuf,
-    },
+    Policy(PolicyArgs),
+}
+
+#[derive(Debug, PartialEq)]
+pub(super) struct PolicyArgs {
+    pub(super) sandbox: String,
+    pub(super) expected_node: ExpectedNode,
+    pub(super) policy: PathBuf,
+    pub(super) catalog: PathBuf,
 }
 
 impl InputArgs {
@@ -262,13 +213,13 @@ impl InputArgs {
             (None, None) => None,
         };
         match (sandbox, self.policy) {
-            (Some((sandbox, expected_node)), Some(policy)) => Input::Policy {
+            (Some((sandbox, expected_node)), Some(policy)) => Input::Policy(PolicyArgs {
                 sandbox,
                 expected_node,
                 policy,
                 catalog: self.catalog,
-            },
-            _ => Input::Plan(self.plan),
+            }),
+            _ => Input::Plan(self.plan.unwrap_or_default()),
         }
     }
 }
@@ -322,7 +273,7 @@ impl RequiredLedgerArgs {
 /// The files of a served gateway.
 #[derive(Debug, Args)]
 pub(super) struct ServedArgs {
-    /// The directory that holds the gateway's ledger and exports
+    /// The directory that holds the gateway's ledger and releases
     #[arg(long, value_name = "DIR")]
     pub(super) state: PathBuf,
     /// What each place is that a sandbox could reach
@@ -332,9 +283,9 @@ pub(super) struct ServedArgs {
 
 #[cfg(test)]
 mod tests {
-    use super::{Cli, Command, Input};
+    use super::{Cli, Command, Input, PolicyArgs};
     use clap::{CommandFactory, Parser};
-    use piecemeal::ExpectedNode;
+    use piecemeal::decider::ExpectedNode;
 
     fn parse(line: &str) -> Result<Command, String> {
         let words = std::iter::once("piecemeal").chain(line.split(' '));
@@ -355,13 +306,15 @@ mod tests {
             Command::Check { input, .. } | Command::Record { input, .. } => input.input(),
             other => panic!("{other:?}"),
         };
-        assert_eq!(input("check"), Input::Plan("plan.yaml".into()));
+        assert_eq!(input("check p.yaml"), Input::Plan("p.yaml".into()));
         assert_eq!(input("record - --ledger l"), Input::Plan("-".into()));
-        let policy = |sandbox: &str, expected_node, catalog: &str| Input::Policy {
-            sandbox: sandbox.into(),
-            expected_node,
-            policy: "p".into(),
-            catalog: catalog.into(),
+        let policy = |sandbox: &str, expected_node, catalog: &str| {
+            Input::Policy(PolicyArgs {
+                sandbox: sandbox.into(),
+                expected_node,
+                policy: "p".into(),
+                catalog: catalog.into(),
+            })
         };
         assert_eq!(
             input("check --sandbox a --policy p"),
@@ -380,8 +333,8 @@ mod tests {
             Command::Status { ledger, .. } => Some(ledger.file().path),
             other => panic!("{other:?}"),
         };
-        assert_eq!(ledger("check"), None);
-        assert_eq!(ledger("check --ledger l"), Some("l".into()));
+        assert_eq!(ledger("check p"), None);
+        assert_eq!(ledger("check p --ledger l"), Some("l".into()));
         assert_eq!(ledger("status --state d"), Some("d/ledger.sqlite".into()));
     }
 
@@ -396,14 +349,15 @@ mod tests {
                 "cannot be used with",
             ),
             ("check plan --sandbox a --policy p", "cannot be used with"),
-            ("check --expected-head h", "--ledger <FILE>|--state <DIR>"),
-            ("check --ledger l --state d", "cannot be used with"),
+            ("check", "<PLAN|--policy <FILE>>"),
+            ("check p --expected-head h", "--ledger <FILE>|--state <DIR>"),
+            ("check p --ledger l --state d", "cannot be used with"),
             ("status", "--ledger <FILE>|--state <DIR>"),
             (
-                "record --ledger l --create --expected-head h",
+                "record p --ledger l --create --expected-head h",
                 "cannot be used with",
             ),
-            ("record", "--ledger <FILE>"),
+            ("record p", "--ledger <FILE>"),
             ("explain 0 --ledger l", "0 is not in 1.."),
             ("rebase --catalog c", "--ledger <FILE>|--state <DIR>"),
             ("rebase --ledger l --catalog c", "--out <FILE>"),
@@ -419,7 +373,7 @@ mod tests {
                 "serve --state d --create --expected-head h",
                 "cannot be used with",
             ),
-            ("export release e --state d", "--digest <DIGEST>"),
+            ("release f --to s --state d", "--reason <REASON>"),
         ] {
             let error = parse(line).unwrap_err();
             assert!(error.contains(reason), "{line}: {error}");

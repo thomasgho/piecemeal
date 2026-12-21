@@ -5,7 +5,7 @@ use crate::kernel::Decision;
 use crate::ledger::History;
 
 pub struct Release {
-    pub export: String,
+    pub name: String,
     pub digest: String,
     pub sink: String,
     pub by: String,
@@ -30,8 +30,8 @@ pub fn release(adapter: &Adapter, release: &Release) -> Result<Option<usize>> {
             .ok_or_else(|| Error::invalid(format!("{node} is not in the catalog")))
     };
     let basis = Basis {
-        event: Event::ExportReleased {
-            export: release.export.clone(),
+        event: Event::FileReleased {
+            name: release.name.clone(),
             digest: release.digest.clone(),
             sink_address: address(&release.sink)?,
             served_from: address(&point.node)?,
@@ -58,13 +58,13 @@ fn was_released(history: &History, release_point: &str, release: &Release) -> bo
         .filter_map(|entry| entry.basis.as_ref())
         .filter(|basis| {
             basis
-                .get("event")
-                .is_some_and(|event| event == "export_released")
+                .pointer("/event/kind")
+                .is_some_and(|kind| kind == "file_released")
         })
         .filter_map(Basis::read);
     bases.any(|basis| {
         basis.node == release_point
-            && matches!(&basis.event, Event::ExportReleased { export, digest, .. }
-                if *export == release.export && *digest == release.digest)
+            && matches!(&basis.event, Event::FileReleased { name, digest, .. }
+                if *name == release.name && *digest == release.digest)
     })
 }

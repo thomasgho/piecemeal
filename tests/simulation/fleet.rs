@@ -55,9 +55,8 @@ impl Fleet {
         };
         let place =
             |name: &str, zone: &str| format!("{name}: {{endpoint: 'https://{name}.{zone}'}}");
-        let store = |name: &str, zone: &str| {
-            format!("{name}: {{kind: git, endpoint: 'https://{name}.{zone}'}}")
-        };
+        let store =
+            |name: &str, zone: &str| format!("{name}: {{endpoint: 'https://{name}.{zone}'}}");
         let text = format!(
             "version: 1\nfleet: generated\nsecret: {{{}}}\nstores: {{{}}}\nsinks: {{{}}}\n\
              trusted: [{}]\ndefault: public\n",
@@ -697,16 +696,16 @@ fn check_origins(history: &ledger::History, seed: u64) {
 }
 
 fn fleet_of(path: &std::path::Path) -> (usize, BTreeSet<Edge>, BTreeSet<String>) {
-    let (history, outcome) = verified(path);
-    let granted = outcome
+    let ledger = verified(path);
+    let granted = ledger
         .grants
         .iter()
         .map(|[from, to]| (from.clone(), to.clone()))
         .collect();
     (
-        history.entries.len(),
+        ledger.history.entries.len(),
         granted,
-        outcome.exposed.into_iter().collect(),
+        ledger.exposed.into_iter().collect(),
     )
 }
 
@@ -869,8 +868,8 @@ fn play(seed: u64) -> BTreeMap<&'static str, usize> {
 
     let other = fleet.changed(seed);
     let out = path.with_extension("rebased");
-    let history = verified(&path).0;
-    check_origins(&history, seed);
+    let history = verified(&path);
+    check_origins(&history.history, seed);
     let rebased = openshell::rebase(kernel(), &history, other.catalog(), "operator", &out);
     let again = decided_again(&other, &model.took_effect);
     let lost = again.as_ref().ok().map(|again| {

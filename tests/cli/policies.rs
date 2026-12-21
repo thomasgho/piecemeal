@@ -49,9 +49,9 @@ impl Recorded {
     }
 }
 
-const WRITER: &str = "examples/release/writer.yaml";
-const PUBLISHER: &str = "examples/release/publisher.yaml";
-const LISTED: &str = "examples/release/piecemeal.yaml";
+const WRITER: &str = "examples/writer.yaml";
+const PUBLISHER: &str = "examples/publisher.yaml";
+const LISTED: &str = "examples/piecemeal.yaml";
 
 fn new(name: &str) -> [&str; 2] {
     ["--new-sandbox", name]
@@ -65,7 +65,7 @@ fn trusting(ledger: &Recorded) -> String {
     let listed = CATALOG;
     let trusting = listed
         .replace(
-            "stores:\n  docs:\n    kind: git\n    endpoint: https://docs.internal.test:443\n",
+            "stores:\n  docs:\n    endpoint: https://docs.internal.test:443\n",
             "",
         )
         .replace("trusted:", "trusted:\n  - https://docs.internal.test:443");
@@ -116,10 +116,27 @@ fn sandbox_names() {
         &ledger.decide("check", new("Writer"), PUBLISHER, &[]),
         "Writer differs only in case or punctuation from writer",
     );
-    refused(
-        &ledger.decide("check", new("docs"), WRITER, &[]),
-        "docs is a name the catalog gives to something else",
-    );
+    let idle = ledger.file("idle.yaml", "version: 1\n");
+    for (name, reason) in [
+        ("docs", "docs is a name the catalog gives to something else"),
+        (
+            "Public",
+            "Public differs only in case or punctuation from public",
+        ),
+        (
+            "customer_data",
+            "from customer-data, which the catalog names",
+        ),
+        (
+            "customerdata",
+            "from customer-data, which the catalog names",
+        ),
+        ("a b", "invalid node name"),
+    ] {
+        for policy in [WRITER, &idle] {
+            refused(&ledger.decide("check", new(name), policy, &[]), reason);
+        }
+    }
     let alone = Command::new(installed())
         .args([
             "check",
@@ -340,7 +357,7 @@ fn release_rule_applies_offline() {
     let ledger = scratch.ledger();
     let endpoint = "    endpoint: https://collector.public.test:443";
     let serving = format!("{endpoint}\n    releases: https://releases.internal.test");
-    let listed = include_str!("../../examples/release/piecemeal.yaml").replace(endpoint, &serving);
+    let listed = include_str!("../../examples/piecemeal.yaml").replace(endpoint, &serving);
     let catalog = scratch.file("piecemeal.yaml");
     fs::write(&catalog, listed).unwrap();
     let policy = |name: &str, hosts: &[&str]| {

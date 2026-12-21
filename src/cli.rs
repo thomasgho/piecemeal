@@ -1,20 +1,20 @@
 mod args;
 mod decide;
-mod export;
 mod inspect;
 mod prune;
 mod rebase;
+mod release;
 mod report;
 mod serve;
 mod state;
 
-use args::{Cli, Command, Example, ExportCommand};
+use args::{Cli, Command};
 use clap::Parser;
 use piecemeal::catalog::Catalog;
 use piecemeal::error::{self, Error, Result};
-use piecemeal::ledger::{self, History, LedgerFile};
+use piecemeal::ledger::{self, LedgerFile, Verified};
 use piecemeal::openshell::Mode;
-use piecemeal::{Kernel, Outcome, PROTOCOL};
+use piecemeal::{Kernel, PROTOCOL};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
@@ -22,13 +22,13 @@ use std::process::ExitCode;
 
 pub fn run() -> Result<ExitCode> {
     match Cli::parse().command {
-        Command::Init { example } => init(example),
+        Command::Init => init(),
         Command::Doctor => doctor(),
         Command::Check {
             input,
             ledger,
             json,
-        } => decide::check(&input.input(), ledger.file(), json),
+        } => decide::check(input.input(), ledger.file().as_ref(), json),
         Command::Record {
             input,
             ledger,
@@ -40,7 +40,7 @@ pub fn run() -> Result<ExitCode> {
                 path: ledger,
                 expected_head,
             };
-            decide::record(&input.input(), ledger, create, json)
+            decide::record(input.input(), &ledger, create, json)
         }
         Command::Status { ledger, json } => inspect::status(&ledger.file(), json),
         Command::Explain {
@@ -48,13 +48,6 @@ pub fn run() -> Result<ExitCode> {
             ledger,
             json,
         } => inspect::explain(revision as usize, &ledger.file(), json),
-        Command::Audit(args::AuditCommand::Save { ledger, out }) => {
-            inspect::save(&ledger.file(), &out)
-        }
-        Command::Audit(args::AuditCommand::Verify {
-            file,
-            expected_head,
-        }) => inspect::verify(&file, &expected_head),
         Command::Rebase {
             ledger,
             state,
@@ -89,23 +82,13 @@ pub fn run() -> Result<ExitCode> {
         }
         Command::GatewayConfig { state, enforce } => serve::gateway_config(&state, mode(enforce)),
         Command::Prune { served, gateway } => prune::prune(&served, &gateway),
-        Command::Export(ExportCommand::Prepare {
-            store,
-            from,
-            at,
-            path,
-            served,
-        }) => export::prepare(&served, &store, &from, &at, &path),
-        Command::Export(ExportCommand::Inspect { export, state }) => {
-            export::inspect(&state, &export)
-        }
-        Command::Export(ExportCommand::Release {
-            export,
+        Command::Release {
+            file,
             digest,
             to,
             reason,
             served,
-        }) => export::release(&served, &export, &digest, &to, &reason),
+        } => release::release(&served, &file, digest.as_deref(), &to, &reason),
     }
 }
 
@@ -132,7 +115,7 @@ fn read_catalog(path: &Path) -> Result<Catalog> {
     in_file(path, opened.and_then(Catalog::read))
 }
 
-fn read_verified(ledger: &LedgerFile) -> Result<(History, Outcome)> {
+fn read_verified(ledger: &LedgerFile) -> Result<Verified> {
     let read = ledger::read_verified(&Kernel::bundled()?, ledger);
     in_file(&ledger.path, read)
 }
@@ -155,25 +138,12 @@ fn doctor() -> Result<ExitCode> {
     }
 }
 
-fn init(example: Option<Example>) -> Result<ExitCode> {
-    let files: &[(&str, &str)] = match example {
-        None => &[("plan.yaml", include_str!("../examples/starter.yaml"))],
-        Some(Example::Release) => &[
-            ("plan.yaml", include_str!("../examples/release/plan.yaml")),
-            (
-                "piecemeal.yaml",
-                include_str!("../examples/release/piecemeal.yaml"),
-            ),
-            (
-                "writer.yaml",
-                include_str!("../examples/release/writer.yaml"),
-            ),
-            (
-                "publisher.yaml",
-                include_str!("../examples/release/publisher.yaml"),
-            ),
-        ],
-    };
+fn init() -> Result<ExitCode> {
+    let files = [
+        ("piecemeal.yaml", include_str!("../examples/piecemeal.yaml")),
+        ("writer.yaml", include_str!("../examples/writer.yaml")),
+        ("publisher.yaml", include_str!("../examples/publisher.yaml")),
+    ];
     let exists = |name: &str| Path::new(name).symlink_metadata().is_ok();
     if let Some((name, _)) = files.iter().find(|(name, _)| exists(name)) {
         return error::invalid(format!("{name} already exists"));
@@ -186,13 +156,10 @@ fn init(example: Option<Example>) -> Result<ExitCode> {
                 .map_err(Error::invalid),
         )?;
     }
-    let names: Vec<_> = files.iter().map(|(name, _)| *name).collect();
-    let mut message = format!("Created {}. Run piecemeal check.", names.join(", "));
-    if example.is_some() {
-        message += "\nThe last step of the plan is refused, as it would publish a secret (exit 1).\n\
-                    The same with OpenShell policies, recorded in a ledger:\n  \
-                    piecemeal record --ledger try.sqlite --create --new-sandbox writer --policy writer.yaml\n  \
-                    piecemeal check --ledger try.sqlite --new-sandbox publisher --policy publisher.yaml";
-    }
-    print(message)
+    print(
+        "Created piecemeal.yaml, which says what each place is, and two sandbox policies.\n\
+         Neither leaks alone. After the first, the second is refused (exit 1):\n  \
+         piecemeal record --ledger try.sqlite --create --new-sandbox writer --policy writer.yaml\n  \
+         piecemeal check --ledger try.sqlite --new-sandbox publisher --policy publisher.yaml",
+    )
 }
