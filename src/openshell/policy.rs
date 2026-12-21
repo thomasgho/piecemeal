@@ -1,5 +1,3 @@
-//! OpenShell's policy files, as `openshell policy set --policy FILE` takes them.
-
 use crate::error::{self, Result};
 use crate::yaml;
 use serde::Deserialize;
@@ -9,29 +7,20 @@ use std::io::Read;
 
 const MAX_INPUT: usize = 4 * 1024 * 1024;
 
-/// What a policy lets a sandbox reach.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     pub(super) endpoints: Vec<Endpoint>,
-    /// The providers that are attached with the policy, by `WORKSPACE/NAME`. They add
-    /// endpoints of their own.
     pub(super) providers: Vec<String>,
-    /// Why the policy may reach more than its endpoints, if it may.
     pub(super) unknown_reach: Option<String>,
 }
 
-/// A host and its ports, as a policy names them.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Endpoint {
     pub(crate) host: String,
-    /// Sorted, each once, and none of them 0.
     pub(crate) ports: Vec<u16>,
-    /// Whether `allowed_ips` is set, which lets the name resolve to private addresses.
     pub(crate) sets_allowed_ips: bool,
 }
 
-/// The fields are those of OpenShell v0.1.12, and any other is an error. Of a field that is
-/// not used here only the name is checked.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PolicyFile {
@@ -57,7 +46,6 @@ struct Rule {
     endpoints: Vec<EndpointEntry>,
     #[serde(default, rename = "name")]
     _name: IgnoredAny,
-    // A rule applies only to these programs. It is counted for the whole sandbox.
     #[serde(default, rename = "binaries")]
     _binaries: IgnoredAny,
 }
@@ -75,8 +63,7 @@ struct EndpointEntry {
     other: BTreeMap<String, IgnoredAny>,
 }
 
-/// Fields that limit what may be sent to an endpoint. That is not relied on: an endpoint
-/// counts as if everything could be sent and received.
+/// Accepted but not relied on.
 const LIMITING_FIELDS: [&str; 20] = [
     "path",
     "protocol",
@@ -102,17 +89,18 @@ const LIMITING_FIELDS: [&str; 20] = [
 
 impl EndpointEntry {
     fn endpoint(self) -> Result<Endpoint> {
-        let is_unknown = |name: &&String| !LIMITING_FIELDS.contains(&name.as_str());
-        if let Some(name) = self.other.keys().find(is_unknown) {
+        if let Some(name) = self
+            .other
+            .keys()
+            .find(|name| !LIMITING_FIELDS.contains(&name.as_str()))
+        {
             return error::invalid(format!("an endpoint has the unknown field {name}"));
         }
-        // OpenShell reads only `ports` if both are set. Both are counted here.
         let ports = self.port.into_iter().chain(self.ports);
         Endpoint::new(self.host, ports, !self.allowed_ips.is_empty())
     }
 }
 
-/// No host name is longer.
 const MAX_HOST_LENGTH: usize = 253;
 
 impl Endpoint {
@@ -127,13 +115,14 @@ impl Endpoint {
         let mut ports: Vec<u16> = ports.filter(|port| *port != 0).collect();
         ports.sort();
         ports.dedup();
-        match ports.is_empty() {
-            true => error::invalid(format!("the endpoint for {host:?} names no port")),
-            false => Ok(Self {
+        if ports.is_empty() {
+            error::invalid(format!("the endpoint for {host:?} names no port"))
+        } else {
+            Ok(Self {
                 host,
                 ports,
                 sets_allowed_ips,
-            }),
+            })
         }
     }
 }
@@ -147,7 +136,6 @@ impl Policy {
         }
     }
 
-    /// Whether the policy reaches nothing, under any catalog.
     pub fn is_empty(&self) -> bool {
         self.endpoints.is_empty() && self.unknown_reach.is_none()
     }
@@ -161,9 +149,12 @@ impl Policy {
             return error::invalid("endpoint_settings belongs in a middleware file");
         }
         let rules = file.network_policies.into_values();
-        let endpoints = rules.flat_map(|rule| rule.endpoints);
-        let endpoints = endpoints.map(EndpointEntry::endpoint);
-        let mut policy = Self::from_endpoints(endpoints.collect::<Result<_>>()?);
+        let mut policy = Self::from_endpoints(
+            rules
+                .flat_map(|rule| rule.endpoints)
+                .map(EndpointEntry::endpoint)
+                .collect::<Result<_>>()?,
+        );
         if !file.network_middlewares.is_empty() {
             let reason = "network_middlewares can pass traffic on, and are not modelled";
             policy.unknown_reach = Some(reason.to_string());

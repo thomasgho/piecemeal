@@ -1,5 +1,3 @@
-//! The command line. Each command reads files, calls the library and prints the result.
-
 mod args;
 mod decide;
 mod export;
@@ -22,8 +20,6 @@ use std::io::{self, Write};
 use std::path::Path;
 use std::process::ExitCode;
 
-/// Runs the command in the process's arguments. If they are wrong, or ask for help, this
-/// prints a message and ends the process.
 pub fn run() -> Result<ExitCode> {
     match Cli::parse().command {
         Command::Init { example } => init(example),
@@ -85,9 +81,10 @@ pub fn run() -> Result<ExitCode> {
         } => {
             let options = serve::Options {
                 create,
-                mode: match enforce {
-                    true => Mode::Enforcing,
-                    false => Mode::Advisory,
+                mode: if enforce {
+                    Mode::Enforcing
+                } else {
+                    Mode::Advisory
                 },
                 expected_head: expected_head.as_deref(),
                 trace: trace.as_deref(),
@@ -121,7 +118,6 @@ fn print(text: impl AsRef<str>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-/// Adds the file an error is about to its message.
 fn in_file<T>(path: &Path, result: Result<T>) -> Result<T> {
     result.map_err(|error| error.context(path.display()))
 }
@@ -140,9 +136,10 @@ fn doctor() -> Result<ExitCode> {
     let kernel = Kernel::bundled()?;
     match kernel.self_test() {
         Ok(path) => {
-            let note = match Kernel::has_pinned_digest() {
-                true => "",
-                false => "\nThis build did not record which kernel it belongs to.",
+            let note = if Kernel::has_pinned_digest() {
+                ""
+            } else {
+                "\nThis build did not record which kernel it belongs to."
             };
             print(format!("Kernel OK  {PROTOCOL}  {}{note}", path.display()))
         }
@@ -177,9 +174,12 @@ fn init(example: Option<Example>) -> Result<ExitCode> {
         return error::invalid(format!("{name} already exists"));
     }
     for (name, contents) in files {
-        let written =
-            File::create_new(name).and_then(|mut file| file.write_all(contents.as_bytes()));
-        in_file(Path::new(name), written.map_err(Error::invalid))?;
+        in_file(
+            Path::new(name),
+            File::create_new(name)
+                .and_then(|mut file| file.write_all(contents.as_bytes()))
+                .map_err(Error::invalid),
+        )?;
     }
     let names: Vec<_> = files.iter().map(|(name, _)| *name).collect();
     let mut message = format!("Created {}. Run piecemeal check.", names.join(", "));

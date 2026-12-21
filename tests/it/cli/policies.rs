@@ -1,5 +1,3 @@
-//! Policy files given to `check` and `record`.
-
 use crate::support::command::{installed, on_ledger, refused, report, status};
 use crate::support::gateway;
 use crate::support::{CATALOG, PLAN, Scratch};
@@ -10,8 +8,6 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-/// A ledger that a writer was recorded to and a publisher refused by, and how to ask more
-/// of it with the policies of the example.
 struct Recorded {
     scratch: Scratch,
 }
@@ -65,7 +61,6 @@ fn known(name: &str) -> [&str; 2] {
     ["--sandbox", name]
 }
 
-/// The catalog of the example with the store trusted instead.
 fn trusting(ledger: &Recorded) -> String {
     let listed = CATALOG;
     let trusting = listed
@@ -99,14 +94,12 @@ fn a_policy_is_decided_against_what_earlier_policies_were_granted() {
         report(&widened)["steps"][0]["route"],
         json!(["customer-data", "writer", "release-collector"])
     );
-    // Each time the command is asked it records its answer. A check records none.
     assert_eq!(status(&ledger.ledger())["revision"], 3);
 }
 
 #[test]
 fn a_sandbox_goes_by_the_name_it_was_recorded_under() {
     let ledger = Recorded::new();
-    // A sandbox is the node it was when first approved. One that was rejected never began.
     refused(
         &ledger.decide("check", known("writr"), PUBLISHER, &[]),
         "writr is not in the ledger, so it is new",
@@ -145,7 +138,6 @@ fn a_sandbox_goes_by_the_name_it_was_recorded_under() {
 #[test]
 fn a_ledger_keeps_to_the_catalog_it_was_started_with() {
     let ledger = Recorded::new();
-    // What a destination is must not change under a history that was decided with it.
     let trusting = trusting(&ledger);
     refused(
         &ledger.decide(
@@ -262,7 +254,6 @@ fn a_command_decides_a_ledger_again_under_another_catalog() {
     let ledger = Recorded::new();
     let plain = ledger.scratch.file("plain.sqlite");
     on_ledger(&["record", "-", "--create"], &plain, PLAN);
-    // The history can be decided again under another catalog, into a ledger of its own.
     let rebased = ledger.scratch.file("rebased.sqlite");
     let rebase = |ledger: &Path, catalog: &str, out: &Path| {
         let out = out.to_str().unwrap();
@@ -276,7 +267,6 @@ fn a_command_decides_a_ledger_again_under_another_catalog() {
         said.contains("1 that were rejected never took effect"),
         "{said}"
     );
-    // The second says which ledger it was made from.
     assert_eq!(status(&rebased)["revision"], 2);
     refused(
         &rebase(&ledger.ledger(), LISTED, &rebased),
@@ -289,8 +279,6 @@ fn a_command_decides_a_ledger_again_under_another_catalog() {
     assert!(!ledger.scratch.file("never.sqlite").exists());
 }
 
-/// The command holds a sandbox to what a ledger says of it as an interceptor would: with
-/// all it was ever given, and for the sandbox its name stands for now.
 #[test]
 fn a_policy_is_checked_against_a_served_ledger_by_the_gateway_s_names() {
     let scratch = Scratch::new("served");
@@ -323,7 +311,6 @@ fn a_policy_is_checked_against_a_served_ledger_by_the_gateway_s_names() {
     assert_eq!(widened.status.code(), Some(1));
 }
 
-/// An approval says what it rests on.
 #[test]
 fn an_approval_names_the_hosts_the_catalog_does_not_list() {
     let ledger = Recorded::new();
@@ -359,7 +346,8 @@ fn a_policy_is_checked_as_an_interceptor_would_decide_it() {
     fs::write(&catalog, listed).unwrap();
     let policy = |name: &str, hosts: &[&str]| {
         let path = scratch.file(name);
-        let endpoints: Vec<_> = (hosts.iter())
+        let endpoints: Vec<_> = hosts
+            .iter()
             .map(|host| format!("{{host: {host}, port: 443}}"))
             .collect();
         let rules = format!(

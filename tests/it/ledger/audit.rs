@@ -1,5 +1,3 @@
-//! A history that was exported, checked without its ledger.
-
 use super::chain;
 use crate::support::command::{on_ledger, refused, status};
 use crate::support::{CATALOG, PLAN, Scratch, catalog};
@@ -74,8 +72,6 @@ fn an_exported_history_verifies_only_against_its_own_head() {
     refused(&replay(&altered, &head), "expected");
 }
 
-/// An exported history says which catalog it was decided with and what each entry was
-/// decided from, and neither can be changed.
 #[test]
 fn a_history_is_chained_to_its_catalog_and_its_policies() {
     let scratch = Scratch::new("chained");

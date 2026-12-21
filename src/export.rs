@@ -1,7 +1,3 @@
-//! Exports: selected files of a store at one commit, copied where nothing changes them,
-//! with a manifest that says exactly which bytes they are. A person reviews an export and
-//! approves it by the manifest's digest, so what is released is what was looked at.
-
 use crate::error::{self, Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -23,19 +19,13 @@ pub struct File {
     pub sha256: String,
 }
 
-/// What an export holds. History, symbolic links, submodules and file modes are left out:
-/// none of them was reviewed.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     version: u32,
-    /// The store the files were taken from, by its name in the catalog.
     pub store: String,
-    /// Where the store's repository was read from.
     pub repository: String,
-    /// The commit, by its full object id.
     pub commit: String,
-    /// The files, in the order of their paths.
     pub files: Vec<File>,
 }
 
@@ -48,24 +38,21 @@ impl Manifest {
         serde_json::to_string(self).expect("a manifest is plain data")
     }
 
-    /// Identifies the export's bytes: the store, the commit, and every file's path, size
-    /// and content.
     pub fn digest(&self) -> String {
         format!("sha256:{}", sha256(self.text().as_bytes()))
     }
 
-    /// The export's name, which follows from its digest.
     pub fn id(&self) -> String {
         format!("exp_{:.12}", sha256(self.text().as_bytes()))
     }
 }
 
-/// Runs git with only the configuration of the repository, without the settings of the user,
-/// and without asking the user anything.
 fn git(args: &[&OsStr]) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
-    let inherited = std::env::vars_os().map(|(name, _)| name);
-    for name in inherited.filter(|name| name.as_encoded_bytes().starts_with(b"GIT_")) {
+    for name in std::env::vars_os()
+        .map(|(name, _)| name)
+        .filter(|name| name.as_encoded_bytes().starts_with(b"GIT_"))
+    {
         command.env_remove(name);
     }
     let ran = command
@@ -76,9 +63,10 @@ fn git(args: &[&OsStr]) -> Result<Vec<u8>> {
         .stdin(Stdio::null())
         .output()
         .map_err(|error| Error::invalid(format!("git could not be run: {error}")))?;
-    match ran.status.success() {
-        true => Ok(ran.stdout),
-        false => error::invalid(String::from_utf8_lossy(&ran.stderr).trim().to_string()),
+    if ran.status.success() {
+        Ok(ran.stdout)
+    } else {
+        error::invalid(String::from_utf8_lossy(&ran.stderr).trim().to_string())
     }
 }
 
@@ -88,18 +76,19 @@ fn git_in(repository: &Path, args: &[&str]) -> Result<Vec<u8>> {
     git(&git_dir.into_iter().chain(args).collect::<Vec<_>>())
 }
 
-/// The path, if it is relative and does not lead out of its directory.
 fn relative_path(path: &str) -> Result<&Path> {
     let given = Path::new(path);
-    let named = |part: Component| matches!(part, Component::Normal(_));
-    match !path.is_empty() && given.components().all(named) {
-        true => Ok(given),
-        false => error::invalid(format!("{path} is not a path inside the repository")),
+    if !path.is_empty()
+        && given
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        Ok(given)
+    } else {
+        error::invalid(format!("{path} is not a path inside the repository"))
     }
 }
 
-/// Reads one file of a commit. Only a regular file is taken: a symbolic link or a
-/// submodule names bytes that are somewhere else.
 fn read_committed_file(repository: &Path, commit: &str, path: &str) -> Result<Vec<u8>> {
     relative_path(path)?;
     let listed = git_in(repository, &["ls-tree", "-z", commit, "--", path])?;
@@ -123,7 +112,6 @@ fn is_object_id(text: &str) -> bool {
     hex && [40, 64].contains(&text.len())
 }
 
-/// Writes a file whole or not at all, replacing one that is there.
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
     let write = || {
@@ -139,8 +127,6 @@ fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     write().map_err(|error: io::Error| Error::ledger(error).context(path.display()))
 }
 
-/// Copies the files of a commit into a new export under `exports` and writes its
-/// manifest. An export that is there already is checked and left as it is.
 pub fn prepare(
     exports: &Path,
     store: &str,
@@ -156,8 +142,6 @@ pub fn prepare(
     }
     let failed = |error: io::Error| Error::ledger(format!("{}: {error}", exports.display()));
     fs::create_dir_all(exports).map_err(failed)?;
-    // The repository is copied first, so that what is read is one state of it. The copy is
-    // made as from another machine, which has git check every object against its name.
     let copy = tempfile::tempdir_in(exports).map_err(failed)?;
     let cloning = [
         "clone",
@@ -175,15 +159,16 @@ pub fn prepare(
     let directory = exports.join(manifest.id());
     if directory.join(MANIFEST).exists() {
         let there = inspect(exports, &manifest.id())?;
-        return match there == manifest {
-            true => Ok(manifest),
-            false => error::ledger(format!("another export is already named {}", there.id())),
+        return if there == manifest {
+            Ok(manifest)
+        } else {
+            error::ledger(format!("another export is already named {}", there.id()))
         };
     }
-    // The manifest comes last. Without one there is no export yet.
     for (file, content) in manifest.files.iter().zip(&contents) {
         write_atomically(&directory.join(FILES).join(&file.path), content)?;
     }
+    // Last, so that an interrupted export has no manifest.
     write_atomically(&directory.join(MANIFEST), manifest.text().as_bytes())?;
     Ok(manifest)
 }
@@ -224,12 +209,10 @@ fn read_files(
     Ok((manifest, contents))
 }
 
-/// Where an export's file is kept.
 fn path_of(exports: &Path, id: &str, file: &File) -> PathBuf {
     exports.join(id).join(FILES).join(&file.path)
 }
 
-/// Reads an export's file, which must still be what the manifest says.
 fn read_unchanged(exports: &Path, id: &str, listed: &File) -> Result<Vec<u8>> {
     relative_path(&listed.path)?;
     let content = fs::read(path_of(exports, id, listed)).map_err(Error::ledger)?;
@@ -242,8 +225,6 @@ fn read_unchanged(exports: &Path, id: &str, listed: &File) -> Result<Vec<u8>> {
     Ok(content)
 }
 
-/// Reads an export's manifest and checks that it is the export of that name and that
-/// every file is still what the manifest says.
 pub fn inspect(exports: &Path, id: &str) -> Result<Manifest> {
     let named = id.strip_prefix("exp_").is_some_and(is_alphanumeric);
     if !named {
@@ -268,9 +249,6 @@ fn is_alphanumeric(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|c| c.is_ascii_alphanumeric())
 }
 
-/// Fails if files could not be put in the directory that serves a sink, before a release is
-/// recorded: one that is a link leads out of its sink's place, and one on another file system
-/// than the directory it is in cannot be changed in one step.
 pub fn check_served(directory: &Path) -> Result<()> {
     let found = match fs::symlink_metadata(directory) {
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
@@ -280,19 +258,15 @@ pub fn check_served(directory: &Path) -> Result<()> {
         return error::invalid("this is not a directory. Remove it, and releases are put in one");
     }
     let beside = fs::metadata(directory.parent().unwrap_or(directory)).map_err(Error::ledger)?;
-    match beside.dev() == found.dev() {
-        true => Ok(()),
-        false => error::invalid(
+    if beside.dev() == found.dev() {
+        Ok(())
+    } else {
+        error::invalid(
             "this is on another file system than the directory it is in. Mount that one instead",
-        ),
+        )
     }
 }
 
-/// Puts the files of a reviewed export in the directory that serves a sink, under the export's
-/// id. Whatever is there under that id is replaced, so that nothing else is served.
-///
-/// The files are checked and laid out beside the served directory first. If this is cut short
-/// the old files are served, or none, until it runs again.
 pub fn publish(exports: &Path, id: &str, digest: &str, served: &Path) -> Result<()> {
     let manifest = inspect(exports, id)?;
     if manifest.digest() != digest {
@@ -302,7 +276,6 @@ pub fn publish(exports: &Path, id: &str, digest: &str, served: &Path) -> Result<
     let failed = |error: io::Error| Error::ledger(error).context(directory.display());
     fs::create_dir_all(served).map_err(failed)?;
     let beside = served.parent().unwrap_or(served);
-    // Removed with everything in it at the end.
     let staging = tempfile::tempdir_in(beside).map_err(failed)?;
     let (new, old) = (staging.path().join("new"), staging.path().join("old"));
     for file in &manifest.files {
@@ -345,7 +318,6 @@ mod tests {
         String::from_utf8(ran.stdout).unwrap().trim().to_string()
     }
 
-    /// A repository with a note, a secret, a link to the secret and a second commit.
     fn repository() -> (TempDir, String) {
         let scratch = tempfile::tempdir().unwrap();
         let work = scratch.path().join("work");
@@ -374,10 +346,8 @@ mod tests {
         assert!(id.starts_with("exp_") && id.len() == 16);
         assert_eq!(manifest.files[0].size, 14);
         let kept = exports.join(&id).join("files/docs/notes.md");
-        // The file is the one of that commit, not of the branch.
         assert_eq!(fs::read_to_string(&kept).unwrap(), "release notes\n");
         assert_eq!(inspect(&exports, &id).unwrap(), manifest);
-        // Preparing it again gives the same export, and another file another one.
         assert_eq!(
             prepare(&exports, "docs", work, &commit, &paths).unwrap(),
             manifest
@@ -394,7 +364,6 @@ mod tests {
         publish(&exports, &id, &digest, &released).unwrap();
         let served = released.join(&id).join("docs/notes.md");
         assert_eq!(fs::read_to_string(&served).unwrap(), "release notes\n");
-        // What is there already, such as half of a file, does not stay.
         fs::remove_file(&served).unwrap();
         fs::write(&served, "rel").unwrap();
         fs::write(released.join(&id).join("more.txt"), "canary\n").unwrap();
@@ -403,7 +372,6 @@ mod tests {
         for place in [served.parent().unwrap(), &released.join(&id), &released] {
             assert_eq!(fs::read_dir(place).unwrap().count(), 1);
         }
-        // A link serves what is somewhere else, whatever it leads to now.
         let outside = scratch.join("outside");
         fs::rename(served.parent().unwrap(), &outside).unwrap();
         std::os::unix::fs::symlink(&outside, served.parent().unwrap()).unwrap();
@@ -411,13 +379,11 @@ mod tests {
         let parent = fs::symlink_metadata(served.parent().unwrap()).unwrap();
         assert!(parent.is_dir() && fs::read_dir(&released).unwrap().count() == 1);
         assert_eq!(fs::read_dir(released.join(&id)).unwrap().count(), 1);
-        // So does a link in the place of the file, though the bytes are right.
         fs::copy(&served, scratch.join("same.md")).unwrap();
         fs::remove_file(&served).unwrap();
         std::os::unix::fs::symlink(scratch.join("same.md"), &served).unwrap();
         publish(&exports, &id, &digest, &released).unwrap();
         assert!(fs::symlink_metadata(&served).unwrap().is_file());
-        // So does one in the place of the whole export, or a file there.
         let directory = released.join(&id);
         fs::rename(&directory, scratch.join("elsewhere")).unwrap();
         std::os::unix::fs::symlink(scratch.join("elsewhere"), &directory).unwrap();
@@ -427,7 +393,6 @@ mod tests {
         fs::write(&directory, "canary\n").unwrap();
         publish(&exports, &id, &digest, &released).unwrap();
         assert_eq!(fs::read_to_string(&served).unwrap(), "release notes\n");
-        // Nothing is left beside what is served.
         let mut left: Vec<_> = fs::read_dir(scratch)
             .unwrap()
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
@@ -442,7 +407,6 @@ mod tests {
             "work",
         ];
         assert_eq!(left, expected);
-        // Nothing is left beside the exports, and the manifest of one is not another's.
         assert_eq!(fs::read_dir(&exports).unwrap().count(), 2);
         let kept_manifest = exports.join(&id).join("manifest.json");
         let own = fs::read(&kept_manifest).unwrap();
@@ -459,7 +423,6 @@ mod tests {
         );
         fs::remove_file(&kept_manifest).unwrap();
         fs::write(&kept_manifest, own).unwrap();
-        // An export that was cut short has no manifest, and is prepared again.
         fs::remove_file(exports.join(&id).join("manifest.json")).unwrap();
         fs::remove_file(&kept).unwrap();
         assert!(inspect(&exports, &id).is_err());
@@ -485,7 +448,6 @@ mod tests {
         assert!(inspect(&exports, "exp_000000000000").is_err());
         assert!(inspect(&exports, "../exports").is_err());
 
-        // A file that was changed since is not the one that was exported.
         let mut open = fs::metadata(&kept).unwrap().permissions();
         std::os::unix::fs::PermissionsExt::set_mode(&mut open, 0o644);
         fs::set_permissions(&kept, open).unwrap();

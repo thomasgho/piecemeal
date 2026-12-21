@@ -1,5 +1,3 @@
-//! Preparing an export, looking at it, and releasing it for one sink.
-
 use super::args::ServedArgs;
 use super::state::StateDirectory;
 use super::{in_file, print, read_catalog};
@@ -54,7 +52,6 @@ pub(super) fn release(
     let _lock = state.lock_for_release()?;
     let exports = state.exports();
     let manifest = export::inspect(&exports, id)?;
-    // Whoever reviewed the export gives the digest, so that nothing else is released.
     if manifest.digest() != digest {
         return error::invalid(format!("{digest} is not the digest of {id}"));
     }
@@ -86,13 +83,16 @@ pub(super) fn release(
 }
 
 fn describe(manifest: &Manifest) -> String {
-    let file = |file: &export::File| {
-        format!(
-            "  {}  {} bytes  sha256:{}",
-            file.path, file.size, file.sha256
-        )
-    };
-    let files: Vec<String> = manifest.files.iter().map(file).collect();
+    let files: Vec<String> = manifest
+        .files
+        .iter()
+        .map(|file| {
+            format!(
+                "  {}  {} bytes  sha256:{}",
+                file.path, file.size, file.sha256
+            )
+        })
+        .collect();
     format!(
         "Export   {}\nStore    {}\nFrom     {} at {}\nFiles\n{}\nDigest   {}",
         manifest.id(),
@@ -104,22 +104,21 @@ fn describe(manifest: &Manifest) -> String {
     )
 }
 
-/// The user's name and id, for the ledger.
 pub(super) fn user() -> Result<(String, u32)> {
     let process = fs::metadata("/proc/self").map_err(Error::invalid)?;
     let name = std::env::var("USER").unwrap_or_else(|_| "unnamed".into());
     Ok((format!("{name} (uid {})", process.uid()), process.uid()))
 }
 
-/// Fails unless the user owns the state directory. They could change the catalog as well.
 fn owner(state: &Path) -> Result<String> {
     let owner = in_file(state, fs::metadata(state).map_err(Error::invalid))?.uid();
     let (name, uid) = user()?;
-    match uid == owner {
-        true => Ok(name),
-        false => in_file(
+    if uid == owner {
+        Ok(name)
+    } else {
+        in_file(
             state,
             error::invalid("only the owner of the state may release"),
-        ),
+        )
     }
 }

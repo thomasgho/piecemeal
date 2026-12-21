@@ -19,18 +19,19 @@ pub(super) struct Options<'a> {
 pub(super) fn serve(served: &ServedArgs, options: &Options) -> Result<ExitCode> {
     in_file(&served.state, check_history(&served.state, options.create))?;
     let catalog = read_catalog(&served.catalog)?;
-    // A kernel that does not work is noticed now and not at the gateway's first operation.
     let kernel = Kernel::bundled()?;
     kernel.self_test()?;
-    let state = match options.create {
-        true => StateDirectory::create(&served.state)?,
-        false => StateDirectory::open(&served.state)?,
+    let state = if options.create {
+        StateDirectory::create(&served.state)?
+    } else {
+        StateDirectory::open(&served.state)?
     };
     let _lock = state.lock_for_serving()?;
     let (ledger, socket) = (state.ledger(), state.socket());
-    let adapter = match options.create {
-        true => Adapter::start(kernel, catalog, ledger.clone(), options.mode),
-        false => Adapter::open(kernel, catalog, ledger.clone()),
+    let adapter = if options.create {
+        Adapter::start(kernel, catalog, ledger.clone(), options.mode)
+    } else {
+        Adapter::open(kernel, catalog, ledger.clone())
     };
     let adapter = in_file(state.path(), adapter)?;
     in_file(state.path(), check_mode(adapter.mode(), options.mode))?;
@@ -65,18 +66,14 @@ pub(super) fn serve(served: &ServedArgs, options: &Options) -> Result<ExitCode> 
     let trace = options.trace.map(open_trace).transpose()?;
     let interceptor = Interceptor::new(adapter, trace);
     let stopped = openshell::serve(interceptor, &socket, || _ = print(banner))?;
-    // With --expected-head this shows at the next start that the ledger is still the same.
     print(format!(
         "Stopped at revision {} · head {}",
         stopped.revision, stopped.head
     ))
 }
 
-/// What a fleet could have learned cannot be found out again. So a ledger that is missing is
-/// an error, and does not pass for that of a new fleet.
 fn check_history(state: &Path, create: bool) -> Result<()> {
     let ledger = StateDirectory::ledger_in(state);
-    // An empty file is left if a ledger was being created and the process was killed.
     let exists = fs::metadata(ledger).is_ok_and(|file| file.len() > 0);
     match (exists, create) {
         (false, false) => error::invalid(
@@ -105,13 +102,24 @@ fn check_mode(started_in: Mode, requested: Mode) -> Result<()> {
     }
 }
 
-/// A trace holds every policy the gateway was given, so only its owner may read it.
 fn open_trace(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
-    let opened = options.append(true).create(true).mode(0o600).open(path);
-    let file = in_file(path, opened.map_err(Error::invalid))?;
-    let mode = file.metadata().map(|found| found.permissions().mode());
-    match in_file(path, mode.map_err(Error::invalid))? & 0o077 {
+    let file = in_file(
+        path,
+        options
+            .append(true)
+            .create(true)
+            .mode(0o600)
+            .open(path)
+            .map_err(Error::invalid),
+    )?;
+    match in_file(
+        path,
+        file.metadata()
+            .map(|found| found.permissions().mode())
+            .map_err(Error::invalid),
+    )? & 0o077
+    {
         0 => Ok(file),
         _ => in_file(
             path,

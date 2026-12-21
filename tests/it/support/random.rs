@@ -1,5 +1,3 @@
-//! A small generator, so that a failure can be reproduced from its seed.
-
 pub struct Random(u64);
 
 impl Random {

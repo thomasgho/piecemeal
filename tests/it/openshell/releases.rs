@@ -1,5 +1,3 @@
-//! What was released for one sink, and who reads it.
-
 use crate::support;
 use crate::support::gateway::{self, create, created, policy, update, with_catalog};
 use crate::support::{CATALOG, COLLECTOR, CUSTOMERS, DOCS, kernel, scratch_ledger, verified};
@@ -11,8 +9,6 @@ use piecemeal::openshell::{self};
 use serde_json::json;
 use std::thread;
 
-/// What was released for a sink is read by a publisher that has nothing else. It is held
-/// to that for as long as it lives, and a release is recorded once.
 #[test]
 fn a_reader_of_what_was_released_is_held_to_its_sink_for_good() {
     const RELEASES: &str = "releases.internal.test";
@@ -37,12 +33,11 @@ fn a_reader_of_what_was_released_is_held_to_its_sink_for_good() {
             assert!(
                 reason.contains("may send to release-collector only"),
                 "{reason}"
-            )
+            );
         }
         other => panic!("{other:?}"),
     };
 
-    // The docs hold the secret, and a publisher that reads them is refused the collector.
     assert!(matches!(
         create("writer", &[CUSTOMERS, DOCS]),
         Ruling::Approved { .. }
@@ -51,7 +46,6 @@ fn a_reader_of_what_was_released_is_held_to_its_sink_for_good() {
         create("leaky", &[DOCS, COLLECTOR]),
         Ruling::Rejected { .. }
     ));
-    // One that reads what was released is not: nobody wrote the secret there.
     assert!(matches!(
         create("publisher", &[RELEASES, COLLECTOR]),
         Ruling::Approved { .. }
@@ -59,17 +53,14 @@ fn a_reader_of_what_was_released_is_held_to_its_sink_for_good() {
     adapter
         .observe("CreateSandbox", &created("publisher", "id-1"))
         .unwrap();
-    // It may never reach the store as well, at its creation or later.
     beyond(create("both", &[RELEASES, COLLECTOR, DOCS]));
     beyond(whole("publisher", &[RELEASES, COLLECTOR, DOCS]));
     beyond(whole("publisher", &[DOCS]));
-    // A sandbox that has a store may not be given what was released either.
     assert!(matches!(create("reader", &[DOCS]), Ruling::Approved { .. }));
     adapter
         .observe("CreateSandbox", &created("reader", "id-2"))
         .unwrap();
     beyond(whole("reader", &[RELEASES]));
-    // A reader of the secret that reads it too is the kernel's to refuse.
     let secret = create("insider", &[CUSTOMERS, RELEASES, COLLECTOR]);
     let route = ["customer-data", "default/insider", "release-collector"];
     assert!(matches!(secret, Ruling::Rejected { route: found, .. } if found == route));
@@ -105,8 +96,6 @@ fn a_reader_of_what_was_released_is_held_to_its_sink_for_good() {
          reviewed release notes"
     );
 
-    // The release is decided again with the rest, and not under a catalog that serves no
-    // releases for its sink.
     let serves = || Catalog::read(CATALOG.replace(endpoint, &serving).as_bytes()).unwrap();
     let again = ledger.with_file_name("again.sqlite");
     let approved =
@@ -123,9 +112,6 @@ fn a_reader_of_what_was_released_is_held_to_its_sink_for_good() {
     assert!(refused.contains("cannot be classified"), "{refused}");
 }
 
-/// What a policy calls reading may write, so where a sink's releases are served is exposed
-/// like a store: by a sandbox that read a secret, and by what was there before a catalog
-/// called it so.
 #[test]
 fn a_secret_does_not_leave_by_way_of_what_is_released() {
     const RELEASES: &str = "releases.internal.test";
@@ -159,7 +145,6 @@ fn a_secret_does_not_leave_by_way_of_what_is_released() {
         by
     );
 
-    // The docs hold the secret. Calling them releases does not make them clean.
     let ledger = scratch_ledger("renamed");
     let adapter = gateway::adapter(&ledger);
     let writer = create("writer", &[CUSTOMERS, DOCS]);
@@ -188,8 +173,6 @@ fn a_secret_does_not_leave_by_way_of_what_is_released() {
     );
 }
 
-/// A adapter goes on from what others wrote. Releases that race are recorded once, and each
-/// is made though others write all the while.
 #[test]
 fn releases_that_arrive_together_are_recorded_once() {
     let ledger = scratch_ledger("racing");
@@ -197,7 +180,6 @@ fn releases_that_arrive_together_are_recorded_once() {
     let serving = format!("{endpoint}\n    releases: https://rel.test");
     let listed = CATALOG.replace(endpoint, &serving);
     let open = || with_catalog(&ledger, Catalog::read(listed.as_bytes()).unwrap());
-    // A release does not start a ledger: one that is missing was lost.
     drop(open());
     let release = |export: usize| openshell::Release {
         export: format!("exp_{export:012}"),

@@ -9,8 +9,6 @@ autotests = false
 [lints.rust]
 unsafe_code = "forbid"
 
-# An answer that is not thought of must not pass: no arm that also takes what is added later,
-# and nothing that ends the process in place of an error.
 [lints.clippy]
 indexing_slicing = "deny"
 panic = "deny"
@@ -19,21 +17,20 @@ todo = "deny"
 unreachable = "deny"
 unwrap_used = "deny"
 wildcard_enum_match_arm = "deny"
+match_bool = "deny"
 
-# The core decides plans against a ledger. An adapter turns another system's requests
-# into grants. The core builds without any adapter, which make check verifies.
 [features]
 default = ["openshell"]
 openshell = [
-    "dep:clap",
-    "dep:prost",
-    "dep:prost-types",
-    "dep:protox",
-    "dep:tokio",
-    "dep:tokio-stream",
-    "dep:tonic",
-    "dep:tonic-prost",
-    "dep:tonic-prost-build",
+  "dep:clap",
+  "dep:prost",
+  "dep:prost-types",
+  "dep:protox",
+  "dep:tokio",
+  "dep:tokio-stream",
+  "dep:tonic",
+  "dep:tonic-prost",
+  "dep:tonic-prost-build",
 ]
 
 [[bin]]
@@ -42,23 +39,41 @@ path = "src/main.rs"
 required-features = ["openshell"]
 
 [dependencies]
-clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "derive"], optional = true }
+clap = { version = "4", default-features = false, features = [
+  "std",
+  "help",
+  "usage",
+  "error-context",
+  "suggestions",
+  "derive",
+], optional = true }
+parking_lot = "0.13.0"
 prost = { version = "0.14", optional = true }
 prost-types = { version = "0.14", optional = true }
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-serde-saphyr = { version = "3", default-features = false, features = ["deserialize"] }
+serde-saphyr = { version = "3", default-features = false, features = [
+  "deserialize",
+] }
 serde_json = "1"
 sha2 = "0.11"
 tempfile = "3"
-tokio = { version = "1", features = ["rt-multi-thread", "net", "signal", "sync"], optional = true }
+tokio = { version = "1", features = [
+  "rt-multi-thread",
+  "net",
+  "signal",
+  "sync",
+], optional = true }
 tokio-stream = { version = "0.1", features = ["net"], optional = true }
-tonic = { version = "0.14", default-features = false, features = ["transport", "router", "codegen"], optional = true }
+tonic = { version = "0.14", default-features = false, features = [
+  "transport",
+  "router",
+  "codegen",
+], optional = true }
 tonic-prost = { version = "0.14", optional = true }
 uuid = { version = "1.29.3", default-features = false, features = ["v4"] }
 wildmatch = "2"
 
-# These run what is in dist/, so they come after make build and not with a plain cargo test.
 [[test]]
 name = "it"
 path = "tests/it/main.rs"
@@ -69,6 +84,5 @@ required-features = ["openshell"]
 protox = { version = "0.10", optional = true }
 tonic-prost-build = { version = "0.14", optional = true }
 
-# The model-based tests decide tens of thousands of operations.
 [profile.test]
 opt-level = 1

@@ -13,7 +13,6 @@ const RECORDED: [&str; 7] = [
     "update-from-sandbox",
 ];
 
-/// Evaluations a v0.1.12 gateway sent, as its interceptor logged them.
 fn recorded(name: &str) -> (String, Value) {
     let text = match name {
         "create-without-policy" => {
@@ -40,10 +39,8 @@ fn recorded(name: &str) -> (String, Value) {
     (method, call["operation"].clone())
 }
 
-/// A host, its ports and whether `allowed_ips` is set.
 type Endpoint = (String, Vec<u16>, bool);
 
-/// The sandbox, whether it is being created, and what its policy reaches.
 fn granted(proposal: Request) -> (String, bool, Vec<Endpoint>) {
     let Request::Access {
         sandbox_name: sandbox,
@@ -53,10 +50,15 @@ fn granted(proposal: Request) -> (String, bool, Vec<Endpoint>) {
     else {
         panic!("expected a grant");
     };
-    let endpoints = policy.endpoints.into_iter();
-    let reached =
-        endpoints.map(|endpoint| (endpoint.host, endpoint.ports, endpoint.sets_allowed_ips));
-    (sandbox, creating, reached.collect())
+    (
+        sandbox,
+        creating,
+        policy
+            .endpoints
+            .into_iter()
+            .map(|endpoint| (endpoint.host, endpoint.ports, endpoint.sets_allowed_ips))
+            .collect(),
+    )
 }
 
 fn reason(result: Result<Request>) -> String {
@@ -88,7 +90,6 @@ fn what_a_gateway_sent_is_read() {
     assert_eq!(sandbox, "default/spike-n");
     assert_eq!(reached, expected.map(host));
 
-    // A sandbox's own first policy, and a removal, grant nothing on the network.
     for name in ["update-bootstrap", "update-remove-endpoint"] {
         let (method, operation) = recorded(name);
         assert!(
@@ -108,7 +109,6 @@ fn what_a_gateway_sent_is_read() {
     assert_eq!((sandbox.as_str(), creating), ("default/writer", true));
     assert_eq!(reached, expected.map(host));
 
-    // A running sandbox sends its own policy back, with the defaults it was given.
     let (method, operation) = recorded("update-from-sandbox");
     let (sandbox, creating, reached) = granted(read(&method, &operation).unwrap());
     assert_eq!((sandbox.as_str(), creating), ("default/reader", false));
@@ -118,7 +118,6 @@ fn what_a_gateway_sent_is_read() {
     assert!(reason(read(&method, &operation)).contains("name a policy with --policy"));
 }
 
-/// The place of every object in a value, as a JSON pointer.
 fn objects(value: &Value, at: String, found: &mut Vec<String>) {
     match value {
         Value::Object(fields) => {
@@ -136,8 +135,6 @@ fn objects(value: &Value, at: String, found: &mut Vec<String>) {
     }
 }
 
-/// A newer gateway may send a field that changes what the others mean. Wherever it is, the
-/// operation is not decided as if it were not there.
 #[test]
 fn a_field_that_is_not_known_is_noticed_wherever_it_is() {
     let mut passed = std::collections::BTreeSet::new();
@@ -157,7 +154,6 @@ fn a_field_that_is_not_known_is_noticed_wherever_it_is() {
         }
     }
     assert!(tried >= 60, "{tried}");
-    // Only what cannot change where a policy leads, and is not read, may hold anything.
     let ignored = |place: &String| {
         let parts = [
             "filesystem",
@@ -168,8 +164,9 @@ fn a_field_that_is_not_known_is_noticed_wherever_it_is() {
             "labels",
         ];
         let merges = ["removeEndpoint", "removeRule", "removeBinary"];
-        let is_ignored = |part: &str| parts.contains(&part) || merges.contains(&part);
-        place.split('/').any(is_ignored)
+        place
+            .split('/')
+            .any(|part| parts.contains(&part) || merges.contains(&part))
     };
     let unexpected: Vec<_> = passed.iter().filter(|place| !ignored(place)).collect();
     assert_eq!(unexpected, Vec::<&String>::new());
@@ -356,7 +353,6 @@ fn what_could_bring_reach_from_outside_the_policy_is_unresolved() {
             created(|o| o["workspaceScope"] = json!({"allWorkspaces": {}})),
             "unknown field `allWorkspaces`",
         ),
-        // A driver's settings can mount a volume that other sandboxes share.
         (
             created(|o| o["spec"]["template"] = json!({"driverConfig": {"podman": {}}})),
             "unknown field `driverConfig`",
@@ -398,7 +394,6 @@ fn what_could_bring_reach_from_outside_the_policy_is_unresolved() {
     let global = updated(json!({"global": 1.0, "policy": policy}));
     assert!(reason(global).contains("global policy"));
 
-    // Names are the labels a gateway gives out, so that two sandboxes are never one node.
     let named = |workspace: &str, name: &str| {
         let operation = json!({"sandbox": name, "workspaceScope": {"workspace": workspace},
             "policy": policy});
@@ -476,7 +471,6 @@ fn a_provider_s_type_and_its_profile_are_read_by_workspace_or_platform() {
     let other = json!({"workspaceScope": team, "id": "gitlab", "profile": item});
     assert!(reason(read("UpdateProviderProfiles", &other)).contains("another id than the one"));
 
-    // The gateway does not report the workspace, so an import has to say it, and says no other.
     for label in [
         json!({}),
         json!({PROFILE_ANNOTATION: "github"}),
@@ -546,7 +540,6 @@ fn a_provider_s_type_and_its_profile_are_read_by_workspace_or_platform() {
         let found = reason(found);
         assert!(found.contains(expected), "{expected}: {found}");
     }
-    // A profile can add more than its endpoints say.
     for (fields, expected) in [
         (
             json!({"credentials": [{"tokenGrant": {"tokenEndpoint": "https://sts.test"}}]}),

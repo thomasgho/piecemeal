@@ -1,5 +1,3 @@
-//! Ending the grants of sandboxes the gateway no longer has.
-
 use crate::support::gateway::{adapter, create, created, revision};
 use crate::support::{CATALOG, DOCS, catalog, kernel, scratch_ledger};
 use piecemeal::decider::Ruling;
@@ -11,13 +9,10 @@ use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-/// An `openshell` that answers from files: what it says to a probe, and a page of sandboxes
-/// for each token.
 fn openshell_with(scratch: &Path, probe: &str, pages: &[(&str, &[&str])]) -> PathBuf {
     openshell_that_turns(scratch, [probe, probe], pages)
 }
 
-/// One that says something else to the second probe than to the first.
 fn openshell_that_turns(
     scratch: &Path,
     [first, then]: [&str; 2],
@@ -26,14 +21,12 @@ fn openshell_that_turns(
     let asked = scratch.join("asked");
     let _ = fs::remove_file(&asked);
     let asked = asked.display();
-    // It is held to one gateway in every call.
     let mut script = "#!/bin/sh\n[ \"$1 $2\" = '--gateway ours' ] || exit 3\nshift 2\n".to_string();
     script += "case \"$*\" in\n";
     script += &format!(
         "  'provider profile import'*) if [ -e '{asked}' ]; then echo \"{then}\"; else \
          echo \"{first}\"; touch '{asked}'; fi >&2; exit 1 ;;\n"
     );
-    // The first page is asked for without a token, so what matches it comes last.
     for (index, (token, ids)) in pages
         .iter()
         .enumerate()
@@ -47,15 +40,15 @@ fn openshell_that_turns(
         };
         let listed: Vec<Value> = ids.iter().map(sandbox).collect();
         let page = json!({"sandboxes": listed, "next_page_token": next});
-        let asked = match token.is_empty() {
-            true => "'sandbox list --all-workspaces'*".to_string(),
-            false => format!("*'--page-token {token}'"),
+        let asked = if token.is_empty() {
+            "'sandbox list --all-workspaces'*".to_string()
+        } else {
+            format!("*'--page-token {token}'")
         };
         script += &format!("  {asked}) echo '{page}' ;;\n");
     }
     script += "  *) echo unexpected >&2; exit 2 ;;\nesac\n";
     let command = scratch.join("openshell");
-    // Written by another process, so that no thread of this one holds it open for writing.
     let mut writing = std::process::Command::new("sh")
         .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
         .arg(&command)
@@ -93,7 +86,6 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
         };
         openshell::prune(&pruning, &openshell, |_| waited.set(true))
     };
-    // Nothing is asked where the ledger holds no sandbox.
     let missing = state.join("missing");
     assert_eq!(
         prune(&missing).unwrap(),
@@ -123,7 +115,6 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
         assert_eq!(revision(&serving), standing.revision);
     };
     refuses(&missing, "No such file");
-    // Another gateway has none of these sandboxes, whether or not it asks an interceptor.
     let empty: &[(&str, &[&str])] = &[("", &[])];
     let elsewhere = openshell_with(state, "id is not a valid profile id", empty);
     refuses(&elsewhere, "does not ask the interceptor of this ledger");
@@ -134,7 +125,6 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
         said(standing.revision, &zeros),
         said(standing.revision + 1, &standing.head),
         format!("another matter: {}", standing.head),
-        // The ledger's own head, in a message that is not the interceptor's answer.
         said(standing.revision, &standing.head).replace("PM003: ", "previous "),
     ] {
         refuses(
@@ -143,7 +133,6 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
         );
     }
 
-    // The answer as the command prints it, broken over lines behind a border.
     let (start, end) = standing.head.split_at(40);
     let answer = format!(
         "  | PM003: revision {} has\n  | the head {start}\n  | {end}",
@@ -162,7 +151,6 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
     let pages: &[(&str, &[&str])] = &[("", &["id-9 twice"]), ("next", &["id-1 stays"])];
     let circle: &[(&str, &[&str])] = &[("", &["id-1"]), ("next", &["id-2"]), ("next", &[])];
     refuses(&openshell_with(state, &answer, circle), "repeats a page");
-    // The name is given to another gateway while the sandboxes are listed.
     let turned = openshell_that_turns(state, [&answer, "id is not valid"], pages);
     refuses(&turned, "does not ask the interceptor");
     let report = prune(&openshell_with(state, &answer, pages)).unwrap();
@@ -172,7 +160,6 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
         .iter()
         .map(|sandbox| (sandbox.name.as_str(), sandbox.grants_ended_at.is_some()))
         .collect();
-    // A second creation under a name may still be to come, so it keeps its grants.
     assert_eq!(told, [("default/leaves", true), ("default/twice", false)]);
     let grants = |node: &str| {
         let read = |history: &ledger::History| history.edges_in_force(node).len();
@@ -181,10 +168,8 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
     assert_eq!((grants("default/stays"), grants("default/leaves")), (2, 0));
     assert_eq!(grants("default/twice"), 2);
 
-    // The gateway has a sandbox named twice, which was not reported yet.
     assert!(!waited.get() && report.freed_names.is_empty());
 
-    // Once it has none, both creations are over, and the grants of both end.
     let pages: &[(&str, &[&str])] = &[("", &["id-1 stays"])];
     let standing = pruning.snapshot().unwrap();
     let answer = said(standing.revision, &standing.head);
@@ -196,12 +181,10 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
     );
     assert_eq!(grants("default/twice"), 0);
 
-    // The interceptor goes on from there: the name is of a new sandbox.
     make("leaves", "id-4");
     assert_eq!(grants("default/leaves:2"), 2);
 }
 
-/// Another `prune` may free the name first. What it finds then is not the next sandbox's.
 #[test]
 fn a_name_that_was_freed_and_used_again_is_not_freed_twice() {
     let adapter = adapter(&scratch_ledger("freed"));
@@ -220,7 +203,6 @@ fn a_name_that_was_freed_and_used_again_is_not_freed_twice() {
     assert_eq!(live["id-1"], "default/a");
 }
 
-/// By its head an interceptor is told from every other, also from one that was asked the same.
 #[test]
 fn two_ledgers_never_have_a_head_in_common() {
     let ledgers = ["one", "two"].map(|name| adapter(&scratch_ledger(name)));

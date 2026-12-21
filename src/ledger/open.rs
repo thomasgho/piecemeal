@@ -1,6 +1,3 @@
-//! A ledger that stays open, with a kernel that has decided its history. The next decision
-//! then costs one step of the kernel and not a replay of the whole history.
-
 use super::file::{
     connect, create_private, file_id, initialize, insert_entry, is_ledger, last_entry,
     read_history, read_new_entries,
@@ -14,15 +11,12 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use std::path::Path;
 use std::time::Duration;
 
-/// How long to wait for another process to finish writing. A gateway does not wait long for
-/// a decision, and every transaction is short.
 const LOCK_WAIT: Duration = Duration::from_secs(1);
 
 pub struct OpenLedger {
     connection: Connection,
     history: History,
     session: Session,
-    /// The file that was opened. Its path may lead to another file later.
     file: (u64, u64),
 }
 
@@ -31,19 +25,14 @@ fn execute(connection: &Connection, statement: &str) -> Result<()> {
 }
 
 impl OpenLedger {
-    /// Opens the ledger at a path. The kernel decides every recorded change again, and must
-    /// decide each as it was recorded.
     pub fn open(kernel: &Kernel, path: &Path) -> Result<Self> {
         if !path.exists() {
             return error::ledger("there is no ledger here");
         }
-        // Read before the file is opened: if the file is replaced in between, `begin` sees a
-        // difference and the ledger is opened again.
+        // Taken before opening, so that `begin` notices a file swapped in between.
         let file = file_id(path)?;
         let mut connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         connection.busy_timeout(LOCK_WAIT).map_err(Error::ledger)?;
-        // One snapshot, so that another process that is creating the ledger is seen to have
-        // created all of it or nothing.
         let snapshot = connection.transaction().map_err(Error::ledger)?;
         let history = read_history(&snapshot)?;
         drop(snapshot);
@@ -53,8 +42,6 @@ impl OpenLedger {
         }
     }
 
-    /// Creates a ledger without entries and holds its write lock, as after `begin`. Nothing
-    /// is kept until `commit`. A file at the path must be empty.
     pub fn create(
         kernel: &Kernel,
         path: &Path,
@@ -95,7 +82,6 @@ impl OpenLedger {
         Ok(ledger)
     }
 
-    /// Has the kernel decide the entries after the first `count`, each as it was recorded.
     fn replay_from(&mut self, count: usize) -> Result<()> {
         for (index, entry) in self.history.entries.iter().enumerate().skip(count) {
             let decision = self.session.decide(&entry.change)?;
@@ -111,13 +97,9 @@ impl OpenLedger {
         Ok(())
     }
 
-    /// Takes the write lock until `commit` and reads what other processes recorded.
-    ///
-    /// False if the path leads to another file by now, or the file has lost entries. The
-    /// ledger must then be opened again, as after any error.
+    /// Takes the write lock and catches up. False if the file was replaced or truncated.
     pub fn begin(&mut self, path: &Path) -> Result<bool> {
         execute(&self.connection, "BEGIN IMMEDIATE")?;
-        // Whoever replaces the file holds its lock while doing so.
         if !file_id(path).is_ok_and(|found| found == self.file) {
             return Ok(false);
         }
@@ -129,8 +111,6 @@ impl OpenLedger {
         Ok(last_entry(&self.connection)? == expected)
     }
 
-    /// Keeps what was recorded since `begin` and releases the lock. If the ledger is dropped
-    /// instead, the file stays as it was.
     pub fn commit(&mut self) -> Result<()> {
         execute(&self.connection, "COMMIT")
     }
@@ -139,8 +119,6 @@ impl OpenLedger {
         &self.history
     }
 
-    /// The head at a revision, if the ledger has come that far. Revision 0 is a ledger
-    /// without entries.
     pub fn head_at(&self, revision: usize) -> Result<Option<String>> {
         if revision == 0 {
             return self.history.first_head().map(Some);
@@ -155,7 +133,6 @@ impl OpenLedger {
             .map_err(Error::ledger)
     }
 
-    /// The nodes that could hold a secret by now.
     pub fn exposed(&mut self) -> Result<Vec<String>> {
         Ok(self.session.state()?.1)
     }
@@ -164,7 +141,6 @@ impl OpenLedger {
         Ok(edges.is_empty() || self.session.are_in_force(edges)?)
     }
 
-    /// Decides the plan's steps and records them. Only between `begin` and `commit`.
     pub fn record(&mut self, plan: &Plan) -> Result<RecordedDecisions> {
         let baseline = self.history.entries.len();
         self.history.check_plan(plan)?;

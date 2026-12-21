@@ -1,27 +1,17 @@
-//! Records that a person released a reviewed export for one sink.
-//!
-//! Recording it sends nothing. The export's files are then served where the catalog says
-//! releases for the sink are, and a sandbox that is to read them there is decided like any
-//! other.
-
-use super::adapter::Adapter;
+use super::adapter::{Adapter, record};
 use super::events::{Basis, Event};
 use crate::error::{self, Error, Result};
 use crate::kernel::Decision;
-use crate::ledger::{Entry, History};
+use crate::ledger::History;
 
 pub struct Release {
-    /// The id of the export.
     pub export: String,
-    /// The digest of its manifest, as given by whoever reviewed it.
     pub digest: String,
     pub sink: String,
     pub by: String,
     pub reason: String,
 }
 
-/// Records a release. The revision it has, or none if the same export was released for the
-/// sink before.
 pub fn release(adapter: &Adapter, release: &Release) -> Result<Option<usize>> {
     let catalog = adapter.catalog();
     let points = catalog.release_points();
@@ -35,8 +25,9 @@ pub fn release(adapter: &Adapter, release: &Release) -> Result<Option<usize>> {
         return error::invalid("a release needs a reason, in one line of text");
     }
     let address = |node: &str| {
-        let address = catalog.address_of(node);
-        address.ok_or_else(|| Error::invalid(format!("{node} is not in the catalog")))
+        catalog
+            .address_of(node)
+            .ok_or_else(|| Error::invalid(format!("{node} is not in the catalog")))
     };
     let basis = Basis {
         event: Event::ExportReleased {
@@ -54,17 +45,17 @@ pub fn release(adapter: &Adapter, release: &Release) -> Result<Option<usize>> {
         if was_released(transaction.history(), &basis.node, release) {
             return Ok(None);
         }
-        let revision = transaction.record_event(&basis.node, &basis.to_value())?;
+        let revision = record(transaction, &basis)?;
         Ok(Some(revision))
     })
 }
 
 fn was_released(history: &History, release_point: &str, release: &Release) -> bool {
-    let approved = |entry: &&Entry| matches!(entry.decision, Decision::Approve(_));
-    let mut bases = (history.entries.iter())
-        .filter(approved)
+    let mut bases = history
+        .entries
+        .iter()
+        .filter(|entry| matches!(entry.decision, Decision::Approve(_)))
         .filter_map(|entry| entry.basis.as_ref())
-        // Looked at before the whole basis is read, which keeps this quick for a long history.
         .filter(|basis| {
             basis
                 .get("event")

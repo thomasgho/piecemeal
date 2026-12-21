@@ -1,5 +1,3 @@
-//! Changes to a fleet: plans written by hand, and plans made from a grant.
-
 use crate::catalog::ReleasePoint;
 use crate::error::{self, Result};
 use crate::yaml;
@@ -8,7 +6,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 
 const MAX_INPUT: usize = 1024 * 1024;
-/// Room for a workspace and a sandbox name of 63 bytes each and the count after them.
 const MAX_NAME: usize = 160;
 
 pub type Edge = [String; 2];
@@ -20,32 +17,20 @@ pub struct Plan {
     pub(crate) context: Option<GrantContext>,
 }
 
-/// What a ledger checks before it decides a plan that was made from a grant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrantContext {
-    /// The text of the catalog that gave the grant's destinations their names.
     pub(crate) catalog: String,
-    /// The catalog's release points. The subject's edges, old and new together, must respect
-    /// them.
     pub(crate) release_points: Vec<ReleasePoint>,
-    /// The node the grant is for.
     pub subject: String,
     pub expected_node: ExpectedNode,
-    /// Whether a person typed the subject's name. If so, a name that is similar to a recorded
-    /// one is refused as a likely mistake.
     pub typed_by_person: bool,
-    /// See `Entry::basis`.
     pub basis: Option<serde_json::Value>,
 }
 
-/// Whether the caller expects the ledger to hold a grant's subject already.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExpectedNode {
-    /// No approved entry names it.
     New,
-    /// An approved entry names it. This finds a misspelt name.
     Existing,
-    /// The caller does not know.
     Either,
 }
 
@@ -77,28 +62,29 @@ struct Step {
 }
 
 impl Plan {
-    /// A source or sink that no step mentions. In a plan that stands alone that is a
-    /// mistake, most often a name spelt differently where it is used.
     pub fn unused_source_or_sink(&self) -> Option<&str> {
         let used: BTreeSet<&str> = self.names().collect();
-        let endpoints = self.sources.iter().chain(&self.sinks);
-        endpoints
+        self.sources
+            .iter()
+            .chain(&self.sinks)
             .map(String::as_str)
             .find(|name| !used.contains(name))
     }
 
-    /// Every edge the plan's steps add.
     pub(crate) fn added(&self) -> Vec<Edge> {
-        let added = self.steps.iter().filter_map(|change| match change {
-            Change::Add(edges) => Some(edges),
-            Change::Remove(_) => None,
-        });
-        added.flatten().cloned().collect()
+        self.steps
+            .iter()
+            .filter_map(|change| match change {
+                Change::Add(edges) => Some(edges),
+                Change::Remove(_) => None,
+            })
+            .flatten()
+            .cloned()
+            .collect()
     }
 
     pub(crate) fn basis(&self) -> Option<serde_json::Value> {
         let basis = self.context.as_ref()?.basis.clone();
-        // JSON cannot tell null from nothing, so a saved history would hash otherwise.
         basis.filter(|basis| !basis.is_null())
     }
 
@@ -117,8 +103,6 @@ impl Plan {
         yaml::read::<PlanFile>(input, MAX_INPUT)?.validate(false)
     }
 
-    /// A plan of one change, checked like one that was read from a file, except that the
-    /// change may be empty. An empty change records an event.
     pub(crate) fn from_change(
         sources: Vec<String>,
         sinks: Vec<String>,
@@ -157,8 +141,6 @@ impl PlanFile {
         if self.sources.is_empty() || self.sinks.is_empty() || self.steps.is_empty() {
             return error::invalid("sources, sinks and steps must all be nonempty");
         }
-        // A name used in a step must be declared, so that a misspelling is an error and not
-        // a new node that happens to break a route.
         let mut declared = BTreeSet::new();
         let mut folded = BTreeMap::new();
         for name in self.sources.iter().chain(&self.sinks).chain(&self.nodes) {
@@ -208,11 +190,11 @@ impl Step {
     }
 }
 
-/// The letters and digits of a name, in lower case. Names with the same key are easily
-/// mistaken for each other.
 pub(crate) fn similarity_key(name: &str) -> String {
-    let kept = name.chars().filter(char::is_ascii_alphanumeric);
-    kept.map(|c| c.to_ascii_lowercase()).collect()
+    name.chars()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_lowercase())
+        .collect()
 }
 
 pub(crate) fn validate_name(name: &str) -> Result<()> {

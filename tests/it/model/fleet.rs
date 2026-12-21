@@ -1,19 +1,3 @@
-//! Generated fleets, decided by the adapter and by a model that knows nothing of the kernel.
-//!
-//! The model keeps the edges that were approved and takes a node to be exposed when it can
-//! be reached from a secret along them. It rejects a change that would let a sink be
-//! reached. Every ruling of the adapter must be the model's, and the ledger that results must
-//! replay to the model's state.
-//!
-//! A gateway is played beside it. It creates the sandboxes it was allowed to, whenever it
-//! likes, deletes them, and reports both late, twice or not at all. Whatever a sandbox it
-//! holds was given must still be in force, however the reports arrived. The interceptor
-//! starts again now and then, with nothing but its ledger.
-//!
-//! At the end the history is decided again under a catalog that differs in one thing. The
-//! model decides the same operations under that catalog from nothing, and must agree on
-//! whether the catalog is taken and on the fleet that results.
-
 use crate::support::random::Random;
 use crate::support::{Scratch, kernel, verified};
 use piecemeal::catalog::Catalog;
@@ -27,7 +11,6 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
 type Edge = (String, String);
-/// A node and the endpoints of a policy it was given, as written.
 type Policy = (String, Vec<(String, u16)>);
 
 #[derive(Clone, Copy, PartialEq)]
@@ -38,7 +21,6 @@ enum Kind {
     Trusted,
 }
 
-/// What a fleet's catalog lists: a name, what it is and the zone its host is in.
 #[derive(Clone)]
 struct Fleet {
     listed: Vec<(String, Kind, &'static str)>,
@@ -85,8 +67,6 @@ impl Fleet {
         Catalog::read(text.as_bytes()).unwrap()
     }
 
-    /// The fleet under a catalog that differs in one thing: a host nobody listed is
-    /// trusted, or holds a secret, or a store is trusted to keep nothing, or a secret moved.
     fn changed(&self, choice: u64) -> Self {
         let mut other = self.clone();
         if choice % 4 == 3 {
@@ -106,7 +86,6 @@ impl Fleet {
         other
     }
 
-    /// A host a policy might name, and the port it names it on.
     fn endpoint(&self, random: &mut Random) -> (String, u16) {
         let (name, _, zone) = &self.listed[random.below(self.listed.len())];
         match random.below(20) {
@@ -120,8 +99,6 @@ impl Fleet {
         }
     }
 
-    /// The edges an endpoint gives a sandbox, worked out without the adapter. None where
-    /// the catalog cannot say what it reaches.
     fn edges(&self, sandbox: &str, (host, port): &(String, u16)) -> Option<BTreeSet<Edge>> {
         let node = sandbox.to_string();
         let mut edges = BTreeSet::new();
@@ -130,8 +107,10 @@ impl Fleet {
             return None;
         }
         let Some(zone) = host.strip_prefix("*.") else {
-            let Some((name, kind, _)) =
-                (self.listed.iter()).find(|(name, _, zone)| *host == format!("{name}.{zone}"))
+            let Some((name, kind, _)) = self
+                .listed
+                .iter()
+                .find(|(name, _, zone)| *host == format!("{name}.{zone}"))
             else {
                 return Some(BTreeSet::from([public]));
             };
@@ -149,7 +128,6 @@ impl Fleet {
             }
             return Some(edges);
         };
-        // A wildcard reaches every listed host of its zone, and names nobody listed.
         for (name, _, _) in self.listed.iter().filter(|(_, _, found)| *found == zone) {
             edges.extend(self.edges(sandbox, &(format!("{name}.{zone}"), *port))?);
         }
@@ -158,45 +136,29 @@ impl Fleet {
     }
 }
 
-/// What the model knows of a sandbox's name.
 #[derive(Default)]
 struct Name {
-    /// How many sandboxes under it were deleted when it stood for no other.
     ended: usize,
-    /// How many creations were let through since the name was last given out.
     creations: usize,
-    /// The ids the gateway reported under it since then.
     reported: BTreeSet<String>,
 }
 
-/// The fleet as the model sees it.
 #[derive(Default)]
 struct Model {
     approved: BTreeSet<Edge>,
-    /// What could have learned a secret. An edge that is ended takes nothing back.
     exposed: BTreeSet<String>,
-    /// Every edge that was ever approved.
     ever: BTreeSet<Edge>,
-    /// How many changes were recorded, approved or rejected.
     recorded: usize,
-    /// The changes rejected since the last approval, by the revision that rejected them.
     standing: BTreeMap<BTreeSet<Edge>, usize>,
     names: BTreeMap<String, Name>,
-    /// The sandboxes that were taken to be deleted.
     gone: BTreeSet<String>,
-    /// What was approved, in order.
     took_effect: Vec<Effect>,
-    /// The policies that took effect, by the node they were given to.
     noted: BTreeSet<(String, (String, u16))>,
 }
 
-/// An entry that took effect: what a node was given, as the endpoints of its policy, the
-/// end of a node's grants, or what the gateway reported.
 enum Effect {
-    /// The revision, the node and its endpoints.
     Granted(usize, String, Vec<(String, u16)>),
     Ended(String),
-    /// A report that ended nothing.
     Noted,
 }
 
@@ -216,7 +178,8 @@ impl Model {
         let mut exposed = self.exposed.clone();
         exposed.extend(secrets.map(|(name, _, _)| name.clone()));
         loop {
-            let reached: Vec<_> = (edges.iter())
+            let reached: Vec<_> = edges
+                .iter()
                 .filter(|(from, to)| exposed.contains(from) && !exposed.contains(to))
                 .map(|(_, to)| to.clone())
                 .collect();
@@ -232,7 +195,6 @@ impl Model {
         node == "public" || fleet.listed.iter().any(named)
     }
 
-    /// The node a name stands for: a new one after each sandbox whose grants were ended.
     fn node(&self, name: &str) -> String {
         match self.names.get(name).map_or(0, |name| name.ended) {
             0 => format!("default/{name}"),
@@ -240,19 +202,16 @@ impl Model {
         }
     }
 
-    /// Whether a change is to the sandbox the gateway reported creating under the name:
-    /// asked for by anyone but another sandbox.
     fn speaks_for(&self, name: &str, asking: Option<&str>) -> bool {
-        let reported = self.names.get(name).map(|name| &name.reported);
-        reported.is_some_and(|reported| match asking {
-            Some(id) => reported.contains(id),
-            None => !reported.is_empty(),
-        })
+        self.names
+            .get(name)
+            .map(|name| &name.reported)
+            .is_some_and(|reported| match asking {
+                Some(id) => reported.contains(id),
+                None => !reported.is_empty(),
+            })
     }
 
-    /// Decides what the endpoints of a policy give a node. A policy that is let through is
-    /// recorded when it names an endpoint the node was not given before, also where that
-    /// gives nothing new, and `always` where it is a creation that counts.
     fn decide(
         &mut self,
         fleet: &Fleet,
@@ -294,21 +253,15 @@ impl Model {
         Expected::Approved(self.recorded, newly)
     }
 
-    /// Records something that grants nothing: a report, or a creation that counts.
     fn note(&mut self) -> usize {
         self.recorded += 1;
         self.standing.clear();
         self.recorded
     }
 
-    /// Takes in a report. The revision that ended a sandbox's grants, if one did: only a
-    /// name with one creation let through can stand for no sandbox but the one reported.
-    /// A report that tells something is recorded, whether or not it ends anything.
     fn observe(&mut self, report: &Report) -> Option<usize> {
         let id = match report {
             Report::Created(name, id) => {
-                // A report counts under a name a creation was let through for, and not
-                // for a sandbox that is known to be gone or was reported already.
                 let awaited = self.names.get(name).filter(|name| name.creations > 0);
                 let news = awaited.filter(|name| !name.reported.contains(id));
                 if news.is_some() && !self.gone.contains(id) {
@@ -323,13 +276,14 @@ impl Model {
             Report::Deleted(id, true) => id,
         };
         let reported = |name: &&Name| name.reported.contains(id);
-        let name = (self.names.iter())
+        let name = self
+            .names
+            .iter()
             .find(|(_, name)| reported(name))?
             .0
             .clone();
         self.gone.insert(id.clone());
         if self.names[&name].creations != 1 {
-            // The name may stand for another sandbox, so it keeps its node.
             self.names.get_mut(&name).unwrap().reported.remove(id);
             self.note();
             self.took_effect.push(Effect::Noted);
@@ -339,7 +293,6 @@ impl Model {
         had_grants.then_some(revision)
     }
 
-    /// Ends the node a name stands for. The revision this has, and whether it had grants.
     fn end(&mut self, name: &str) -> (usize, bool) {
         let node = self.node(name);
         let held = |(from, to): &Edge| *from == node || *to == node;
@@ -356,7 +309,6 @@ impl Model {
         (revision, had_grants)
     }
 
-    /// The names that no deletion of one sandbox can end, with their allowed creations.
     fn uncertain(&self) -> BTreeMap<String, NameUse> {
         let uncertain = self.names.iter().filter(|(_, name)| {
             name.creations > 1 || (name.creations == 1 && name.reported.is_empty())
@@ -373,11 +325,9 @@ impl Model {
     }
 }
 
-/// What a gateway tells an interceptor once it has committed an operation.
 #[derive(Clone)]
 enum Report {
     Created(String, String),
-    /// The id, and whether the sandbox is gone or only on its way out.
     Deleted(String, bool),
 }
 
@@ -402,27 +352,20 @@ impl Report {
     }
 }
 
-/// A sandbox the gateway holds: the node its grants went to and what it may reach. One
-/// that was there before the interceptor has neither, and is not played as sending a
-/// policy of its own: that is outside what is claimed.
 struct Sandbox {
     id: String,
     granted: Option<(String, BTreeSet<Edge>)>,
 }
 
-/// The gateway, which knows nothing of the ledger.
 #[derive(Default)]
 struct Gateway {
     live: BTreeMap<String, Sandbox>,
-    /// Creations it was allowed and has not gone on with: a name, a node and its edges.
     pending: Vec<(String, String, BTreeSet<Edge>)>,
-    /// Reports it has not delivered.
     late: Vec<Report>,
     created: usize,
 }
 
 impl Gateway {
-    /// Goes on with a creation it was allowed, unless it has a sandbox under the name.
     fn create(&mut self, random: &mut Random) -> Option<Report> {
         if self.pending.is_empty() {
             return None;
@@ -458,7 +401,6 @@ impl Gateway {
         Some(Report::Deleted(id, gone))
     }
 
-    /// A report is delivered at once, held back or lost.
     fn send(&mut self, random: &mut Random, report: Report) -> Option<Report> {
         match random.below(8) {
             0 => None,
@@ -470,7 +412,6 @@ impl Gateway {
         }
     }
 
-    /// A report that was held back arrives, and now and then arrives again later.
     fn arrive(&mut self, random: &mut Random) -> Option<Report> {
         if self.late.is_empty() {
             return None;
@@ -482,8 +423,6 @@ impl Gateway {
         }
     }
 
-    /// A policy the gateway was allowed to give a sandbox takes effect, if it has one
-    /// under the name. A whole policy replaces what the sandbox may reach.
     fn update(
         &mut self,
         name: &str,
@@ -512,7 +451,6 @@ impl Gateway {
         granted.extend(edges.iter().cloned());
     }
 
-    /// Everything a sandbox holds, or may yet be created with, is still in force.
     fn check(&self, model: &Model, context: &str) {
         let held = self
             .live
@@ -526,12 +464,9 @@ impl Gateway {
     }
 }
 
-/// What an operation asks for: the sandbox's name, whether it creates it, whether it
-/// states its whole policy, and the edges that policy gives the node the name stands for.
 struct Asked {
     name: String,
     node: String,
-    /// The id of the sandbox that asks, where the sandbox itself does.
     asking: Option<String>,
     endpoints: Vec<(String, u16)>,
     creates: bool,
@@ -539,7 +474,6 @@ struct Asked {
     edges: BTreeSet<Edge>,
 }
 
-/// One operation of a gateway, and what the model makes of it.
 fn operation(
     random: &mut Random,
     fleet: &Fleet,
@@ -551,8 +485,8 @@ fn operation(
     let endpoints: Vec<_> = (0..random.below(4))
         .map(|_| fleet.endpoint(random))
         .collect();
-    // The same places are written in any order, twice, or in capitals.
-    let mut written: Vec<Value> = (endpoints.iter())
+    let mut written: Vec<Value> = endpoints
+        .iter()
         .map(|(host, port)| match random.below(4) {
             0 => json!({"host": host.to_uppercase(), "port": f64::from(*port)}),
             _ => json!({"host": host, "port": f64::from(*port)}),
@@ -564,7 +498,8 @@ fn operation(
     }
     let policy = json!({"version": 1.0, "networkPolicies": {"r": {"endpoints": written}}});
     let scope = json!({"workspace": "default"});
-    let reached: Option<BTreeSet<Edge>> = (endpoints.iter())
+    let reached: Option<BTreeSet<Edge>> = endpoints
+        .iter()
         .map(|endpoint| fleet.edges(&sandbox, endpoint))
         .try_fold(BTreeSet::new(), |mut all, edges| {
             all.extend(edges?);
@@ -575,19 +510,14 @@ fn operation(
         Some(edges) => model.decide(fleet, edges, &given, always),
         None => Expected::Unresolved,
     };
-    // A sandbox syncs its own policy, and anyone may change it.
     let asking = gateway.live.get(&name).filter(|_| random.below(2) == 0);
     let asking = asking.filter(|sandbox| sandbox.granted.is_some());
     let asking = asking.map(|sandbox| sandbox.id.clone());
-    // Now and then another sandbox asks in its place.
     let other = gateway.live.values().nth(random.below(6));
     let asking = match (random.below(8), other) {
         (0, Some(other)) => Some(other.id.clone()),
         _ => asking,
     };
-    // A change is added to what the sandbox was given before, which is known only of the
-    // sandbox the gateway reported creating. One that names no endpoint needs no such
-    // thing.
     let changed = |model: &mut Model| match &reached {
         Some(_) if !endpoints.is_empty() && !model.speaks_for(&name, asking.as_deref()) => {
             Expected::Unresolved
@@ -598,10 +528,10 @@ fn operation(
     let (method, operation, expected, creates, whole) = match random.below(10) {
         0..=2 => {
             let create = json!({"name": name, "workspaceScope": scope, "spec": {"policy": policy}});
-            // A sandbox may not create another.
-            let expected = match by_sandbox {
-                true => Expected::Unresolved,
-                false => decided(model, true),
+            let expected = if by_sandbox {
+                Expected::Unresolved
+            } else {
+                decided(model, true)
             };
             ("CreateSandbox", create, expected, true, true)
         }
@@ -613,9 +543,10 @@ fn operation(
             let rule = json!({"ruleName": "r", "rule": {"endpoints": written}});
             let update = json!({"sandbox": name, "workspaceScope": scope,
                 "mergeOperations": [{"addRule": rule}]});
-            let expected = match written.is_empty() {
-                true => Expected::Unaffected,
-                false => changed(model),
+            let expected = if written.is_empty() {
+                Expected::Unaffected
+            } else {
+                changed(model)
             };
             ("UpdateConfig", update, expected, false, false)
         }
@@ -637,8 +568,6 @@ fn operation(
     (method, operation, expected, asked)
 }
 
-/// A route is a real one: from a secret to a sink, along edges that were approved at some
-/// time or are asked for, through no other sink and no node twice.
 fn check_route(fleet: &Fleet, model: &Model, asked: &BTreeSet<Edge>, route: &[String]) {
     let secret = |node: &String| {
         let named = |(name, kind, _): &(String, Kind, &str)| name == node && *kind == Kind::Secret;
@@ -662,14 +591,13 @@ fn check_route(fleet: &Fleet, model: &Model, asked: &BTreeSet<Edge>, route: &[St
     }
 }
 
-/// Decides what took effect again under another catalog, from nothing. The fleet that
-/// results, or the revision the catalog would not have approved and why.
 fn decided_again(fleet: &Fleet, took_effect: &[Effect]) -> Result<Model, (usize, &'static str)> {
     let mut model = Model::default();
     for effect in took_effect {
         match effect {
             Effect::Granted(revision, node, endpoints) => {
-                let reached = (endpoints.iter())
+                let reached = endpoints
+                    .iter()
                     .map(|endpoint| fleet.edges(node, endpoint))
                     .try_fold(BTreeSet::new(), |mut all, edges| {
                         all.extend(edges?);
@@ -693,10 +621,7 @@ fn decided_again(fleet: &Fleet, took_effect: &[Effect]) -> Result<Model, (usize,
     Ok(model)
 }
 
-/// Every rejected revision can say where its route came from. Each edge is given with the
-/// grant it stood by when the secret could first cross it, after crossing the one before.
 fn check_origins(history: &ledger::History, seed: u64) {
-    // For each edge, the revisions after which it was in force and the grant it stood by.
     let mut standing: BTreeMap<[String; 2], BTreeMap<usize, usize>> = BTreeMap::new();
     let mut now: BTreeMap<[String; 2], usize> = BTreeMap::new();
     for (index, entry) in history.entries.iter().enumerate() {
@@ -716,7 +641,6 @@ fn check_origins(history: &ledger::History, seed: u64) {
                         from = *when;
                         *granted
                     }
-                    // After an edge that is asked for here come those that stand now.
                     None => {
                         let stands = now.get(&hop).copied();
                         let here = asked.contains(&hop);
@@ -752,7 +676,6 @@ fn check_origins(history: &ledger::History, seed: u64) {
     }
 }
 
-/// The grants in force and the exposed nodes of a ledger.
 fn fleet_of(path: &std::path::Path) -> (usize, BTreeSet<Edge>, BTreeSet<String>) {
     let (history, outcome) = verified(path);
     let grants = outcome.grants.iter();
@@ -766,7 +689,6 @@ fn fleet_of(path: &std::path::Path) -> (usize, BTreeSet<Edge>, BTreeSet<String>)
     )
 }
 
-/// A ruling is the one the model expected. What kind it was.
 fn check_ruling(
     fleet: &Fleet,
     model: &Model,
@@ -807,7 +729,6 @@ fn check_ruling(
     }
 }
 
-/// Plays one fleet and its gateway. How often each kind of thing happened.
 fn play(seed: u64) -> BTreeMap<&'static str, usize> {
     let scratch = Scratch::new("fleet");
     let mut counts = BTreeMap::new();
@@ -816,15 +737,15 @@ fn play(seed: u64) -> BTreeMap<&'static str, usize> {
     let path = scratch.ledger();
     let open = || {
         let (kernel, catalog) = (kernel(), fleet.catalog());
-        let adapter = match path.exists() {
-            true => Adapter::open(kernel, catalog, path.clone()),
-            false => Adapter::start(kernel, catalog, path.clone(), Mode::Enforcing),
+        let adapter = if path.exists() {
+            Adapter::open(kernel, catalog, path.clone())
+        } else {
+            Adapter::start(kernel, catalog, path.clone(), Mode::Enforcing)
         };
         adapter.unwrap().with_time_to_carry_out(Duration::ZERO)
     };
     let mut adapter = open();
     let mut model = Model::default();
-    // The ledger says how it was started before anything is decided.
     model.note();
     model.took_effect.push(Effect::Noted);
     let mut gateway = Gateway::default();
@@ -833,13 +754,10 @@ fn play(seed: u64) -> BTreeMap<&'static str, usize> {
         gateway.live.insert("box5".into(), Sandbox { id, granted });
     }
     for step in 0..200 {
-        // Now and then the interceptor starts again. All it knows is in the ledger.
         if random.below(25) == 0 {
             adapter = open();
             *counts.entry("restarted").or_insert(0) += 1;
         }
-        // Now and then the gateway is asked which sandboxes it has, once it has carried out what
-        // it was allowed and delivered every report. A name nobody has is then free.
         if random.below(12) == 0 {
             let uncertain = adapter.snapshot().unwrap().uncertain_names;
             assert_eq!(uncertain, model.uncertain(), "seed {seed} step {step}");
@@ -882,12 +800,10 @@ fn play(seed: u64) -> BTreeMap<&'static str, usize> {
                     let endpoints = asked.endpoints.clone();
                     let granted = Effect::Granted(*revision, node.clone(), endpoints);
                     model.took_effect.push(granted);
-                    // A creation that was recorded is one the name may stand for.
                     if asked.creates {
                         model.names.entry(name.clone()).or_default().creations += 1;
                     }
                 }
-                // The gateway goes on with what it was not told to deny.
                 let allowed = matches!(expected, Expected::Unaffected | Expected::Approved(..));
                 match (allowed, asked.creates) {
                     (false, _) => {}
@@ -915,7 +831,6 @@ fn play(seed: u64) -> BTreeMap<&'static str, usize> {
         gateway.check(&model, &context);
     }
 
-    // What was recorded replays, one change after another, to the model's fleet.
     let (entries, granted, exposed) = fleet_of(&path);
     assert_eq!(entries, model.recorded, "seed {seed}");
     assert_eq!(granted, model.approved, "seed {seed}");
@@ -927,22 +842,24 @@ fn play(seed: u64) -> BTreeMap<&'static str, usize> {
     let reached_sink = exposed.iter().any(|node| Model::is_sink(&fleet, node));
     assert!(!reached_sink, "seed {seed}");
 
-    // Another catalog is taken exactly when it would have approved everything that
-    // took effect, and then gives the fleet that deciding it all again gives.
     let other = fleet.changed(seed);
     let out = path.with_extension("rebased");
     let history = verified(&path).0;
     check_origins(&history, seed);
     let rebased = openshell::rebase(kernel(), &history, other.catalog(), "operator", &out);
     let again = decided_again(&other, &model.took_effect);
-    // What may hold a secret, and is still there to pass it on, still may.
     let lost = again.as_ref().ok().map(|again| {
         let after = again.exposed(&other, &again.approved);
-        // A place that data could have come from holds it whatever it is called.
         let host = |(name, _, zone): &(String, Kind, &str)| format!("{name}.{zone}");
-        let reached =
-            |name: &String| (model.ever.iter()).any(|(from, to)| from == name || to == name);
-        let places = (fleet.listed.iter())
+        let reached = |name: &String| {
+            model
+                .ever
+                .iter()
+                .any(|(from, to)| from == name || to == name)
+        };
+        let places = fleet
+            .listed
+            .iter()
             .filter(|(name, ..)| exposed.contains(name) && reached(name))
             .filter(|place| {
                 let now = other.listed.iter().find(|found| host(found) == host(place));
@@ -964,7 +881,6 @@ fn play(seed: u64) -> BTreeMap<&'static str, usize> {
         (Ok(again), Ok(decided)) => {
             assert_eq!(lost, Some(0), "seed {seed}");
             assert_eq!(decided, model.took_effect.len(), "seed {seed}");
-            // The last entry says which ledger this one was made from.
             let found = fleet_of(&out);
             assert_eq!(found.0, again.recorded + 1, "seed {seed}");
             assert_eq!(found.1, again.approved, "seed {seed}");

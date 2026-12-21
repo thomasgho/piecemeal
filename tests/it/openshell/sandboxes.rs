@@ -1,5 +1,3 @@
-//! Which sandbox a name stands for, as sandboxes are created and deleted under it.
-
 use crate::support::gateway::{adapter, create, created, deleted, policy, update};
 use crate::support::{
     CATALOG, COLLECTOR, CUSTOMERS, DOCS, catalog, kernel, scratch_ledger, verified,
@@ -11,8 +9,6 @@ use serde_json::{Value, json};
 use std::thread;
 use std::time::Duration;
 
-/// A sandbox that the gateway reports deleted loses its grants, and the next sandbox under
-/// its name does not inherit what it could have learned.
 #[test]
 fn a_deleted_sandbox_loses_its_grants_and_frees_its_name() {
     let ledger = scratch_ledger("deleted");
@@ -30,14 +26,11 @@ fn a_deleted_sandbox_loses_its_grants_and_frees_its_name() {
         Ruling::Approved { revision: 2, .. }
     ));
     assert_eq!(observe("CreateSandbox", created("reader", "id-1")), None);
-    // While it lives, the name is the sandbox that could have read the secret.
     assert!(matches!(
         create("reader", &[CUSTOMERS, COLLECTOR]),
         Ruling::Rejected { revision: 4, .. }
     ));
 
-    // A deletion that is only accepted may leave the sandbox running. So may one whose id
-    // was never reported.
     assert_eq!(
         observe(
             "DeleteSandbox",
@@ -70,7 +63,6 @@ fn a_deleted_sandbox_loses_its_grants_and_frees_its_name() {
         None
     );
 
-    // The name now stands for a sandbox that has read nothing.
     assert_eq!(
         create("reader", &[COLLECTOR]),
         Ruling::Approved {
@@ -92,8 +84,6 @@ fn a_deleted_sandbox_loses_its_grants_and_frees_its_name() {
     ));
 }
 
-/// What the old sandbox wrote stays exposed, and a sandbox that is created under the name
-/// before the gateway reports the old one gone keeps the old node.
 #[test]
 fn a_deletion_ends_grants_and_nothing_else() {
     let ledger = scratch_ledger("ended");
@@ -117,7 +107,6 @@ fn a_deletion_ends_grants_and_nothing_else() {
         ),
         Some(4)
     );
-    // The store it wrote to could still hold the secret.
     let publisher = create("publisher", &[DOCS, COLLECTOR]);
     let route = [
         "customer-data",
@@ -133,8 +122,6 @@ fn a_deletion_ends_grants_and_nothing_else() {
         Ruling::Approved { .. }
     ));
     observe("CreateSandbox", created("reader", "id-2"));
-    // The gateway is asked about the next sandbox under the name before it reports the
-    // first one gone. The grants of both went to one node, so none are ended.
     assert!(matches!(create("reader", &[DOCS]), Ruling::Approved { .. }));
     assert_eq!(
         observe(
@@ -149,9 +136,6 @@ fn a_deletion_ends_grants_and_nothing_else() {
     ));
 }
 
-/// The gateway is asked about two sandboxes under one name before it reports either. It
-/// may commit the second after the first is deleted, so the first one's deletion ends no
-/// grants: the second sandbox lives on them.
 #[test]
 fn a_deletion_ends_no_grants_a_sandbox_still_to_come_was_given() {
     let ledger = scratch_ledger("pending");
@@ -172,7 +156,6 @@ fn a_deletion_ends_no_grants_a_sandbox_still_to_come_was_given() {
         create("a", &[DOCS, COLLECTOR]),
         Ruling::Approved { revision: 3, .. }
     ));
-    // The first is created and deleted. The second is then created.
     assert_eq!(observe("CreateSandbox", created("a", "id-1")), None);
     assert_eq!(observe("DeleteSandbox", gone("id-1")), None);
     let writer = create("writer", &[CUSTOMERS, DOCS]);
@@ -185,12 +168,10 @@ fn a_deletion_ends_no_grants_a_sandbox_still_to_come_was_given() {
     ];
     assert!(matches!(writer, Ruling::Rejected { route: found, .. } if found == route));
 
-    // Which of the two the name stands for is not known again, so it keeps its node.
     assert_eq!(observe("CreateSandbox", created("a", "id-2")), None);
     assert_eq!(observe("DeleteSandbox", gone("id-2")), None);
     assert!(matches!(create("a", &[CUSTOMERS]), Ruling::Rejected { .. }));
 
-    // A report of an older sandbox that arrives late does not end a newer one's grants.
     assert!(matches!(
         create("b", &[DOCS, COLLECTOR]),
         Ruling::Approved { .. }
@@ -213,9 +194,6 @@ fn a_deletion_ends_no_grants_a_sandbox_still_to_come_was_given() {
     assert!(matches!(writer, Ruling::Rejected { route: found, .. } if found == route));
 }
 
-/// A change is decided for the sandbox the gateway reported creating under the name, asked
-/// for by that sandbox or by someone who is not a sandbox. A sandbox sends its policy as
-/// it starts, and sends it again if that comes before the report.
 #[test]
 fn a_sandbox_is_changed_once_the_gateway_reports_it() {
     let ledger = scratch_ledger("reported");
@@ -235,11 +213,9 @@ fn a_sandbox_is_changed_once_the_gateway_reports_it() {
         created_reader,
         Ok(Ruling::Approved { revision: 2, .. })
     ));
-    // Before the report nobody is known to speak for the name, even for what is in force.
     unreported(ask(&whole("reader", &[DOCS]), Caller::Sandbox("id-1")));
     unreported(ask(&whole("reader", &[DOCS]), Caller::Person));
     unreported(ask(&whole("legacy", &[DOCS]), Caller::Sandbox("id-0")));
-    // What grants nothing changes nothing.
     assert_eq!(
         ask(&whole("reader", &[]), Caller::Sandbox("id-1")),
         Ruling::Unaffected
@@ -260,7 +236,6 @@ fn a_sandbox_is_changed_once_the_gateway_reports_it() {
         matches!(wider, Ruling::Approved { revision: 4, .. }),
         "{wider:?}"
     );
-    // Another sandbox is not the one the name stands for.
     unreported(ask(&whole("reader", &[DOCS]), Caller::Sandbox("id-2")));
     let widest = ask(&whole("reader", &[DOCS, COLLECTOR]), Caller::Person);
     assert!(
@@ -269,8 +244,6 @@ fn a_sandbox_is_changed_once_the_gateway_reports_it() {
     );
 }
 
-/// While nothing is enforced the gateway goes on with what was refused, so a refused
-/// creation is one more sandbox the name may stand for.
 #[test]
 fn an_advisory_adapter_counts_the_creations_it_would_have_denied() {
     let ledger = scratch_ledger("advisory");
@@ -294,9 +267,6 @@ fn an_advisory_adapter_counts_the_creations_it_would_have_denied() {
     assert_eq!(adapter.observe("DeleteSandbox", &gone).unwrap(), None);
 }
 
-/// Which node a name stands for, which sandbox was reported under it and how many
-/// creations it awaits are all in the ledger. An interceptor that starts again knows them
-/// from the ledger alone.
 #[test]
 fn an_interceptor_that_starts_again_knows_the_names_from_the_ledger() {
     let ledger = scratch_ledger("names");
@@ -313,7 +283,6 @@ fn an_interceptor_that_starts_again_knows_the_names_from_the_ledger() {
                 .decide("CreateSandbox", &create(name, hosts), Caller::Person)
                 .unwrap()
         };
-        // The first sandbox under the name reads the secret and is deleted.
         assert!(matches!(
             create("a", &[CUSTOMERS]),
             Ruling::Approved { revision: 2, .. }
@@ -325,7 +294,6 @@ fn an_interceptor_that_starts_again_knows_the_names_from_the_ledger() {
             adapter.observe("DeleteSandbox", &gone("id-1")).unwrap(),
             Some(4)
         );
-        // The second reads the store, and a third name awaits two sandboxes.
         assert!(matches!(
             create("a", &[DOCS]),
             Ruling::Approved { revision: 5, .. }
@@ -344,7 +312,6 @@ fn an_interceptor_that_starts_again_knows_the_names_from_the_ledger() {
         adapter
             .observe("CreateSandbox", &created("twice", "id-3"))
             .unwrap();
-        // The gateway never asked to create this one. It is asked about, and reported.
         let asked = adapter.decide("UpdateConfig", &widen("old"), Caller::Person);
         assert!(matches!(asked, Ok(Ruling::Unresolved(_))));
         assert_eq!(
@@ -358,8 +325,6 @@ fn an_interceptor_that_starts_again_knows_the_names_from_the_ledger() {
     let decide = |method: &str, operation: Value| {
         adapter.decide(method, &operation, Caller::Person).unwrap()
     };
-    // A report that comes again, of a sandbox that is gone, tells nothing, and one under
-    // a name nothing was created under changes nothing.
     assert_eq!(
         adapter
             .observe("CreateSandbox", &created("a", "id-1"))
@@ -374,8 +339,6 @@ fn an_interceptor_that_starts_again_knows_the_names_from_the_ledger() {
         decide("UpdateConfig", widen("old")),
         Ruling::Unresolved(_)
     ));
-    // The living sandbox under the name is the second, on a node of its own: it can be
-    // given the collector, which the first could not have been.
     let wider = decide("UpdateConfig", widen("a"));
     assert!(
         matches!(wider, Ruling::Approved { revision: 10, .. }),
@@ -390,12 +353,10 @@ fn an_interceptor_that_starts_again_knows_the_names_from_the_ledger() {
         "release-collector",
     ];
     assert!(matches!(writer, Ruling::Rejected { route: found, .. } if found == route));
-    // A name that awaits two sandboxes keeps its node when one of them is gone.
     assert_eq!(
         adapter.observe("DeleteSandbox", &gone("id-3")).unwrap(),
         None
     );
-    // The second sandbox's deletion still ends its grants.
     assert!(
         adapter
             .observe("DeleteSandbox", &gone("id-2"))
@@ -406,7 +367,6 @@ fn an_interceptor_that_starts_again_knows_the_names_from_the_ledger() {
     let grants = outcome.grants;
     assert!(history.edges_in_force("default/a:2").is_empty());
     assert!(!history.edges_in_force("default/twice").is_empty());
-    // A command that reads the ledger takes the name for the same node.
     for (name, node) in [
         ("default/a", "default/a:3"),
         ("default/twice", "default/twice"),
@@ -422,8 +382,6 @@ fn an_interceptor_that_starts_again_knows_the_names_from_the_ledger() {
     );
 }
 
-/// Reports of two sandboxes under one name may come in either order. Neither locks the
-/// other out, and a sandbox may not create one itself.
 #[test]
 fn a_late_report_does_not_take_a_name_from_a_living_sandbox() {
     let ledger = scratch_ledger("late");
@@ -457,15 +415,11 @@ fn a_late_report_does_not_take_a_name_from_a_living_sandbox() {
     assert_eq!(sync("id-2"), Ruling::Unaffected);
     assert_eq!(sync("id-1"), Ruling::Unaffected);
     assert!(matches!(sync("id-9"), Ruling::Unresolved(_)));
-    // A report without an id names no sandbox.
     adapter.observe("CreateSandbox", &created("a", "")).unwrap();
     assert!(matches!(sync(""), Ruling::Unresolved(_)));
-    // Each was recorded once, however often it was reported.
     assert_eq!(verified(&ledger).0.entries.len(), 5);
 }
 
-/// Another process ends grants while an interceptor decides. What is decided for a name is
-/// for the sandbox it stands for in the ledger the decision is recorded in.
 #[test]
 fn a_decision_is_for_the_sandbox_a_name_stands_for_when_it_is_recorded() {
     let ledger = scratch_ledger("interleaved");
@@ -474,8 +428,6 @@ fn a_decision_is_for_the_sandbox_a_name_stands_for_when_it_is_recorded() {
         let made = serving.decide("CreateSandbox", &create(name, &[DOCS]), Caller::Person);
         assert!(matches!(made.unwrap(), Ruling::Approved { .. }));
     };
-    // The end comes first in a third of the rounds, the creation in another, and in the rest
-    // they race.
     let ending = adapter(&ledger);
     for round in 0..200 {
         let (name, id) = (format!("n{round}"), format!("id-{round}"));
@@ -494,16 +446,16 @@ fn a_decision_is_for_the_sandbox_a_name_stands_for_when_it_is_recorded() {
             }),
         };
     }
-    // Each grant is of the node the name stood for by the entries before it.
     let (history, _) = verified(&ledger);
     let mut ended = std::collections::BTreeSet::new();
     let mut after = 0;
     for entry in &history.entries[1..] {
         let basis = entry.basis.as_ref().unwrap();
         let record = openshell::Basis::read(basis).unwrap();
-        let node = match ended.contains(&record.sandbox_name) {
-            true => format!("{}:2", record.sandbox_name),
-            false => record.sandbox_name.clone(),
+        let node = if ended.contains(&record.sandbox_name) {
+            format!("{}:2", record.sandbox_name)
+        } else {
+            record.sandbox_name.clone()
         };
         assert_eq!(record.node, node);
         after += usize::from(node != record.sandbox_name);
@@ -514,8 +466,6 @@ fn a_decision_is_for_the_sandbox_a_name_stands_for_when_it_is_recorded() {
     assert!((67..=133).contains(&after), "{after} of 200 came after");
 }
 
-/// The gateway looks a sandbox up by its name once a change was let through, and by then the
-/// name may be of the next sandbox. So a name that was given back rests for a while.
 #[test]
 fn a_change_on_its_way_does_not_reach_the_next_sandbox_of_the_name() {
     let ledger = scratch_ledger("settling");
@@ -528,7 +478,7 @@ fn a_change_on_its_way_does_not_reach_the_next_sandbox_of_the_name() {
     };
     let rests = |ruling: Ruling| match ruling {
         Ruling::Unresolved(reason) => {
-            assert!(reason.contains("may still be on its way"), "{reason}")
+            assert!(reason.contains("may still be on its way"), "{reason}");
         }
         other => panic!("{other:?}"),
     };
@@ -538,13 +488,11 @@ fn a_change_on_its_way_does_not_reach_the_next_sandbox_of_the_name() {
         let gone = deleted(id, "DELETION_OUTCOME_COMPLETED");
         assert!(serving.observe("DeleteSandbox", &gone).unwrap().is_some());
     };
-    // A name nobody had before is free at once.
     approved(make(&serving, &[DOCS]));
     serving
         .observe("CreateSandbox", &created("a", "id-1"))
         .unwrap();
     end(&serving, "id-1");
-    // One that starts again does not know what the last one let through.
     rests(make(&serving, &[CUSTOMERS]));
 
     let settles = Duration::from_millis(400);
@@ -554,7 +502,6 @@ fn a_change_on_its_way_does_not_reach_the_next_sandbox_of_the_name() {
     serving
         .observe("CreateSandbox", &created("a", "id-2"))
         .unwrap();
-    // The gateway holds a sandbox that asks to its own id, so its changes do not count.
     let same = update("a", json!({"policy": policy(&[CUSTOMERS])}));
     let own = serving
         .decide("UpdateConfig", &same, Caller::Sandbox("id-2"))
@@ -565,7 +512,6 @@ fn a_change_on_its_way_does_not_reach_the_next_sandbox_of_the_name() {
     serving
         .observe("CreateSandbox", &created("a", "id-3"))
         .unwrap();
-    // A person's change may be on its way though it tells nothing new.
     let again = serving
         .decide("UpdateConfig", &same, Caller::Person)
         .unwrap();

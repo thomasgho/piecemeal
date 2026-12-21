@@ -1,5 +1,3 @@
-//! The command itself, and plans written by hand.
-
 use crate::support::command::run;
 use std::process::Command;
 

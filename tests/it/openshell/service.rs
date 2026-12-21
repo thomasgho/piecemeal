@@ -1,5 +1,3 @@
-//! The installed command as an interceptor, asked over its socket as a gateway would.
-
 use crate::support::command::installed;
 use crate::support::gateway::create;
 use crate::support::served::{Served, structure};
@@ -17,8 +15,6 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-/// What `serve --enforce` says when it refuses to start. One that starts instead is
-/// stopped, so that a fault fails the test and does not hang it.
 fn refuses_to_serve(state: &Path, catalog: &str) -> String {
     refuses_with(state, &["--enforce", "--catalog", catalog])
 }
@@ -119,7 +115,10 @@ fn a_gateway_that_needs_what_is_not_offered_is_told_so() {
     let gateway = |major: u32, required: &[&str]| DescribeRequest {
         gateway: Some(PeerMetadata {
             protocol_version: Some(ProtocolVersion { major, minor: 3 }),
-            required_capabilities: required.iter().map(|needed| needed.to_string()).collect(),
+            required_capabilities: required
+                .iter()
+                .map(std::string::ToString::to_string)
+                .collect(),
             ..Default::default()
         }),
     };
@@ -137,7 +136,6 @@ fn a_gateway_that_needs_what_is_not_offered_is_told_so() {
 #[test]
 fn an_import_is_labelled_and_a_probe_answered() {
     let served = Served::start("labelled", &["--enforce"]);
-    // An import is made to say which profile it is of, which its report does not.
     let import = json!({"workspaceScope": {"workspace": "team"},
         "profiles": [{"profile": {"id": "git", "annotations": {"own": "1"}}}]});
     let refused = served.evaluate("ImportProviderProfiles", "user", import.clone());
@@ -155,7 +153,6 @@ fn an_import_is_labelled_and_a_probe_answered() {
     );
     let labelled = json!({"own": "1", "piecemeal/profile": "team/git"});
     assert_eq!(patch.value, Some(from_json(&labelled)));
-    // What asks whose interceptor this is is refused, and by nothing else than an answer.
     let probe = json!({"profiles": [{"profile": {"id": "piecemeal:0"}}]});
     for answer in [
         served.modify("ImportProviderProfiles", probe.clone()),
@@ -172,8 +169,6 @@ fn an_import_is_labelled_and_a_probe_answered() {
     served.stop();
 }
 
-/// The caller learns the route, but of the sandboxes only those of the workspace it acts in,
-/// and a sandbox that asks for itself learns nothing of the fleet.
 #[test]
 fn a_refusal_says_what_its_caller_may_know() {
     let served = Served::start("refusals", &["--enforce"]);
@@ -198,7 +193,6 @@ fn a_refusal_says_what_its_caller_may_know() {
          default/writer → docs → default/publisher → release-collector"
     );
 
-    // A sandbox asking for itself is told that it was refused, not what else there is.
     let hidden = served.evaluate("CreateSandbox", "sandbox", create("probe", &["10.0.5.20"]));
     assert_eq!(hidden.reason, "PM002: the change cannot be classified");
 
@@ -212,8 +206,6 @@ fn a_refusal_says_what_its_caller_may_know() {
         "{}",
         unlisted.reason
     );
-    // Where the sandbox asked about reaches public itself, the caller is told which of its
-    // destinations nobody listed.
     let open = served.evaluate(
         "CreateSandbox",
         "user",
@@ -224,7 +216,6 @@ fn a_refusal_says_what_its_caller_may_know() {
         "PM001: this would let customer-data reach public: customer-data → default/leaky → \
          public. public here is example.com:443, pypi.org:443"
     );
-    // A route names the sandboxes of the workspace the caller acts in, and no others.
     let mut elsewhere = create("publisher", &[DOCS, COLLECTOR]);
     elsewhere["workspaceScope"]["workspace"] = json!("partners");
     let elsewhere = served.evaluate("CreateSandbox", "user", elsewhere);
@@ -258,7 +249,6 @@ fn what_is_not_asked_about_is_not_approved() {
         "{}",
         foreign.reason
     );
-    // A phase that is not bound is not answered, so that the gateway does not go on.
     other.phase = None;
     let unasked = served.answer(other);
     assert_eq!(unasked.unwrap_err().code(), tonic::Code::InvalidArgument);
@@ -274,8 +264,6 @@ fn a_sandbox_speaks_for_itself_once_it_is_reported() {
         create("writer", &[CUSTOMERS, DOCS]),
     );
     assert!(writer.allowed);
-    // A sandbox sends its policy as it starts. Until the gateway has reported creating the
-    // sandbox, nobody speaks for its name.
     let policy = create("writer", &[CUSTOMERS, DOCS])["spec"]["policy"].clone();
     let scope = json!({"workspace": "default"});
     let sync = json!({"sandbox": "writer", "workspaceScope": scope, "policy": policy});
@@ -288,19 +276,15 @@ fn a_sandbox_speaks_for_itself_once_it_is_reported() {
         "{}",
         early.reason
     );
-    // The gateway reports the writer created and then deleted, which ends its grants.
     let metadata = json!({"id": "id-1", "name": "writer", "workspace": "default"});
     let created = served.observe("CreateSandbox", json!({"sandbox": {"metadata": metadata}}));
     assert!(created.allowed);
     assert_eq!(created.log_annotations["piecemeal.decision"], "observed");
-    // Now the writer is the sandbox with that id, and its policy is in force already.
-    // Another sandbox does not speak for it.
     let own = served.evaluate("UpdateConfig", "sandbox", sync.clone());
     assert!(own.allowed);
     assert_eq!(own.log_annotations["piecemeal.decision"], "unaffected");
     let other = served.evaluate_as("UpdateConfig", "sandbox", "id-2", sync.clone());
     assert!(!other.allowed);
-    // Neither does a caller of a kind that is not known to be a person.
     assert!(
         !served
             .evaluate_as("UpdateConfig", "supervisor", "", sync.clone())
@@ -316,7 +300,6 @@ fn a_sandbox_speaks_for_itself_once_it_is_reported() {
     );
     assert_eq!(own.log_annotations["piecemeal.revision"], "4");
     let completed = json!({"sandboxId": "id-1", "outcome": "DELETION_OUTCOME_COMPLETED"});
-    // Only the service that keeps the sandboxes says when one is gone.
     let foreign = InterceptorEvaluation {
         service: "openshell.v1.SandboxUpdates".into(),
         method: "DeleteSandbox".into(),
@@ -341,14 +324,11 @@ fn what_an_interceptor_keeps_is_its_owners_alone() {
     assert!(!state.join("interceptor.sock").exists());
     let ledger = fs::metadata(state.join("ledger.sqlite")).unwrap();
     assert_eq!(ledger.permissions().mode() & 0o777, 0o600);
-    // A state directory others can write to could be given an older ledger.
     fs::set_permissions(&state, fs::Permissions::from_mode(0o750)).unwrap();
     let message = refuses_to_serve(&state, "examples/release/piecemeal.yaml");
     assert!(message.contains("open to other users"), "{message}");
 }
 
-/// A ledger that was lost, cut to nothing or put back as it was does not pass for the one that
-/// was served.
 #[test]
 fn an_interceptor_notices_that_its_ledger_is_not_the_one_it_kept() {
     let served = Served::start("kept", &["--enforce"]);
@@ -372,7 +352,6 @@ fn an_interceptor_notices_that_its_ledger_is_not_the_one_it_kept() {
     let message = refuses_with(&state, &expecting(&second).split(' ').collect::<Vec<_>>());
     assert!(message.contains("not the expected one"), "{message}");
 
-    // A ledger that was being created when the process was killed is an empty file.
     fs::write(&ledger, "").unwrap();
     let lost = refuses_to_serve(&state, catalog);
     assert!(lost.contains("there is no history here"), "{lost}");
@@ -407,7 +386,6 @@ fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
     assert_eq!(unlisted.log_annotations["piecemeal.decision"], "unresolved");
 
     let state = served.stop();
-    // A trace holds what sandboxes are given, so one that others can read is not added to.
     fs::set_permissions(&trace, fs::Permissions::from_mode(0o644)).unwrap();
     let flags = [
         "--catalog",
@@ -417,12 +395,10 @@ fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
     ];
     assert!(refuses_with(&state, &flags).contains("open to other users"));
     fs::set_permissions(&trace, fs::Permissions::from_mode(0o600)).unwrap();
-    // A state that was lost does not pass for a new one.
     let catalog = "examples/release/piecemeal.yaml";
     let lost = refuses_to_serve(&state.join("elsewhere"), catalog);
     assert!(lost.contains("there is no history here"), "{lost}");
     assert!(!state.join("elsewhere").exists());
-    // The other files of the state do not stand in for its ledger.
     let ledger = state.join("ledger.sqlite");
     fs::rename(&ledger, state.join("kept")).unwrap();
     assert!(state.join("lock").exists());
@@ -435,7 +411,6 @@ fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
         .output()
         .unwrap();
     assert_eq!(again.status.code(), Some(2));
-    // What was recorded while nothing was enforced knows less than the fleet does.
     let message = refuses_to_serve(&state, "examples/release/piecemeal.yaml");
     assert!(message.contains("started in advisory mode"), "{message}");
     let traced: Vec<Value> = fs::read_to_string(&trace)
@@ -452,8 +427,6 @@ fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
     assert_eq!(mode & 0o777, 0o600);
 }
 
-/// An operator who trusts a host that a sandbox uses stops the interceptor, puts the new
-/// catalog to the history, and starts it again on the ledger that results.
 #[test]
 fn a_served_ledger_is_decided_again_under_another_catalog() {
     let catalog = "examples/release/piecemeal.yaml";
@@ -482,7 +455,6 @@ fn a_served_ledger_is_decided_again_under_another_catalog() {
             .output()
             .unwrap()
     };
-    // One interceptor serves a state, held by a lock and not by the socket's file.
     let config = "examples/release/piecemeal.yaml";
     fs::rename(served.socket(), served.state.join("moved.sock")).unwrap();
     let second = refuses_to_serve(&served.state, config);
@@ -496,9 +468,7 @@ fn a_served_ledger_is_decided_again_under_another_catalog() {
     assert!(String::from_utf8_lossy(&serving.stderr).contains("Stop it first"));
 
     let state = served.stop();
-    // What a rebase that was cut short left behind is cleared away by the next.
     fs::write(state.join("ledger.sqlite.rebased"), "").unwrap();
-    // A file that happens to have the name the ledger is kept under is not taken for it.
     let ledger = state.join("ledger.sqlite");
     let backup = format!("ledger.sqlite.{}", &head(&state)[..12]);
     fs::write(state.join(&backup), "something else").unwrap();
@@ -508,7 +478,6 @@ fn a_served_ledger_is_decided_again_under_another_catalog() {
     assert!(blocked.contains(&backup), "{blocked}");
     let before = fs::read(&ledger).unwrap();
     fs::remove_file(state.join(&backup)).unwrap();
-    // Nor is a link, which would lead to the new ledger once that is in its place.
     std::os::unix::fs::symlink("ledger.sqlite", state.join(&backup)).unwrap();
     assert_eq!(rebase(&state).status.code(), Some(2));
     assert_eq!(fs::read(&ledger).unwrap(), before);
@@ -524,7 +493,6 @@ fn a_served_ledger_is_decided_again_under_another_catalog() {
     assert_eq!(fs::read(state.join(&backup)).unwrap(), before);
     assert_ne!(fs::read(&ledger).unwrap(), before);
 
-    // Under the old catalog the new ledger is another fleet's, and is not served.
     let message = refuses_to_serve(&state, catalog);
     assert!(
         message.contains("started with another catalog"),
@@ -536,7 +504,6 @@ fn a_served_ledger_is_decided_again_under_another_catalog() {
         &["--enforce", "--catalog", trusting.to_str().unwrap()],
     );
     assert!(agent(&again, &["pypi.org", CUSTOMERS]).allowed);
-    // The record of names followed the ledger, so the reader's deletion ends its grants.
     let gone = json!({"sandboxId": "id-7", "outcome": "DELETION_OUTCOME_COMPLETED"});
     let ended = again.observe("DeleteSandbox", gone);
     assert!(ended.log_annotations.contains_key("piecemeal.revision"));

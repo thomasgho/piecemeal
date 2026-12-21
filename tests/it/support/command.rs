@@ -1,5 +1,3 @@
-//! The installed command, run as a person or a script runs it.
-
 use serde_json::Value;
 use std::fs;
 use std::io::Write;
@@ -13,7 +11,6 @@ pub fn run(command: &mut Command, input: &str) -> Output {
         .stderr(Stdio::piped())
         .spawn()
         .unwrap_or_else(|error| panic!("cannot run {command:?}: {error}"));
-    // A command that reads no input may exit before all of it is written.
     let _ = child.stdin.take().unwrap().write_all(input.as_bytes());
     child.wait_with_output().unwrap()
 }
@@ -22,7 +19,6 @@ pub fn installed() -> PathBuf {
     fs::canonicalize("dist/bin/piecemeal").unwrap()
 }
 
-/// Runs the command on a ledger. Verifying an exported history needs none.
 pub fn on_ledger(args: &[&str], ledger: &Path, input: &str) -> Output {
     with_command(&installed(), args, ledger, input)
 }

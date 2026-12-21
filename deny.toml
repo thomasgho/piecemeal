@@ -1,5 +1,3 @@
-# What dependencies may be, as cargo-deny checks it: maintained, without a known
-# vulnerability, from crates.io, and under a licence that goes with Apache-2.0.
 [graph]
 targets = ["x86_64-unknown-linux-gnu"]
 all-features = true

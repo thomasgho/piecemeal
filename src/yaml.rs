@@ -6,12 +6,6 @@ use serde_saphyr::{
 };
 use std::io::Read;
 
-/// Reads one YAML document of at most `limit` bytes.
-///
-/// The files come from people and agents, and are read strictly. A key may not appear twice.
-/// Text that YAML could also read as a number, a boolean or null must be quoted, so that a
-/// name is what its author sees. The library's limits on nesting, aliases and the number of
-/// values stop a small file from growing without bound.
 pub(crate) fn read<T: DeserializeOwned>(input: impl Read, limit: usize) -> Result<T> {
     let options = options! {
         budget: budget! {

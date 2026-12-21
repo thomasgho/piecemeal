@@ -2,11 +2,13 @@ use super::Providers;
 use crate::openshell::events::{Event, RecordedEndpoint};
 
 fn at(hosts: &[&str]) -> Vec<RecordedEndpoint> {
-    let reached = |host: &&str| RecordedEndpoint {
-        host: host.to_string(),
-        ports: vec![443],
-    };
-    hosts.iter().map(reached).collect()
+    hosts
+        .iter()
+        .map(|host| RecordedEndpoint {
+            host: host.to_string(),
+            ports: vec![443],
+        })
+        .collect()
 }
 
 fn asked(profile: &str, hosts: &[&str]) -> Event {
@@ -45,8 +47,6 @@ fn hosts(providers: &Providers, provider: &str) -> Vec<String> {
     reached.into_iter().map(|reached| reached.host).collect()
 }
 
-/// A profile and a provider are known once the gateway reports them. Until then there may be
-/// an older one under the name.
 #[test]
 fn a_provider_reaches_what_its_profile_names_once_both_are_reported() {
     let mut providers = of([asked("team/git", &["git.test"])]);
@@ -77,8 +77,6 @@ fn a_provider_reaches_what_its_profile_names_once_both_are_reported() {
     assert_eq!(hosts(&providers, "team/mine"), ["git.test"]);
 }
 
-/// Which of the changes let through the gateway made last is not known, and a provider of
-/// a workspace falls back on the platform's profile.
 #[test]
 fn a_provider_counts_for_all_it_could_ever_reach() {
     let events = [
@@ -97,7 +95,6 @@ fn a_provider_counts_for_all_it_could_ever_reach() {
     let [again, _] = provider("team/mine", "other/git");
     providers.apply(&again);
     assert_eq!(hosts(&providers, "team/mine").len(), 4);
-    // One of the platform's own scope never means a workspace's.
     let events = [
         asked("team/git", &["a.test"]),
         asked("git", &["c.test"]),
@@ -107,8 +104,6 @@ fn a_provider_counts_for_all_it_could_ever_reach() {
     assert_eq!(hosts(&providers, "team/mine"), ["c.test"]);
 }
 
-/// What would come to every sandbox that has a provider is not decided for each, so it is
-/// refused while one has it.
 #[test]
 fn a_profile_or_provider_in_use_is_not_widened() {
     let events = [
@@ -150,8 +145,6 @@ fn a_profile_or_provider_in_use_is_not_widened() {
     assert_eq!(providers.check_provider("team/mine", "team/other"), Ok(()));
 }
 
-/// A report counts once, for a profile that was let through. An import that covers one of the
-/// platform's nobody saw could give way to it later.
 #[test]
 fn an_import_is_known_once_and_not_over_an_unknown_one() {
     let mut providers = of([asked("a/git", &["x.test"])]);

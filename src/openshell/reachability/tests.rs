@@ -88,7 +88,7 @@ fn the_release_policies_become_the_edges_of_the_release_plan() {
 #[test]
 fn each_destination_is_classified_by_the_catalog() {
     let store = "{host: docs.internal.test, port: 443, access: read-only, protocol: rest, \
-                 enforcement: enforce}";
+            enforcement: enforce}";
     let all = vec![
         "box>docs",
         "box>public",
@@ -247,8 +247,6 @@ fn a_destination_that_cannot_be_classified_is_never_guessed() {
     assert_eq!(many.unwrap_err().kind(), ErrorKind::Invalid);
 }
 
-/// What was released for a sink is a node that holds no secret. Who reads it may send to
-/// that sink and nowhere else.
 #[test]
 fn a_reader_of_what_was_released_may_send_to_its_sink_only() {
     let serving = CATALOG.replace(
@@ -276,7 +274,6 @@ fn a_reader_of_what_was_released_may_send_to_its_sink_only() {
     all.insert(sent);
     assert_eq!(reached(&both).unwrap(), all);
     assert_eq!(reached(&both[..1]).unwrap(), BTreeSet::from(released));
-    // A trusted host keeps nothing, so it is no way on.
     assert!(reached(&["releases.internal.test", "inference.internal.test"]).is_ok());
     for (beyond, reason) in [
         ("docs.internal.test", "reach docs"),
@@ -296,10 +293,8 @@ fn a_reader_of_what_was_released_may_send_to_its_sink_only() {
             other => panic!("{beyond}: {other:?}"),
         }
     }
-    // Whether a reader of a secret may have it too is the kernel's to decide.
     let insider = reached(&["releases.internal.test", "customers.internal.test"]);
     assert_eq!(insider.unwrap().len(), 3);
-    // Two sinks' releases may not be read together, whichever is listed first.
     let other = serving.replace(
         "endpoint: https://other.public.test",
         "endpoint: https://other.public.test\n    releases: https://a-releases.internal.test",
@@ -311,7 +306,8 @@ fn a_reader_of_what_was_released_may_send_to_its_sink_only() {
         "inference.internal.test",
     ] {
         let hosts = ["releases.internal.test", "a-releases.internal.test", sink];
-        let endpoints: Vec<_> = (hosts.iter())
+        let endpoints: Vec<_> = hosts
+            .iter()
             .map(|host| format!("{{host: '{host}', port: 443}}"))
             .collect();
         let both = edges(&catalog, "box", &policy(&endpoints.join(", ")));
@@ -387,7 +383,6 @@ fn a_policy_openshell_would_not_read_is_refused() {
     }
 }
 
-/// A small generator, so that a failure can be reproduced from its seed.
 struct Random(u64);
 
 impl Random {
@@ -402,9 +397,6 @@ impl Random {
     }
 }
 
-/// What a pattern admits, worked out the slow way and apart from `matches`. It shares the
-/// reading of `*` as any run of characters. That reading is checked against OpenShell's
-/// own, narrower one in `any_run_covers_what_openshell_matches`.
 fn admits(pattern: &str, host: &str) -> bool {
     match pattern.split_once('*') {
         None => pattern == host,
@@ -415,16 +407,14 @@ fn admits(pattern: &str, host: &str) -> bool {
     }
 }
 
-/// OpenShell's matching as its documentation gives it: `*` within one label, `**` as a whole
-/// first label for one or more labels.
 fn openshell_admits(pattern: &str, host: &str) -> bool {
     let label = |pattern: &str, label: &str| !label.contains('.') && admits(pattern, label);
     match pattern.split_once('.') {
-        Some(("**", rest)) => {
-            let cuts = host.match_indices('.').map(|(at, _)| at);
-            cuts.into_iter()
-                .any(|at| openshell_admits(rest, &host[at + 1..]))
-        }
+        Some(("**", rest)) => host
+            .match_indices('.')
+            .map(|(at, _)| at)
+            .into_iter()
+            .any(|at| openshell_admits(rest, &host[at + 1..])),
         Some((first, rest)) => host
             .split_once('.')
             .is_some_and(|(head, tail)| label(first, head) && openshell_admits(rest, tail)),
@@ -437,8 +427,10 @@ fn any_run_covers_what_openshell_matches() {
     let alphabet = ["a", "b", ".", "*"];
     let mut words = vec![String::new()];
     for _ in 0..5 {
-        let longer = |word: &String| alphabet.map(|c| format!("{word}{c}"));
-        let next: Vec<String> = words.iter().flat_map(longer).collect();
+        let next: Vec<String> = words
+            .iter()
+            .flat_map(|word| alphabet.map(|c| format!("{word}{c}")))
+            .collect();
         words.extend(next);
     }
     words.sort();
@@ -547,19 +539,16 @@ fn every_connection_a_policy_admits_is_covered_by_an_edge() {
             .collect();
         let admitted = |pattern: &str, host: &str| admits(&pattern.to_lowercase(), host);
         let Ok(edges) = edges(catalog, "box", &written(&endpoints)) else {
-            // A refusal must have a cause: some admitted connection to a listed host on a
-            // port the catalog does not list.
             let cause = endpoints.iter().any(|(pattern, ports)| {
-                let unlisted = |host: &&str| {
-                    catalog.lists_host(host)
-                        && !ports
-                            .iter()
-                            .all(|port| catalog.role_of(host, *port).is_some())
-                };
                 HOSTS
                     .iter()
                     .filter(|host| admitted(pattern, host))
-                    .any(unlisted)
+                    .any(|host| {
+                        catalog.lists_host(host)
+                            && !ports
+                                .iter()
+                                .all(|port| catalog.role_of(host, *port).is_some())
+                    })
             });
             assert!(cause, "round {round}: {endpoints:?}");
             refused += 1;
@@ -592,7 +581,6 @@ fn every_connection_a_policy_admits_is_covered_by_an_edge() {
             }
         }
 
-        // Adding an endpoint never takes an edge away, and their order does not matter.
         let mut more = endpoints.clone();
         more.push(endpoint(&mut random));
         if let Ok(wider) = super::edges(catalog, "box", &written(&more)) {

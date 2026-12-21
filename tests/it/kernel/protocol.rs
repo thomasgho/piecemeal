@@ -121,7 +121,6 @@ fn the_kernel_answers_the_fixture_request_with_the_fixture_response() {
 fn the_kernel_refuses_a_request_it_cannot_read_in_full() {
     let valid = "piecemeal/1\nsources s\nsinks t\nadd s a\n";
     assert!(kernel(valid).status.success());
-    // A change may add nothing. It is recorded for what it was decided from.
     let nothing = kernel("piecemeal/1\nsources s\nsinks t\nadd\nadd s a\n");
     let answered = String::from_utf8(nothing.stdout).unwrap();
     assert!(
@@ -168,8 +167,6 @@ fn the_kernel_refuses_a_request_it_cannot_read_in_full() {
     }
 }
 
-/// A recorded decision that is not the kernel's own is found, also where the route is a
-/// real one, or only the list of newly exposed nodes is cut short.
 #[test]
 fn a_recorded_decision_the_kernel_would_not_make_is_found() {
     let recorded = |first: &str, second: &str| {

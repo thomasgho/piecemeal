@@ -11,8 +11,6 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 const APPLICATION_ID: i64 = 0x504d_4c31; // "PML1"
-/// How long a command waits for the lock. The one before it may hold it for minutes, while
-/// it replays a long history.
 const LOCK_WAIT: Duration = Duration::from_secs(600);
 const SCHEMA: [&str; 6] = [
     "CREATE TABLE fleet (
@@ -39,8 +37,6 @@ const SCHEMA: [&str; 6] = [
   BEGIN SELECT RAISE(ABORT, 'entries are append-only'); END",
 ];
 
-/// Where a command finds its ledger, and the head the ledger must have. Only a head that was
-/// noted elsewhere can show that the file was replaced by an older one.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LedgerFile {
     pub path: PathBuf,
@@ -59,9 +55,7 @@ impl LedgerFile {
     }
 }
 
-/// Reads the recorded history without asking the kernel about it.
 pub fn read_unverified(ledger: &LedgerFile) -> Result<History> {
-    // Opened for writing if possible, so that SQLite can undo an interrupted write.
     let mut connection = connect(&ledger.path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .or_else(|_| connect(&ledger.path, OpenFlags::SQLITE_OPEN_READ_ONLY))?;
     let snapshot = connection.transaction().map_err(Error::ledger)?;
@@ -70,8 +64,6 @@ pub fn read_unverified(ledger: &LedgerFile) -> Result<History> {
     Ok(history)
 }
 
-/// Reads the recorded history and the state it leaves, once the kernel has decided every
-/// entry as it was recorded.
 pub fn read_verified(kernel: &Kernel, ledger: &LedgerFile) -> Result<(History, Outcome)> {
     let history = read_unverified(ledger)?;
     match history.replay(kernel)? {
@@ -80,7 +72,6 @@ pub fn read_verified(kernel: &Kernel, ledger: &LedgerFile) -> Result<(History, O
     }
 }
 
-/// Decides a plan on top of a ledger without recording it.
 pub fn preview(kernel: &Kernel, ledger: &LedgerFile, plan: &Plan) -> Result<RecordedDecisions> {
     let history = read_unverified(ledger)?;
     Ok(RecordedDecisions {
@@ -90,8 +81,6 @@ pub fn preview(kernel: &Kernel, ledger: &LedgerFile, plan: &Plan) -> Result<Reco
     })
 }
 
-/// Decides a plan on top of a ledger and records every step, or none if one cannot be
-/// decided. With `create` the ledger must be new, and without it the ledger must exist.
 pub fn record(
     kernel: &Kernel,
     ledger: &LedgerFile,
@@ -109,7 +98,6 @@ pub fn record(
     }
     let file = file_id(path)?;
     let mut connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
-    // The write lock is held while the kernel runs, so that commands wait for each other.
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(Error::ledger)?;
@@ -146,9 +134,6 @@ pub fn record(
     })
 }
 
-/// Runs `action` with the ledger's write lock held, if the ledger still has this head. This
-/// is how another file is put in its place: a process that was waiting to write then finds
-/// the file replaced.
 pub fn with_lock_at_head<T>(
     path: &Path,
     head: &str,
@@ -166,7 +151,7 @@ pub fn with_lock_at_head<T>(
 }
 
 pub(super) fn connect(path: &Path, flags: OpenFlags) -> Result<Connection> {
-    // SQLite gives an empty name, ":memory:" and "file:" names meanings of their own.
+    // SQLite gives "", ":memory:" and "file:" names special meanings.
     if path.as_os_str().is_empty() {
         return error::invalid("the ledger needs a file name");
     }
@@ -176,14 +161,11 @@ pub(super) fn connect(path: &Path, flags: OpenFlags) -> Result<Connection> {
     Ok(connection)
 }
 
-/// The device and inode of the file a path leads to.
 pub(super) fn file_id(path: &Path) -> Result<(u64, u64)> {
     let file = fs::metadata(path).map_err(Error::ledger)?;
     Ok((file.dev(), file.ino()))
 }
 
-/// Creates an empty file for a ledger, if there is no file. It says who can reach what, so
-/// only its owner may read it.
 pub(super) fn create_private(path: &Path) -> Result<()> {
     let mut options = OpenOptions::new();
     match options.write(true).create_new(true).mode(0o600).open(path) {
@@ -192,7 +174,6 @@ pub(super) fn create_private(path: &Path) -> Result<()> {
     }
 }
 
-/// False for an empty file. A file that holds anything else is an error.
 pub(super) fn is_ledger(connection: &Connection) -> Result<bool> {
     let pragma = |name: &str| {
         connection
@@ -212,7 +193,6 @@ pub(super) fn is_ledger(connection: &Connection) -> Result<bool> {
     Ok(true)
 }
 
-/// Creates the tables of a history that has no entries yet.
 pub(super) fn initialize(transaction: &Connection, history: &History) -> Result<()> {
     transaction
         .execute_batch(&SCHEMA.join(";\n"))
@@ -237,8 +217,6 @@ pub(super) fn initialize(transaction: &Connection, history: &History) -> Result<
     Ok(())
 }
 
-/// Refuses a ledger whose tables or triggers are not exactly those `initialize` creates.
-/// Without the triggers an entry could be rewritten.
 fn check_schema(connection: &Connection) -> Result<()> {
     let objects: Vec<(String, Option<String>)> = connection
         .prepare("SELECT name, sql FROM sqlite_schema")
@@ -248,7 +226,6 @@ fn check_schema(connection: &Connection) -> Result<()> {
                 .collect()
         })
         .map_err(Error::ledger)?;
-    // SQLite keeps the "sqlite_" prefix for its own tables, such as statistics.
     let mut schema: Vec<String> = objects
         .into_iter()
         .filter(|(name, _)| !name.starts_with("sqlite_"))
@@ -263,7 +240,6 @@ fn check_schema(connection: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Reads the whole history, or none from an empty file.
 pub(super) fn read_history(connection: &Connection) -> Result<Option<History>> {
     if !is_ledger(connection)? {
         return Ok(None);
@@ -287,8 +263,6 @@ pub(super) fn read_history(connection: &Connection) -> Result<Option<History>> {
     Ok(Some(history))
 }
 
-/// Adds the entries that the file holds beyond those of `history`. Each must hash to the
-/// head stored with it. The earlier entries are not read again.
 pub(super) fn read_new_entries(connection: &Connection, history: &mut History) -> Result<()> {
     let mut statement = connection
         .prepare(
@@ -309,11 +283,13 @@ pub(super) fn read_new_entries(connection: &Connection, history: &mut History) -
         .map_err(Error::ledger)?;
     for row in rows {
         let (revision, change, decision, basis, head) = row.map_err(Error::ledger)?;
-        let read = |text: &String| serde_json::from_str(text).map_err(Error::ledger);
         history.push(Entry {
             change: serde_json::from_str(&change).map_err(Error::ledger)?,
             decision: serde_json::from_str(&decision).map_err(Error::ledger)?,
-            basis: basis.as_ref().map(read).transpose()?,
+            basis: basis
+                .as_ref()
+                .map(|text| serde_json::from_str(text).map_err(Error::ledger))
+                .transpose()?,
         })?;
         if revision != history.entries.len() as i64 || head != history.head {
             return error::ledger(format!(
@@ -324,7 +300,6 @@ pub(super) fn read_new_entries(connection: &Connection, history: &mut History) -
     Ok(())
 }
 
-/// Adds an entry to the history and to the file, with the head it leads to.
 pub(super) fn insert_entry(
     transaction: &Connection,
     history: &mut History,
@@ -347,7 +322,6 @@ pub(super) fn insert_entry(
     }
 }
 
-/// The last revision in the file and its head.
 pub(super) fn last_entry(connection: &Connection) -> Result<Option<(usize, String)>> {
     connection
         .query_row(

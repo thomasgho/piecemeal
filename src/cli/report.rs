@@ -21,7 +21,6 @@ fn decision_text(step: usize, decision: &Decision) -> String {
     }
 }
 
-/// A decision, as `--json` prints it.
 #[derive(Serialize)]
 #[serde(tag = "decision", rename_all = "snake_case")]
 enum DecisionJson<'a> {
@@ -123,7 +122,6 @@ pub(super) fn status_json(history: &History, outcome: &Outcome) -> String {
     .to_string()
 }
 
-/// What an entry was decided from, in the words of the adapter that recorded it.
 fn basis_text(basis: &Value) -> String {
     match Basis::read(basis) {
         Some(basis) => basis.to_string(),
@@ -131,13 +129,13 @@ fn basis_text(basis: &Value) -> String {
     }
 }
 
-/// Where each edge of a rejected revision's route came from.
 fn route_text(revision: usize, route: &[(Edge, usize)]) -> Vec<String> {
     let step = |(index, ([from, to], granted)): (usize, &(Edge, usize))| {
         let label = if index == 0 { "Route   " } else { "        " };
-        let origin = match *granted == revision {
-            true => "requested here".to_string(),
-            false => format!("granted at revision {granted}"),
+        let origin = if *granted == revision {
+            "requested here".to_string()
+        } else {
+            format!("granted at revision {granted}")
         };
         format!("{label} {from} → {to}  {origin}")
     };
@@ -151,9 +149,10 @@ pub(super) fn entry_text(revision: usize, entry: &Entry, file: &Path, history: &
     };
     let mut lines = vec![
         format!("Revision {revision} of {}", file.display()),
-        match changed.is_empty() {
-            true => "Change   none: recorded for what it was decided from".to_string(),
-            false => format!("Change   {verb} {}", edges(changed).join(", ")),
+        if changed.is_empty() {
+            "Change   none: recorded for what it was decided from".to_string()
+        } else {
+            format!("Change   {verb} {}", edges(changed).join(", "))
         },
     ];
     if let Some(basis) = &entry.basis {
@@ -185,14 +184,16 @@ pub(super) fn entry_json(revision: usize, entry: &Entry, history: &History) -> S
         #[serde(skip_serializing_if = "Option::is_none")]
         basis: Option<&'a Value>,
     }
-    let edge = |(edge, granted_at)| RouteEdge { edge, granted_at };
     let route = history.route_with_revisions(revision);
     json!(Report {
         version: 1,
         revision,
         change: &entry.change,
         decision: DecisionJson::from(&entry.decision),
-        route_edges: route.map(|route| route.into_iter().map(edge).collect()),
+        route_edges: route.map(|route| route
+            .into_iter()
+            .map(|(edge, granted_at)| RouteEdge { edge, granted_at })
+            .collect()),
         basis: entry.basis.as_ref(),
     })
     .to_string()

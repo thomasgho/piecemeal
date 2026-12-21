@@ -20,7 +20,6 @@ pub const PROTOCOL: &str = "piecemeal/1";
 const PINNED: Option<&str> = option_env!("PIECEMEAL_KERNEL_SHA256");
 const MAX_KERNEL: u64 = 64 * 1024 * 1024;
 
-// A release is built by `make build`, which records the kernel it installs.
 const _: () = assert!(
     match PINNED {
         Some(digest) => digest.len() == 64,
@@ -38,7 +37,6 @@ steps:
   - add: [[worker, public], [public, mirror]]
 ";
 
-// A long history is decided from its first change, so the deadline grows with it.
 const STEP_ALLOWANCE: Duration = Duration::from_millis(20);
 
 #[derive(Clone)]
@@ -49,38 +47,28 @@ pub struct Kernel {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Decision {
-    /// The nodes the change newly exposes.
     Approve(Vec<String>),
-    /// A route from a source to a sink that the change would complete.
     Reject(Vec<String>),
 }
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct Outcome {
     pub decisions: Vec<Decision>,
-    /// The grants in force after the last change.
     pub grants: Vec<Edge>,
-    /// The nodes that could hold a secret after the last change.
     pub exposed: Vec<String>,
 }
 
-/// What the kernel answers when some steps already carry a recorded decision.
 #[derive(Debug, PartialEq, Eq)]
 pub enum ReplayAnswer {
-    /// Every recorded decision is the one the kernel makes. Holds its decisions for the
-    /// remaining steps and the state after the last.
     Decided(Outcome),
-    /// The first recorded decision the kernel does not make, and the one it makes instead.
     Diverged { revision: usize, decision: Decision },
 }
 
 impl Kernel {
-    /// The kernel at a path. A build that recorded its kernel's digest still runs no other.
     pub fn at_path(path: PathBuf) -> Self {
         Self { path }
     }
 
-    /// The kernel installed beside this command.
     pub fn bundled() -> Result<Self> {
         let executable = env::current_exe()
             .and_then(|path| path.canonicalize())
@@ -94,9 +82,6 @@ impl Kernel {
         })
     }
 
-    /// A build that recorded its kernel's digest starts no other file. The file is read
-    /// just before each start, which catches a stale or swapped kernel. It does not help
-    /// against someone who can swap the file in that moment or replace this command too.
     fn verify(&self) -> Result<()> {
         let Some(pinned) = PINNED else { return Ok(()) };
         let path = self.path.display();
@@ -106,11 +91,12 @@ impl Kernel {
         let mut program = Vec::new();
         let mut limited = file.take(MAX_KERNEL + 1);
         let size = limited.read_to_end(&mut program).map_err(unreadable)?;
-        match size as u64 <= MAX_KERNEL && crate::hex(&Sha256::digest(&program)) == pinned {
-            true => Ok(()),
-            false => error::kernel(format!(
+        if size as u64 <= MAX_KERNEL && crate::hex(&Sha256::digest(&program)) == pinned {
+            Ok(())
+        } else {
+            error::kernel(format!(
                 "{path} is not the kernel this command was built with"
-            )),
+            ))
         }
     }
 
@@ -119,7 +105,6 @@ impl Kernel {
         process::run(&self.path, command, input, timeout)
     }
 
-    /// Starts a kernel that decides the changes of one fleet as they are sent.
     pub fn start_session(&self, sources: &[String], sinks: &[String]) -> Result<Session> {
         self.verify()?;
         Session::start(&self.path, sources, sinks)
@@ -129,8 +114,6 @@ impl Kernel {
         PINNED.is_some()
     }
 
-    /// Checks that the program at the kernel's path speaks the protocol and refuses a known
-    /// leak.
     pub fn self_test(&self) -> Result<&Path> {
         let output = self.run("--protocol", &[], process::TIMEOUT)?;
         if output != format!("{PROTOCOL}\n").as_bytes() {
@@ -155,8 +138,6 @@ impl Kernel {
         }
     }
 
-    /// Decides the plan. The kernel compares its decisions for the first steps with the
-    /// ones recorded for them, name by name.
     pub fn replay(&self, plan: &Plan, recorded: &[Decision]) -> Result<ReplayAnswer> {
         let request = Request::new(plan, recorded)?;
         let steps = u32::try_from(plan.steps.len()).unwrap_or(u32::MAX);

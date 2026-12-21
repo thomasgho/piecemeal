@@ -9,14 +9,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-/// Writes a new ledger beside one that is not served.
 pub(super) fn to_file(ledger: &LedgerFile, catalog: &Path, out: &Path) -> Result<ExitCode> {
     let (history, _) = read_verified(ledger)?;
     let count = decide_again(&history, catalog, out)?;
     report(&history, count, catalog, out)
 }
 
-/// Replaces the ledger of a gateway, which must not be served meanwhile.
 pub(super) fn in_state(
     state: &Path,
     catalog: &Path,
@@ -30,7 +28,6 @@ pub(super) fn in_state(
     let _lock: Lock = state.lock_for_serving()?;
     let (history, _) = read_verified(&ledger)?;
     let out = state.rebased_ledger();
-    // It may be there from a rebase that was killed.
     let _ = fs::remove_file(&out);
     let count = decide_again(&history, catalog, &out)?;
     let backup = replace(&ledger, &history, &out).inspect_err(|_| _ = fs::remove_file(&out))?;
@@ -47,19 +44,15 @@ fn decide_again(history: &History, catalog: &Path, out: &Path) -> Result<usize> 
     )
 }
 
-/// Puts the new ledger in the place of the old one, which is kept under the start of its
-/// head. There is a ledger at the path at every moment.
 fn replace(ledger: &LedgerFile, history: &History, new: &Path) -> Result<PathBuf> {
     let name = format!("sqlite.{:.12}", history.head);
     let backup = ledger.path.with_extension(name);
     let swap = || {
         if let Err(error) = fs::hard_link(&ledger.path, &backup) {
-            // Fine if it is a copy of this very history, from an earlier rebase.
             let same = LedgerFile {
                 path: backup.clone(),
                 expected_head: Some(history.head.clone()),
             };
-            // A link would lead to the new ledger from here on.
             let is_file = fs::symlink_metadata(&backup).is_ok_and(|found| found.is_file());
             if !is_file || ledger::read_unverified(&same).is_err() {
                 return Err(Error::ledger(error).context(backup.display()));
@@ -67,7 +60,6 @@ fn replace(ledger: &LedgerFile, history: &History, new: &Path) -> Result<PathBuf
         }
         fs::rename(new, &ledger.path).map_err(Error::ledger)
     };
-    // A release may be recorded while this runs, which the new ledger would then lack.
     let swapped = ledger::with_lock_at_head(&ledger.path, &history.head, swap);
     in_file(&ledger.path, swapped)?;
     Ok(backup)

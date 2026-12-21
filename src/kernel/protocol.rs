@@ -3,8 +3,6 @@ use crate::error::{self, Error, Result};
 use crate::plan::{Change, Edge, Plan, validate_name};
 use std::collections::BTreeSet;
 
-/// A plan as text for the kernel: one line each for the protocol, the sources and the sinks,
-/// then one line per step. A step that was decided before is followed by that decision.
 pub(super) struct Request<'a> {
     plan: &'a Plan,
     recorded: &'a [Decision],
@@ -32,7 +30,7 @@ pub(super) fn read_decision(words: &[&str]) -> Option<Decision> {
     let nodes = words
         .get(1..)?
         .iter()
-        .map(|word| word.to_string())
+        .map(std::string::ToString::to_string)
         .collect();
     match *words.first()? {
         "approve" => Some(Decision::Approve(nodes)),
@@ -41,7 +39,6 @@ pub(super) fn read_decision(words: &[&str]) -> Option<Decision> {
     }
 }
 
-/// An edge from the two names it has in the kernel's answer.
 pub(super) fn edge<T: AsRef<str>>(names: &[T]) -> Option<Edge> {
     match names {
         [from, to] => Some([from.as_ref().to_string(), to.as_ref().to_string()]),
@@ -49,8 +46,6 @@ pub(super) fn edge<T: AsRef<str>>(names: &[T]) -> Option<Edge> {
     }
 }
 
-/// A route runs from a source to a sink, reaches no other sink and repeats no node. The
-/// kernel is proved to answer so. This catches a program that is not the kernel.
 pub(super) fn check_route(sources: &[String], sinks: &[String], route: &[String]) -> Result<()> {
     let distinct: BTreeSet<_> = route.iter().collect();
     match route {
@@ -71,15 +66,18 @@ impl<'a> Request<'a> {
         if recorded.len() > plan.steps.len() {
             return error::kernel("more decisions than steps");
         }
-        // A word ends at a space and a line at a newline, so a name holding either would be
-        // read as something else. Names from a ledger or a bundle arrive here unchecked.
         let decided = recorded.iter().flat_map(|decision| {
             let (Decision::Approve(nodes) | Decision::Reject(nodes)) = decision;
             nodes
         });
-        let endpoints = plan.sources.iter().chain(&plan.sinks);
-        let listed = endpoints.chain(decided).map(String::as_str);
-        for name in listed.chain(plan.names()) {
+        for name in plan
+            .sources
+            .iter()
+            .chain(&plan.sinks)
+            .chain(decided)
+            .map(String::as_str)
+            .chain(plan.names())
+        {
             validate_name(name)?;
         }
         let mut text = format!("{PROTOCOL}\n");
@@ -107,9 +105,8 @@ impl<'a> Request<'a> {
 
     pub(super) fn decode(&self, output: &[u8]) -> Result<ReplayAnswer> {
         let invalid = || Error::kernel("invalid kernel response");
+        // The kernel echoes the request; a difference means it was parsed differently.
         let output = std::str::from_utf8(output).map_err(|_| invalid())?;
-        // The kernel repeats the request as it understood it. Anything but the bytes that
-        // were sent means the two sides read the plan differently.
         let answer = output
             .strip_prefix(self.text.as_str())
             .and_then(|rest| rest.strip_prefix('\n'))
@@ -142,7 +139,7 @@ impl<'a> Request<'a> {
                     ReplayAnswer::Decided(Outcome {
                         decisions: decisions.ok_or_else(invalid)?,
                         grants: grants.ok_or_else(invalid)?,
-                        exposed: nodes.iter().map(|node| node.to_string()).collect(),
+                        exposed: nodes.iter().map(std::string::ToString::to_string).collect(),
                     })
                 }
                 _ => return Err(invalid()),
@@ -189,8 +186,10 @@ impl<'a> Request<'a> {
     }
 
     fn nodes(&self) -> BTreeSet<&'a str> {
-        let endpoints = self.plan.sources.iter().chain(&self.plan.sinks);
-        endpoints
+        self.plan
+            .sources
+            .iter()
+            .chain(&self.plan.sinks)
             .map(String::as_str)
             .chain(self.plan.names())
             .collect()

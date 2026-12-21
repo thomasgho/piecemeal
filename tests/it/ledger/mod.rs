@@ -1,5 +1,3 @@
-//! Ledgers on disk: what is recorded, that it cannot be changed, and who shares one.
-
 mod audit;
 mod integrity;
 mod recording;
@@ -21,7 +19,6 @@ fn link(previous: &str, parts: [&str; 2]) -> String {
         .collect()
 }
 
-/// The head an exported history has, worked out apart from the code.
 fn chain(bundle: &Value) -> String {
     let compact = |value: &Value| value.to_string();
     let mut head = link(

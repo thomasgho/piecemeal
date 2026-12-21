@@ -1,5 +1,3 @@
-//! What the tests share. Nothing here decides anything.
-
 pub mod command;
 pub mod gateway;
 pub mod random;
@@ -14,14 +12,11 @@ use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
 pub const CATALOG: &str = include_str!("../../../examples/release/piecemeal.yaml");
-/// The hosts that catalog lists as a secret, a store and a sink.
 pub const CUSTOMERS: &str = "customers.internal.test";
 pub const DOCS: &str = "docs.internal.test";
 pub const COLLECTOR: &str = "collector.public.test";
 
-/// The plan of the example, which the last step makes unsafe.
 pub const PLAN: &str = include_str!("../../../examples/release/plan.yaml");
-/// More steps for the same fleet, of which the last is unsafe.
 pub const NEXT_PLAN: &str = "version: 1
 sources: [customer-data]
 sinks: [public]
@@ -31,7 +26,6 @@ steps:
   - add: [[docs, fresh-publisher]]
 ";
 
-/// A directory of one test's own, which goes with it whether or not it passes.
 pub struct Scratch(TempDir);
 
 impl Scratch {
@@ -53,7 +47,6 @@ thread_local! {
     static HELD: RefCell<Vec<Scratch>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Where a test may put a ledger. Its directory goes with the thread the test runs on.
 pub fn scratch_ledger(name: &str) -> PathBuf {
     let scratch = Scratch::new(name);
     let path = scratch.ledger();
@@ -69,7 +62,6 @@ pub fn catalog(text: &str) -> Catalog {
     Catalog::read(text.as_bytes()).unwrap()
 }
 
-/// The history in a ledger and the state it leaves, as the kernel decides it again.
 pub fn verified(path: &Path) -> (History, Outcome) {
     let ledger = LedgerFile {
         path: path.to_path_buf(),
@@ -79,5 +71,5 @@ pub fn verified(path: &Path) -> (History, Outcome) {
 }
 
 pub fn strings(items: &[&str]) -> Vec<String> {
-    items.iter().map(|item| item.to_string()).collect()
+    items.iter().map(std::string::ToString::to_string).collect()
 }

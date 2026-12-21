@@ -1,5 +1,3 @@
-//! An export from the repository to what is served.
-
 use crate::support::command::{installed, on_ledger, refused, status};
 use crate::support::{Scratch, kernel};
 use piecemeal::catalog::Catalog;
@@ -7,8 +5,6 @@ use piecemeal::openshell::{Adapter, Mode};
 use std::fs;
 use std::process::{Command, Output};
 
-/// An operator prepares an export, looks at it, and releases it for one sink by the digest
-/// of what was looked at.
 #[test]
 fn a_reviewed_export_is_released_for_one_sink() {
     let scratch = Scratch::new("release");
@@ -20,7 +16,6 @@ fn a_reviewed_export_is_released_for_one_sink() {
         include_str!("../../../examples/release/piecemeal.yaml").replace(endpoint, &serving);
     fs::write(&catalog, listed).unwrap();
 
-    // A repository with release notes and something that must not leave.
     let work = scratch.file("work");
     fs::create_dir_all(&work).unwrap();
     let git = |args: &[&str]| {
@@ -107,7 +102,6 @@ fn a_reviewed_export_is_released_for_one_sink() {
             config,
         ])
     };
-    // A release does not start a ledger: one that is missing was lost.
     let ledger = state.join("ledger.sqlite");
     refused(
         &release(&digest, "release-collector"),
@@ -134,7 +128,6 @@ fn a_reviewed_export_is_released_for_one_sink() {
     for unsaid in &unsaid {
         refused(unsaid, "a release needs a reason");
     }
-    // The directory of a sink is not another's, and nothing is recorded for one that is.
     let released = state.join("released");
     fs::create_dir_all(released.join("other")).unwrap();
     let link = released.join("release-collector");
@@ -155,7 +148,6 @@ fn a_reviewed_export_is_released_for_one_sink() {
     );
     assert!(said(&release(&digest, "release-collector")).contains("it was released before"));
 
-    // The files are where releases for the sink are served from, and only those.
     let served = state.join("released/release-collector").join(&id);
     assert_eq!(
         fs::read_to_string(served.join("notes.md")).unwrap(),

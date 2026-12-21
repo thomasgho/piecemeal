@@ -1,8 +1,3 @@
-//! A played gateway whose administrators import, replace and delete provider profiles and
-//! providers in several workspaces, some of them there before the interceptor. Whatever is
-//! let through, refused or not reported, no sandbox reaches a host by a provider that the
-//! ledger does not hold for it.
-
 use crate::support::random::Random;
 use crate::support::{CATALOG, Scratch, catalog, kernel};
 use piecemeal::Decision;
@@ -25,7 +20,6 @@ const HOSTS: [&str; 6] = [
 
 type Place = (String, u16);
 
-/// Where a profile leads. A listed host is on the port the catalog has it on.
 fn random_places(random: &mut Random) -> BTreeSet<Place> {
     let count = random.below(3);
     let mut place = || {
@@ -36,14 +30,10 @@ fn random_places(random: &mut Random) -> BTreeSet<Place> {
     (0..count).map(|_| place()).collect()
 }
 
-/// The gateway's own state, by the rules its source has for each operation.
 #[derive(Default)]
 struct Gateway {
-    /// By scope, which is empty for the platform, and id.
     profiles: BTreeMap<(String, String), BTreeSet<Place>>,
-    /// By workspace and name: the scope and the id its type means.
     providers: BTreeMap<(String, String), (String, String)>,
-    /// By workspace and name: the providers it has.
     sandboxes: BTreeMap<(String, String), BTreeSet<String>>,
     ids: BTreeMap<(String, String), String>,
     made: usize,
@@ -54,10 +44,10 @@ fn key(scope: &str, name: &str) -> (String, String) {
 }
 
 impl Gateway {
-    /// The profile a provider uses: its scope's, or the platform's.
     fn profile(&self, scope: &str, id: &str) -> Option<&BTreeSet<Place>> {
-        let own = self.profiles.get(&key(scope, id));
-        own.or_else(|| self.profiles.get(&key("", id)))
+        self.profiles
+            .get(&key(scope, id))
+            .or_else(|| self.profiles.get(&key("", id)))
     }
 
     fn reach(&self, workspace: &str, sandbox: &str) -> BTreeSet<Place> {
@@ -69,17 +59,18 @@ impl Gateway {
         profiles.flatten().cloned().collect()
     }
 
-    /// Does an operation the interceptor let through. Its response, unless it fails.
     fn commit(&mut self, method: &str, operation: &Value) -> Option<Value> {
         let text = |value: &Value| value.as_str().unwrap_or_default().to_string();
         let workspace = text(&operation["workspaceScope"]["workspace"]);
         match method {
             "ImportProviderProfiles" => {
                 let items = operation["profiles"].as_array()?;
-                let ids: Vec<_> = (items.iter())
+                let ids: Vec<_> = items
+                    .iter()
                     .map(|item| text(&item["profile"]["id"]))
                     .collect();
-                let there: Vec<_> = (ids.iter())
+                let there: Vec<_> = ids
+                    .iter()
                     .filter(|id| self.profiles.contains_key(&key(&workspace, id)))
                     .map(|id| json!({"profileId": id, "severity": "error"}))
                     .collect();
@@ -148,7 +139,6 @@ impl Gateway {
         }
     }
 
-    /// Deletions the interceptor is not asked about. One of what is in use is refused.
     fn delete(&mut self, random: &mut Random, workspace: &str) {
         let name = random.pick(&["x", "y"]);
         let used = |(at, _): (&(String, String), &BTreeSet<String>)| at.0 == workspace;
@@ -179,7 +169,6 @@ fn profile(random: &mut Random) -> Value {
     json!({"id": random.pick(&["git", "api"]), "endpoints": endpoints})
 }
 
-/// The edges the catalog of the example has for a place, stated apart from the code.
 fn expected(node: &str, (host, _): &Place) -> Vec<[String; 2]> {
     let edge = |from: &str, to: &str| [from.to_string(), to.to_string()];
     match host.as_str() {
@@ -238,8 +227,6 @@ fn operation(random: &mut Random, workspace: &str) -> (&'static str, Value) {
     (method, operation)
 }
 
-/// What the ledger holds for the sandbox a name stands for: its node, the places of every
-/// grant that was let through and the edges in force.
 fn held(adapter: &Adapter, sandbox: &str) -> (String, BTreeSet<Place>, BTreeSet<[String; 2]>) {
     let read = |history: &piecemeal::ledger::History| {
         let node = openshell::current_node(history, sandbox).unwrap();
@@ -262,22 +249,21 @@ fn held(adapter: &Adapter, sandbox: &str) -> (String, BTreeSet<Place>, BTreeSet<
     adapter.read_history(read).unwrap()
 }
 
-/// Plays one gateway. How many sandboxes got a provider and how many were deleted.
 fn play(seed: u64, steps: usize) -> [usize; 2] {
     let mut random = Random::new(seed);
     let scratch = Scratch::new("providers");
     let open = || {
         let catalog = catalog(CATALOG);
         let ledger = scratch.ledger();
-        let adapter = match ledger.exists() {
-            true => Adapter::open(kernel(), catalog, ledger),
-            false => Adapter::start(kernel(), catalog, ledger, Mode::Enforcing),
+        let adapter = if ledger.exists() {
+            Adapter::open(kernel(), catalog, ledger)
+        } else {
+            Adapter::start(kernel(), catalog, ledger, Mode::Enforcing)
         };
         adapter.unwrap().with_time_to_carry_out(Duration::ZERO)
     };
     let mut adapter = open();
     let mut gateway = Gateway::default();
-    // Some of what there is was there before the interceptor.
     for _ in 0..random.below(4) {
         let (scope, profile) = (random.pick(&SCOPES), profile(&mut random));
         let id = profile["id"].as_str().unwrap();
@@ -295,7 +281,6 @@ fn play(seed: u64, steps: usize) -> [usize; 2] {
         match random.below(10) {
             0 => {
                 gateway.delete(&mut random, workspace);
-                // What was let through for a sandbox is carried out before it is deleted.
                 let sandbox = random.pick(&["s", "t"]);
                 let due = |(_, operation): &(&str, Value)| operation["sandbox"] == sandbox;
                 let there = key(workspace, sandbox);
@@ -314,7 +299,6 @@ fn play(seed: u64, steps: usize) -> [usize; 2] {
                 }
             }
             1 => adapter = open(),
-            // The gateway goes on with what was let through before, in any order.
             2..6 if !waiting.is_empty() => {
                 let (method, operation) = waiting.swap_remove(random.below(waiting.len()));
                 let Some(response) = gateway.commit(method, &operation) else {
@@ -330,7 +314,6 @@ fn play(seed: u64, steps: usize) -> [usize; 2] {
                     }
                 }
             }
-            // A report comes late, or again.
             6 if !sent.is_empty() => {
                 let (method, response) = &sent[random.below(sent.len())];
                 adapter.observe(method, response).unwrap();
@@ -376,7 +359,6 @@ fn no_sandbox_reaches_by_a_provider_what_the_ledger_does_not_hold() {
         let played = playing.into_iter().map(|one| one.join().unwrap());
         played.fold([0, 0], sum)
     });
-    // A play in which nothing is ever let through would prove nothing.
     assert!(
         given > 200 && deleted > 50,
         "only {given} got a provider and {deleted} were deleted"

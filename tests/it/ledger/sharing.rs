@@ -1,5 +1,3 @@
-//! One ledger and several who write to it, in this process and in others.
-
 use crate::support::command::{on_ledger, report, status};
 use crate::support::gateway::{adapter, create};
 use crate::support::{
@@ -16,7 +14,6 @@ use std::fs;
 use std::sync::Arc;
 use std::thread;
 
-/// Whoever loses the race to start a ledger must leave the winner's ledger alone.
 #[test]
 fn two_processes_starting_one_ledger_leave_one_ledger() {
     let scratch = Scratch::new("starting");
@@ -33,7 +30,6 @@ fn two_processes_starting_one_ledger_leave_one_ledger() {
             .map(|process| process.join().unwrap().status.code())
             .collect();
         codes.sort();
-        // The release plan ends in a rejected step, which is exit 1.
         assert_eq!(codes, [Some(1), Some(2)], "round {round}");
         assert_eq!(status(&ledger)["revision"], 4, "round {round}");
     }
@@ -70,7 +66,6 @@ fn concurrent_writers_are_serialized() {
 fn operations_that_arrive_together_are_decided_one_after_another() {
     let ledger = scratch_ledger("together");
     let adapter = Arc::new(adapter(&ledger));
-    // Each reader alone is fine. Whichever comes after the writer completes a route.
     let operations = [
         create("writer", &[CUSTOMERS, DOCS]),
         create("a", &[DOCS, COLLECTOR]),
@@ -102,8 +97,6 @@ fn operations_that_arrive_together_are_decided_one_after_another() {
         .collect();
     revisions.sort();
     assert_eq!(revisions, [2, 3, 4, 5]);
-    // A reader approved first leaves the writer to complete the route, and the other way
-    // round. Never both.
     let approved = |ruling: &Ruling| match ruling {
         Ruling::Approved { revision, .. } => Some(*revision),
         _ => None,
@@ -116,8 +109,6 @@ fn operations_that_arrive_together_are_decided_one_after_another() {
     assert_eq!(verified(&ledger).0.entries.len(), 5);
 }
 
-/// Two adapters on one ledger, as when one interceptor takes over from another, each see what
-/// the other recorded.
 #[test]
 fn two_gates_on_one_ledger_follow_each_other() {
     let ledger = scratch_ledger("shared");
@@ -144,14 +135,12 @@ fn two_gates_on_one_ledger_follow_each_other() {
         create(&second, "sender", &[COLLECTOR]),
         Ruling::Approved { revision: 5, .. }
     ));
-    // The same creation through the other adapter is one more sandbox the name may stand for.
     let again = create(&first, "sender", &[COLLECTOR]);
     assert!(
         matches!(again, Ruling::Approved { revision: 6, .. }),
         "{again:?}"
     );
 
-    // Of two that start it at once one does, and the other can then go on with it.
     for round in 0..40 {
         let ledger = scratch_ledger(&format!("shared-{round}"));
         let start = || {
@@ -190,8 +179,6 @@ fn two_gates_on_one_ledger_follow_each_other() {
     }
 }
 
-/// A adapter answers from the ledger as the file holds it now, also where it would not have
-/// to ask the kernel.
 #[test]
 fn a_gate_does_not_answer_from_a_history_another_gate_moved_on() {
     let ledger = scratch_ledger("moved");
@@ -220,13 +207,11 @@ fn a_gate_does_not_answer_from_a_history_another_gate_moved_on() {
             .unwrap(),
         Some(2)
     );
-    // The grant is no longer in force, so it is decided again and not waved through.
     assert!(matches!(
         first.decide(&sender).unwrap(),
         Ruling::Approved { revision: 3, .. }
     ));
 
-    // A refusal stands only while nothing was approved since, by anyone.
     let writer = grant(
         "default/w",
         &[["customer-data", "default/w"], ["default/w", "docs"]],
@@ -247,8 +232,6 @@ fn a_gate_does_not_answer_from_a_history_another_gate_moved_on() {
     ));
 }
 
-/// A ledger that goes missing or is put back as it once was has forgotten grants. The adapter
-/// stops deciding and never starts a second ledger.
 #[test]
 fn a_ledger_that_is_removed_or_replaced_is_not_recorded_to() {
     let ledger = scratch_ledger("removed");
@@ -289,8 +272,6 @@ fn a_ledger_that_is_removed_or_replaced_is_not_recorded_to() {
     );
 }
 
-/// Nobody writes to a ledger while another file is put in its place, and what was written
-/// before that stops it. Whoever waited then finds the new file.
 #[test]
 fn a_ledger_that_was_written_to_is_not_replaced() {
     let ledger = scratch_ledger("replaced");

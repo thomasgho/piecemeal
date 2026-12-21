@@ -1,10 +1,4 @@
-//! Decides a recorded history again under another catalog.
-//!
-//! A catalog says what each recorded place is, so a ledger cannot simply go on with another
-//! one. Instead every approved request is decided again, from the endpoints it was made
-//! for, and all of them must be approved again. The result is a new ledger.
-
-use super::adapter::{Mode, end_node, record_for_fleet};
+use super::adapter::{Mode, end_node, record, record_for_fleet};
 use super::edges;
 use super::events::{self, Basis, Event, RecordedEndpoint};
 use crate::catalog::{Catalog, Place, Role};
@@ -16,12 +10,6 @@ use crate::plan::{Change, ExpectedNode};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// Decides a history again under `catalog` and writes the result as a new ledger, whole or
-/// not at all. How many entries it holds from before: a rejected one changed nothing and is
-/// left out.
-///
-/// Fails if the catalog would have refused something that was approved, or would take a
-/// place for clean that may hold a secret.
 pub fn rebase(
     kernel: Kernel,
     history: &History,
@@ -29,17 +17,17 @@ pub fn rebase(
     by: &str,
     out: &Path,
 ) -> Result<usize> {
-    // What an advisory ledger rejected took effect. Leaving it out would be wrong, and
-    // deciding it again would reject it again.
-    let bases = history
+    let events: Vec<Event> = history
         .entries
         .iter()
-        .filter_map(|entry| entry.basis.as_ref());
-    let events: Vec<Event> = (bases.filter_map(Basis::read))
+        .filter_map(|entry| entry.basis.as_ref())
+        .filter_map(Basis::read)
         .map(|basis| basis.event)
         .collect();
-    let is_advisory = |event: &Event| matches!(event, Event::LedgerStarted { mode, .. } if *mode == Mode::Advisory);
-    if events.iter().any(is_advisory) {
+    if events
+        .iter()
+        .any(|event| matches!(event, Event::LedgerStarted { mode, .. } if *mode == Mode::Advisory))
+    {
         return error::invalid(
             "this ledger was started in advisory mode, when operations that were refused went \
              ahead. Serve the new catalog from an empty state directory, on a fleet whose \
@@ -58,7 +46,8 @@ pub fn rebase(
         let rebased = Event::LedgerRebased {
             previous_head: history.head.clone(),
             by: by.to_string(),
-            exposed: (exposed_places.iter())
+            exposed: exposed_places
+                .iter()
                 .map(|((host, port), _)| RecordedEndpoint {
                     host: host.clone(),
                     ports: vec![*port],
@@ -73,10 +62,6 @@ pub fn rebase(
     Ok(count)
 }
 
-/// The places that may hold a secret by a history, each with the node its catalog makes it.
-///
-/// A secret that no policy ever reached is not among them, unless it was exposed under an
-/// earlier catalog. It has passed nothing on, so another catalog may leave it out.
 fn exposed_places(
     kernel: &Kernel,
     history: &History,
@@ -93,7 +78,9 @@ fn exposed_places(
             return error::ledger(format!("the ledger does not replay: {reason}"));
         }
     };
-    let approved = (history.entries.iter())
+    let approved = history
+        .entries
+        .iter()
         .filter(|entry| matches!(entry.decision, Decision::Approve(_)))
         .flat_map(|entry| {
             let (Change::Add(edges) | Change::Remove(edges)) = &entry.change;
@@ -106,22 +93,17 @@ fn exposed_places(
             before.extend(events::places(exposed));
         }
     }
-    let is_exposed = |(place, node): &(Place, String)| {
-        before.contains(place) || (outcome.exposed.contains(node) && reached.contains(node))
-    };
     let catalog = Catalog::from_recorded(text)?;
-    let places = catalog
+    Ok(catalog
         .places()
-        .filter_map(|(place, role)| Some((place.clone(), role.node()?.to_string())));
-    Ok(places.filter(is_exposed).collect())
+        .filter_map(|(place, role)| Some((place.clone(), role.node()?.to_string())))
+        .filter(|(place, node)| {
+            before.contains(place) || (outcome.exposed.contains(node) && reached.contains(node))
+        })
+        .collect())
 }
 
-/// Fails if one of the places is no longer exposed under the transaction's catalog.
-///
-/// Places are compared and not nodes, because the names of nodes are the catalog's to give:
-/// a store could be split in two, or be listed as a secret for a while, and come out clean.
-/// Sandboxes need no check of their own. One that still exists keeps its edge from the place
-/// it learned the secret from, so it is exposed if the place is.
+/// Compares places rather than nodes, whose names a catalog can change.
 fn check_still_exposed(transaction: &mut Transaction, places: &[(Place, String)]) -> Result<()> {
     let exposed = transaction.exposed()?;
     let catalog = transaction.catalog();
@@ -138,7 +120,6 @@ fn check_still_exposed(transaction: &mut Transaction, places: &[(Place, String)]
     Ok(())
 }
 
-/// Records one approved entry in the new ledger, deciding it again if the catalog matters.
 fn decide_again(transaction: &mut Transaction, revision: usize, entry: &Entry) -> Result<()> {
     let Some(basis) = entry.basis.as_ref().and_then(Basis::read) else {
         return error::invalid(format!(
@@ -168,11 +149,8 @@ fn decide_again(transaction: &mut Transaction, revision: usize, entry: &Entry) -
                 served_from,
             )
             .map_err(unresolved)?;
-            return transaction
-                .record_event(&basis.node, &basis.to_value())
-                .map(drop);
+            return record(transaction, &basis).map(drop);
         }
-        // These happened, whatever the catalog says.
         Event::LedgerStarted { .. }
         | Event::LedgerRebased { .. }
         | Event::SandboxCreated { .. }
@@ -183,9 +161,7 @@ fn decide_again(transaction: &mut Transaction, revision: usize, entry: &Entry) -
         | Event::ProfileImported { .. }
         | Event::ProviderAllowed { .. }
         | Event::ProviderCreated { .. } => {
-            return transaction
-                .record_event(&basis.node, &basis.to_value())
-                .map(drop);
+            return record(transaction, &basis).map(drop);
         }
     }
     let edges = edges(transaction.catalog(), &basis.node, &basis.policy()).map_err(unresolved)?;
@@ -195,7 +171,6 @@ fn decide_again(transaction: &mut Transaction, revision: usize, entry: &Entry) -
         typed_by_person: false,
         edges: edges.into_iter().collect(),
         basis: Some(basis.to_value()),
-        // The next rebase needs the entry too, even if it adds no edge now.
         always_record: true,
     })?;
     match ruling {
@@ -208,9 +183,6 @@ fn decide_again(transaction: &mut Transaction, revision: usize, entry: &Entry) -
     }
 }
 
-/// Fails if a release was made for another address of its sink, or was served from another
-/// place, than the catalog has. The files were reviewed for that address only, and whoever
-/// can read them where they were served must still be held to the sink.
 fn check_release(
     catalog: &Catalog,
     release_point: &str,

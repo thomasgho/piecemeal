@@ -1,9 +1,3 @@
-//! Answers what an OpenShell gateway asks its interceptor about an operation.
-//!
-//! The gateway asks in up to three phases: `modify_operation`, in which the interceptor may
-//! change the operation, `validate`, in which it may refuse it, and `post_commit`, in which
-//! it is told the response after the operation was carried out.
-
 use super::proto::interceptor_evaluation::Phase;
 use super::proto::{
     DescribeRequest, GatewayInterceptorPhase, InterceptorBinding, InterceptorEvaluation,
@@ -14,33 +8,25 @@ use super::{Adapter, Caller, Mode, Snapshot, operations, prune, requests};
 use crate::catalog::PUBLIC;
 use crate::decider::{Ruling, UNSAFE_FLOW};
 use crate::error;
+use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
-use std::sync::{Mutex, PoisonError};
 
-/// The only gRPC service with operations this version decides.
 const OPENSHELL_SERVICE: &str = "openshell.v1.OpenShell";
 const CONTRACT: &str = "openshell.gateway-interceptor.contract";
-/// The code of a refusal because the operation cannot be decided.
 const UNRESOLVED: &str = "PM002";
 
-/// What was done with an evaluation, as the log, the trace and the gateway's log name it.
 #[derive(Clone, Copy)]
 enum Outcome {
     Approve,
     Reject,
     Unresolved,
-    /// Nothing the ledger does not hold already.
     Unaffected,
-    /// A report of the gateway was read.
     Observed,
-    /// The profiles of an import were annotated.
     Annotated,
-    /// A probe of `piecemeal prune` was answered.
     Probed,
-    /// The gateway asked about something the manifest does not ask for.
     NotAsked,
 }
 
@@ -65,8 +51,6 @@ pub struct Interceptor {
 }
 
 impl Interceptor {
-    /// If there is a trace file, every evaluation and its answer is added to it as a line of
-    /// JSON.
     pub fn new(adapter: Adapter, trace: Option<File>) -> Self {
         Self {
             adapter,
@@ -78,8 +62,6 @@ impl Interceptor {
         self.adapter.snapshot()
     }
 
-    /// The manifest, if the gateway speaks version 1 of the contract and requires nothing that
-    /// is not offered.
     pub fn describe(
         &self,
         request: &DescribeRequest,
@@ -101,14 +83,11 @@ impl Interceptor {
         }
     }
 
-    /// Which operations to ask about, and in which phases.
     fn manifest(&self) -> InterceptorManifest {
         let asked_about: Vec<&str> = operations::asked_about().collect();
         let only_reported = operations::REPORTED
             .iter()
             .filter(|operation| !asked_about.contains(operation));
-        // The gateway takes one binding for an operation, with all of its phases. Its own
-        // configuration says which of them each of the two registrations uses.
         let binding = |operation: &&str| {
             let is_asked_about = asked_about.contains(operation);
             let modify = (*operation == operations::IMPORT_PROFILES)
@@ -132,10 +111,10 @@ impl Interceptor {
                     .flatten()
                     .map(i32::from)
                     .collect(),
-                failure_policy: match is_asked_about {
-                    true => self.adapter.mode().failure_policy().into(),
-                    // A report comes too late to refuse anything.
-                    false => "fail_open".into(),
+                failure_policy: if is_asked_about {
+                    self.adapter.mode().failure_policy().into()
+                } else {
+                    "fail_open".into()
                 },
             }
         };
@@ -158,8 +137,6 @@ impl Interceptor {
         }
     }
 
-    /// Answers one evaluation, and logs it. An error means that no decision could be made. The
-    /// gateway then goes by the failure policy.
     pub fn evaluate(&self, evaluation: &InterceptorEvaluation) -> error::Result<InterceptorResult> {
         let (phase, body) = match &evaluation.phase {
             Some(Phase::ModifyOperation(phase)) => {
@@ -199,7 +176,6 @@ impl Interceptor {
             }
             Some(Phase::PostCommit(_)) => Ok(self.allow(Outcome::NotAsked, None)),
             _ if self.adapter.mode() == Mode::Advisory => Ok(self.allow(Outcome::NotAsked, None)),
-            // An error, so that a gateway that expects a decision here does not go on.
             _ => error::invalid("this interceptor does not answer in this phase"),
         }
     }
@@ -229,7 +205,7 @@ impl Interceptor {
             Ruling::Rejected { revision, route } => {
                 let explanation = match caller {
                     Caller::Person => self.explain_route(method, operation, &route),
-                    // A sandbox is not told what else there is.
+                    // A sandbox learns nothing about the rest of the fleet.
                     Caller::Sandbox(_) => "refused by the fleet's information-flow rules".into(),
                 };
                 let reason = format!("{UNSAFE_FLOW}: {explanation}");
@@ -246,24 +222,21 @@ impl Interceptor {
         })
     }
 
-    /// Why an operation is rejected, for the person who asked for it.
     fn explain_route(&self, method: &str, operation: &Value, route: &[String]) -> String {
         let [source, .., last, sink] = route else {
             return "refused by the fleet's information-flow rules".into();
         };
         let found = self.adapter.unlisted_destinations(method, operation);
         let (node, unlisted) = found.unwrap_or_default();
-        // If the sandbox itself reaches `public`, say by which of its destinations.
-        let public = match sink == PUBLIC && node == *last {
-            true => format!(". {PUBLIC} here is {}", unlisted.join(", ")),
-            false => String::new(),
+        let public = if sink == PUBLIC && node == *last {
+            format!(". {PUBLIC} here is {}", unlisted.join(", "))
+        } else {
+            String::new()
         };
         let route = self.redact_route(&node, route).join(" → ");
         format!("this would let {source} reach {sink}: {route}{public}")
     }
 
-    /// The route without the names of sandboxes in other workspaces than that of `node`, which
-    /// the caller may not know about. The ledger has them, at the revision the caller is told.
     fn redact_route(&self, node: &str, route: &[String]) -> Vec<String> {
         let catalog = self.adapter.catalog();
         let listed = [catalog.sources(), catalog.nodes(), catalog.sinks()].concat();
@@ -271,18 +244,20 @@ impl Interceptor {
             .split_once('/')
             .map_or(node, |(workspace, _)| workspace);
         let prefix = format!("{workspace}/");
-        let redact = |node: &String| {
-            let may_be_named = listed.contains(node) || node == PUBLIC || node.starts_with(&prefix);
-            match may_be_named {
-                true => node.clone(),
-                false => "a sandbox of another workspace".to_string(),
-            }
-        };
-        route.iter().map(redact).collect()
+        route
+            .iter()
+            .map(|node| {
+                let may_be_named =
+                    listed.contains(node) || node == PUBLIC || node.starts_with(&prefix);
+                if may_be_named {
+                    node.clone()
+                } else {
+                    "a sandbox of another workspace".to_string()
+                }
+            })
+            .collect()
     }
 
-    /// Refused in either mode. The gateway would refuse a probe itself, since the profile's id
-    /// is not valid.
     fn answer_probe(&self, revision: usize) -> error::Result<InterceptorResult> {
         let head = self.adapter.head_at(revision)?;
         let head = head.unwrap_or_else(|| "of another ledger".to_string());
@@ -296,14 +271,17 @@ impl Interceptor {
 
     fn annotate_import(&self, operation: &Value) -> InterceptorResult {
         let annotations = requests::import_annotations(operation).unwrap_or_default();
-        let patch = |(index, annotations): (usize, Value)| JsonPatch {
-            op: "add".into(),
-            path: format!("/profiles/{index}/profile/annotations"),
-            value: Some(from_json(&annotations)),
-            ..Default::default()
-        };
         InterceptorResult {
-            patches: annotations.into_iter().enumerate().map(patch).collect(),
+            patches: annotations
+                .into_iter()
+                .enumerate()
+                .map(|(index, annotations)| JsonPatch {
+                    op: "add".into(),
+                    path: format!("/profiles/{index}/profile/annotations"),
+                    value: Some(from_json(&annotations)),
+                    ..Default::default()
+                })
+                .collect(),
             ..self.allow(Outcome::Annotated, None)
         }
     }
@@ -326,8 +304,6 @@ impl Interceptor {
         }
     }
 
-    /// Refuses an operation. In advisory mode it is allowed, and only the logs say why it
-    /// would have been refused.
     fn refuse(
         &self,
         outcome: Outcome,
@@ -347,7 +323,6 @@ impl Interceptor {
         result
     }
 
-    /// Prints a line for the operator and adds the whole evaluation to the trace.
     fn log(
         &self,
         evaluation: &InterceptorEvaluation,
@@ -357,8 +332,11 @@ impl Interceptor {
     ) {
         let noted = result.as_ref().map(|result| &result.log_annotations);
         let annotation = |name: &str| {
-            let found = noted.as_ref().ok().and_then(|noted| noted.get(name));
-            found.map_or("", String::as_str)
+            noted
+                .as_ref()
+                .ok()
+                .and_then(|noted| noted.get(name))
+                .map_or("", String::as_str)
         };
         let error = result.as_ref().err().map(ToString::to_string);
         let decision = match error {
@@ -392,20 +370,17 @@ impl Interceptor {
             "detail": reason,
             "allowed": result.as_ref().map(|result| result.allowed).ok(),
         });
-        let mut trace = trace.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut trace = trace.lock();
         if let Err(error) = writeln!(trace, "{line}") {
             eprintln!("piecemeal: cannot write the trace: {error}");
         }
     }
 }
 
-/// `WORKSPACE/NAME` of the sandbox a request or response is about, for the log. Empty if it
-/// does not name one plainly.
 fn subject(body: &Value) -> String {
     let text = |pointer: &str| body.pointer(pointer).and_then(Value::as_str);
     let is_plain = |text: &&str| {
-        let is_allowed = |c: u8| c.is_ascii_alphanumeric() || c == b'-';
-        !text.is_empty() && text.bytes().all(is_allowed)
+        !text.is_empty() && text.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
     };
     let candidates = [
         ("/workspaceScope/workspace", "/sandbox"),

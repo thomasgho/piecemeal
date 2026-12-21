@@ -37,7 +37,6 @@ pub(super) fn run(path: &Path, command: &str, input: &[u8], timeout: Duration) -
     let mut stdin = child.stdin.take().expect("piped stdin");
     let stdout = child.stdout.take().expect("piped stdout");
 
-    // Drain both pipes while the parent enforces the deadline.
     thread::scope(|scope| {
         let writer = scope.spawn(move || stdin.write_all(input));
         let reader = scope.spawn(move || {

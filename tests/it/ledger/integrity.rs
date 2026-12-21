@@ -1,5 +1,3 @@
-//! A ledger that was changed is refused, by its triggers, its heads or the kernel.
-
 use super::{chain, link};
 use crate::support::command::{on_ledger, refused, status};
 use crate::support::{NEXT_PLAN, PLAN, Scratch};
@@ -8,7 +6,6 @@ use serde_json::{Value, json};
 use std::fs;
 use std::path::Path;
 
-/// Runs a statement the triggers would refuse, then puts the triggers back.
 fn alter(ledger: &Path, statement: &str, parameters: &[&str]) {
     let connection = Connection::open(ledger).unwrap();
     let triggers: Vec<String> = connection
@@ -164,8 +161,6 @@ fn a_replaced_row_or_a_changed_schema_is_refused() {
     assert_eq!(status(&analyzed)["revision"], 4);
 }
 
-// A ledger or bundle is not a plan, so its names reach the kernel without a plan's checks.
-// Each history here would be sent as text that reads as an innocent one.
 #[test]
 fn a_recorded_name_that_would_be_read_as_something_else_is_refused() {
     let scratch = Scratch::new("crafted");

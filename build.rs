@@ -1,6 +1,3 @@
-//! Generates the gateway interceptor contract from upstream's protobuf files. `protox` reads
-//! them, so that a build needs no protobuf compiler.
-
 #[cfg(feature = "openshell")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pinned = "integrations/openshell/v0.1.12/proto";

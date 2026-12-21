@@ -1,5 +1,3 @@
-//! What a gateway sends an interceptor and reports to it, and an adapter to send it to.
-
 use super::{CATALOG, catalog, kernel};
 use piecemeal::catalog::Catalog;
 use piecemeal::ledger::History;
@@ -8,16 +6,16 @@ use serde_json::{Value, json};
 use std::path::Path;
 use std::time::Duration;
 
-/// An adapter on the ledger at a path, which is started if there is none.
 pub fn adapter(ledger: &Path) -> Adapter {
     with_catalog(ledger, catalog(CATALOG))
 }
 
 pub fn with_catalog(ledger: &Path, catalog: Catalog) -> Adapter {
     let path = ledger.to_path_buf();
-    let adapter = match ledger.exists() {
-        true => Adapter::open(kernel(), catalog, path),
-        false => Adapter::start(kernel(), catalog, path, Mode::Enforcing),
+    let adapter = if ledger.exists() {
+        Adapter::open(kernel(), catalog, path)
+    } else {
+        Adapter::start(kernel(), catalog, path, Mode::Enforcing)
     };
     adapter.unwrap().with_time_to_carry_out(Duration::ZERO)
 }

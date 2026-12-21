@@ -1,6 +1,3 @@
-//! What a gateway reports once it has carried out an operation: its response, in protobuf's
-//! JSON form.
-
 use super::requests::{PROFILE_ANNOTATION, profile_name};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
@@ -9,27 +6,13 @@ use std::collections::BTreeMap;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum Report {
-    /// A sandbox, by `WORKSPACE/NAME` and the id the gateway gave it.
-    SandboxCreated {
-        name: String,
-        id: String,
-    },
-    SandboxDeleted {
-        id: String,
-    },
-    /// The name of each imported profile, and whether it hides one of the platform with the
-    /// same id.
+    SandboxCreated { name: String, id: String },
+    SandboxDeleted { id: String },
     ProfilesImported(Vec<(String, bool)>),
-    /// A provider, by `WORKSPACE/NAME`.
-    ProviderCreated {
-        provider: String,
-    },
-    /// Nothing that has to be recorded.
+    ProviderCreated { provider: String },
     Other,
 }
 
-/// Reads the response to an operation. One that lacks something is passed over: what it would
-/// have confirmed then stays unconfirmed, which can only lead to more refusals.
 pub fn read(method: &str, response: &Value) -> Report {
     let report = match method {
         "CreateSandbox" => parse(response).and_then(SandboxCreated::report),
@@ -101,7 +84,6 @@ struct SandboxDeleted {
 }
 
 impl SandboxDeleted {
-    /// While a deletion is only accepted, the sandbox may still be running.
     fn report(self) -> Option<Report> {
         let is_complete = self.outcome == "DELETION_OUTCOME_COMPLETED";
         let id = self.sandbox_id;
@@ -134,22 +116,21 @@ struct Diagnostic {
 
 impl ProfilesImported {
     fn report(self) -> Option<Report> {
-        // The gateway has one warning for an import: that the profile hides another. One whose
-        // profile cannot be told is taken to be about each.
         let hides = |id: &String| {
-            let mut warned = self.diagnostics.iter();
-            warned
+            self.diagnostics
+                .iter()
                 .any(|found| profile_name("", &found.profile_id).map_or(true, |found| found == *id))
         };
-        // The response does not name the workspace. The annotation does, which this
-        // interceptor had the gateway add to the request.
-        let imported = |profile: &ImportedProfile| {
-            let name = profile.annotations.get(PROFILE_ANNOTATION)?;
-            let id = profile_name("", &profile.id).ok()?;
-            let is_same = name.rsplit('/').next() == Some(&id);
-            is_same.then(|| (name.clone(), hides(&id)))
-        };
-        let profiles = self.profiles.iter().filter_map(imported).collect();
+        let profiles = self
+            .profiles
+            .iter()
+            .filter_map(|profile| {
+                let name = profile.annotations.get(PROFILE_ANNOTATION)?;
+                let id = profile_name("", &profile.id).ok()?;
+                let is_same = name.rsplit('/').next() == Some(&id);
+                is_same.then(|| (name.clone(), hides(&id)))
+            })
+            .collect();
         self.imported.then_some(Report::ProfilesImported(profiles))
     }
 }

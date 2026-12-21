@@ -1,5 +1,3 @@
-//! Commands that read a recorded history.
-
 use super::{in_file, print, read_verified, report};
 use piecemeal::Kernel;
 use piecemeal::error::{self, Error, Result};
@@ -12,9 +10,10 @@ use std::process::ExitCode;
 
 pub(super) fn status(ledger: &LedgerFile, json: bool) -> Result<ExitCode> {
     let (history, outcome) = read_verified(ledger)?;
-    print(match json {
-        true => report::status_json(&history, &outcome),
-        false => report::status_text(&ledger.path, &history, &outcome),
+    print(if json {
+        report::status_json(&history, &outcome)
+    } else {
+        report::status_text(&ledger.path, &history, &outcome)
     })
 }
 
@@ -26,17 +25,25 @@ pub(super) fn explain(revision: usize, ledger: &LedgerFile, json: bool) -> Resul
         let missing = error::invalid(format!("no revision {revision}, the last is {last}"));
         return in_file(&ledger.path, missing);
     };
-    print(match json {
-        true => report::entry_json(revision, entry, &history),
-        false => report::entry_text(revision, entry, &ledger.path, &history),
+    print(if json {
+        report::entry_json(revision, entry, &history)
+    } else {
+        report::entry_text(revision, entry, &ledger.path, &history)
     })
 }
 
 pub(super) fn save(ledger: &LedgerFile, out: &Path) -> Result<ExitCode> {
     let (history, _) = read_verified(ledger)?;
     let mut options = OpenOptions::new();
-    let created = options.write(true).create_new(true).mode(0o600).open(out);
-    let file = in_file(out, created.map_err(Error::invalid))?;
+    let file = in_file(
+        out,
+        options
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(out)
+            .map_err(Error::invalid),
+    )?;
     let written = write(&history, file);
     if written.is_err() {
         let _ = std::fs::remove_file(out);
@@ -56,9 +63,10 @@ fn write(history: &History, file: File) -> Result<()> {
     serde_json::to_writer(&mut writer, history).map_err(Error::invalid)?;
     writer.flush().map_err(Error::invalid)?;
     let size = writer.get_ref().metadata().map_err(Error::invalid)?.len();
-    match size > ledger::MAX_BUNDLE {
-        true => error::invalid("the history is too long to be verified from a file"),
-        false => Ok(()),
+    if size > ledger::MAX_BUNDLE {
+        error::invalid("the history is too long to be verified from a file")
+    } else {
+        Ok(())
     }
 }
 

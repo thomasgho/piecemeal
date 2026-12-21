@@ -1,6 +1,3 @@
-//! A kernel that stays running and decides each change as it is sent, so that a decision
-//! costs one step and not the history before it.
-
 use super::protocol::{check_route, edge, line, read_decision};
 use super::{Decision, PROTOCOL, process};
 use crate::error::{self, Error, Result};
@@ -20,7 +17,6 @@ pub struct Session {
     lines: Receiver<String>,
     sources: Vec<String>,
     sinks: Vec<String>,
-    /// Every name sent so far. The kernel may answer with no other.
     names: BTreeSet<String>,
 }
 
@@ -36,9 +32,10 @@ impl Session {
         let input = child.stdin.take().expect("piped stdin");
         let output = child.stdout.take().expect("piped stdout");
         let (found, lines) = mpsc::channel();
-        // The answers are read on a thread of their own so that waiting for one can end.
         thread::spawn(move || {
-            let answers = BufReader::new(output).lines().map_while(|line| line.ok());
+            let answers = BufReader::new(output)
+                .lines()
+                .map_while(std::result::Result::ok);
             for answer in answers {
                 if found.send(answer).is_err() {
                     break;
@@ -59,15 +56,12 @@ impl Session {
             session.name_line("sinks", sinks)?,
         ];
         session.send(&opening.concat())?;
-        // The kernel repeats the opening once it has all of it.
         for sent in &opening {
             session.expect_echo(sent)?;
         }
         Ok(session)
     }
 
-    /// A line of names. A word ends at a space and a line at a newline, so a name holding
-    /// either would be read as something else.
     fn name_line<'a>(
         &mut self,
         kind: &str,
@@ -82,11 +76,11 @@ impl Session {
 
     fn send(&mut self, text: &str) -> Result<()> {
         let written = self.input.write_all(text.as_bytes());
-        let flushed = written.and_then(|()| self.input.flush());
-        flushed.map_err(|error| Error::kernel(format!("the kernel stopped: {error}")))
+        written
+            .and_then(|()| self.input.flush())
+            .map_err(|error| Error::kernel(format!("the kernel stopped: {error}")))
     }
 
-    /// One line of the kernel's answer, without its newline.
     fn read_line(&mut self) -> Result<String> {
         self.lines.recv_timeout(process::TIMEOUT).map_err(|_| {
             let _ = self.child.kill();
@@ -94,28 +88,26 @@ impl Session {
         })
     }
 
-    /// Reads the kernel's copy of a line that was sent. Anything but the bytes sent means
-    /// the two sides read it differently.
     fn expect_echo(&mut self, sent: &str) -> Result<()> {
-        match self.read_line()? + "\n" == sent {
-            true => Ok(()),
-            false => error::kernel("the kernel understood the request differently"),
+        if self.read_line()? + "\n" == sent {
+            Ok(())
+        } else {
+            error::kernel("the kernel understood the request differently")
         }
     }
 
-    /// The names on an answer line of the given kind, each of which was sent before.
     fn read_name_line(&mut self, kind: &str) -> Result<Vec<String>> {
         let answer = self.read_line()?;
         let mut words = answer.split(' ');
         if words.next() != Some(kind) {
             return error::kernel(INVALID);
         }
-        let known = |name: &str| self.names.contains(name).then(|| name.to_string());
-        let names: Option<Vec<String>> = words.map(known).collect();
+        let names: Option<Vec<String>> = words
+            .map(|name| self.names.contains(name).then(|| name.to_string()))
+            .collect();
         names.ok_or_else(|| Error::kernel(INVALID))
     }
 
-    /// Decides one change after those sent before it.
     pub fn decide(&mut self, change: &Change) -> Result<Decision> {
         let (kind, edges) = match change {
             Change::Add(edges) => ("add", edges),
@@ -137,7 +129,6 @@ impl Session {
         Ok(decision)
     }
 
-    /// Whether every one of the edges is already in force.
     pub fn are_in_force(&mut self, edges: &[Edge]) -> Result<bool> {
         let sent = self.name_line("granted", edges.iter().flatten())?;
         self.send(&sent)?;
@@ -149,7 +140,6 @@ impl Session {
         }
     }
 
-    /// The grants in force and the nodes that could hold a secret.
     pub fn state(&mut self) -> Result<(Vec<Edge>, Vec<String>)> {
         self.send("state\n")?;
         let granted = self.read_name_line("grants")?;

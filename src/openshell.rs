@@ -1,17 +1,3 @@
-//! The adapter for NVIDIA OpenShell.
-//!
-//! An OpenShell gateway creates sandboxes for agents and enforces a network policy on each.
-//! It asks an interceptor before it carries out an operation. From the outside in:
-//!
-//! - `server`, `proto`, `registration`: the gRPC service and the gateway's configuration for it
-//! - `interceptor`: which question of the gateway gets which answer
-//! - `operations`: the list of operations, and which of them are decided
-//! - `requests`, `reports`, `policy`: reading what the gateway sends, and policy files
-//! - `adapter`: decides an operation, with the `state` the ledger's entries add up to
-//! - `reachability`: the edges a policy gives a sandbox under a catalog
-//! - `events`: what the ledger holds about each entry
-//! - `prune`, `rebase`, `release`: what an operator does beside the gateway
-
 mod adapter;
 mod events;
 mod interceptor;

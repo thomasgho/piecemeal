@@ -1,5 +1,3 @@
-//! The installed interceptor, asked over its socket as a gateway would.
-
 use super::command::installed;
 use super::scratch_ledger;
 use piecemeal::openshell::proto::gateway_interceptor_client::GatewayInterceptorClient;
@@ -32,7 +30,6 @@ impl Served {
         Self::resume(state, &args)
     }
 
-    /// Serves a state directory as it is.
     pub fn resume(state: PathBuf, flags: &[&str]) -> Self {
         let child = Command::new(installed())
             .args(["serve", "--state"])
@@ -82,7 +79,6 @@ impl Served {
         self.evaluate_as(method, kind, "id-1", operation)
     }
 
-    /// Asks as a gateway does for a caller of some kind. It says which sandbox asks.
     pub fn evaluate_as(
         &self,
         method: &str,
@@ -107,7 +103,6 @@ impl Served {
         self.answer(evaluation).unwrap()
     }
 
-    /// Lets the interceptor change an operation before it is asked to decide on it.
     pub fn modify(&self, method: &str, operation: Value) -> InterceptorResult {
         let evaluation = InterceptorEvaluation {
             service: "openshell.v1.OpenShell".into(),
@@ -120,7 +115,6 @@ impl Served {
         self.answer(evaluation).unwrap()
     }
 
-    /// What the gateway reports once it has committed an operation.
     pub fn observe(&self, method: &str, response: Value) -> InterceptorResult {
         let evaluation = InterceptorEvaluation {
             service: "openshell.v1.OpenShell".into(),
@@ -154,7 +148,6 @@ impl Drop for Served {
     }
 }
 
-/// An operation as a gateway sends it.
 pub fn structure(value: &Value) -> prost_types::Struct {
     match from_json(value).kind {
         Some(Kind::StructValue(fields)) => fields,

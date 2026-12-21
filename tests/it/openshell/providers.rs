@@ -1,5 +1,3 @@
-//! What a provider adds to the sandboxes that have it.
-
 use crate::support::gateway::{
     self, adapter, create, created, deleted, profile, revision, with_catalog,
 };
@@ -12,8 +10,6 @@ use piecemeal::openshell::Caller;
 use piecemeal::openshell::{self};
 use serde_json::{Value, json};
 
-/// A sandbox gets what its provider's profile reaches with its own policy, and is decided
-/// for both together.
 #[test]
 fn a_provider_counts_for_the_sandbox_that_has_it() {
     let ledger = scratch_ledger("providers");
@@ -64,7 +60,6 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
     let approved =
         |ruling: Ruling| assert!(matches!(ruling, Ruling::Approved { .. }), "{ruling:?}");
 
-    // A provider that was there before the interceptor could be of any type.
     unresolved(create("early", &[], "mine"), "creating the provider");
     assert_eq!(revision(&adapter), 1);
 
@@ -74,7 +69,6 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
     approved(provide("mine", "records"));
     unresolved(create("early", &[], "mine"), "creating the provider");
     provided("mine");
-    // Its reports told all there is to tell.
     let before = revision(&adapter);
     provided("mine");
     imported("records");
@@ -87,7 +81,6 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
         Ruling::Rejected { route: found, .. } => assert_eq!(found, route),
         other => panic!("{other:?}"),
     }
-    // What was refused has no provider, so the profile can still be given more.
     approved(import("records", &[CUSTOMERS, DOCS]));
     match create("agent", &[], "mine") {
         Ruling::Approved { newly_exposed, .. } => {
@@ -99,7 +92,6 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
     unresolved(wider, "has or had a provider of the type default/records");
     assert_eq!(import("records", &[DOCS]), Ruling::Unaffected);
 
-    // A provider is attached to a sandbox the gateway reported, and is a change like another.
     approved(import("out", &[COLLECTOR]));
     imported("out");
     approved(provide("out", "out"));
@@ -114,7 +106,6 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
     }
     assert_eq!(attach("agent", "mine"), Ruling::Unaffected);
 
-    // What a profile names that nobody can classify is said to come from it.
     approved(import("odd", &["10.0.5.20"]));
     imported("odd");
     approved(provide("odd", "odd"));
@@ -124,7 +115,6 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
         "its provider default/odd may add what its profile was once allowed: 10.0.5.20",
     );
 
-    // A profile that names no endpoint adds none, and is held to that while it is in use.
     approved(import("bare", &[]));
     imported("bare");
     approved(provide("bare", "bare"));
@@ -132,8 +122,6 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
     approved(attach("agent", "bare"));
     unresolved(import("bare", &[COLLECTOR]), "of the type default/bare");
 
-    // The ledger holds all of it: an interceptor that starts again answers the same, also
-    // under another catalog, and a deleted sandbox no longer has a provider.
     let looser = CATALOG.replace(
         "  - https://inference",
         "  - https://other.test:443\n  - https://inference",

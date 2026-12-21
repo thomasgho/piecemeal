@@ -58,8 +58,6 @@ fn recording_continues_where_the_ledger_stopped() {
 
     let rejected = report(&on_ledger(&["explain", "6", "--json"], &ledger, ""));
     assert_eq!(rejected["decision"], "reject");
-    // The route is followed through the history: the writer's access to the secret was
-    // ended since, and the last step was granted after it.
     let came_from =
         |from: &str, to: &str, revision: usize| json!({"edge": [from, to], "granted_at": revision});
     assert_eq!(
@@ -125,8 +123,6 @@ fn nothing_is_recorded_unless_every_step_is_decided() {
     let broken = scratch.file("broken");
     fs::create_dir_all(broken.join("bin")).unwrap();
     fs::create_dir_all(broken.join("libexec/piecemeal")).unwrap();
-    // Other commands write the two programs. Written from here, a file could still be
-    // open for writing in a child another test starts just then, and could not be run.
     let binary = broken.join("bin/piecemeal");
     let kernel = broken.join("libexec/piecemeal/kernel");
     let copied = Command::new("cp").arg(installed()).arg(&binary).status();
@@ -148,8 +144,6 @@ fn nothing_is_recorded_unless_every_step_is_decided() {
     );
 
     assert_eq!(status(&ledger), before);
-    // The file that was made for the ledger stays, since removing it could remove a ledger
-    // another process started in it meanwhile. It holds none and can still be started.
     refused(&on_ledger(&["status"], &fresh, ""), "the ledger is empty");
     assert_eq!(
         on_ledger(&["record", "-", "--create"], &fresh, PLAN)
@@ -230,8 +224,6 @@ fn a_ledger_starts_only_when_asked_and_keeps_an_expected_head() {
     assert_eq!(status(&ledger)["revision"], 6);
 }
 
-/// A route names the grant an edge stood by when the secret crossed it: not one that was
-/// ended before, and not a later grant of what was in force already.
 #[test]
 fn a_route_names_the_grant_each_edge_stood_by() {
     let scratch = Scratch::new("stood");

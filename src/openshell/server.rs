@@ -1,5 +1,3 @@
-//! Serves the interceptor to a gateway: gRPC over a Unix socket.
-
 use super::adapter::Snapshot;
 use super::interceptor::Interceptor;
 use super::proto::gateway_interceptor_server::{GatewayInterceptor, GatewayInterceptorServer};
@@ -29,7 +27,6 @@ impl GatewayInterceptor for Service {
         self.0.describe(request.get_ref()).map(Response::new)
     }
 
-    /// The manifest does not offer this, so a gateway does not call it.
     async fn snapshot_provider_profiles(
         &self,
         _request: Request<ProviderProfileSnapshotRequest>,
@@ -42,7 +39,6 @@ impl GatewayInterceptor for Service {
         request: Request<InterceptorEvaluation>,
     ) -> Result<Response<InterceptorResult>, Status> {
         let interceptor = Arc::clone(&self.0);
-        // A decision waits for the kernel and the disk, so it runs on a thread of its own.
         let deciding = tokio::task::spawn_blocking(move || interceptor.evaluate(request.get_ref()));
         match deciding.await {
             Ok(result) => result.map(Response::new).map_err(|error| status(&error)),
@@ -61,8 +57,6 @@ fn status(error: &Error) -> Status {
     Status::new(code, error.to_string())
 }
 
-/// Serves the interceptor on a Unix socket until the process is told to stop, and returns
-/// what the ledger holds then. `ready` runs once the socket accepts connections.
 pub fn serve(
     interceptor: Interceptor,
     socket: &Path,
@@ -70,8 +64,6 @@ pub fn serve(
 ) -> crate::error::Result<Snapshot> {
     let interceptor = Arc::new(interceptor);
     let in_socket = |error: io::Error| Error::ledger(error).context(socket.display());
-    // The caller holds the lock of the state directory, so a socket that is there is left over
-    // from a process that was killed.
     match fs::remove_file(socket) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(in_socket(error)),
         _ => {}
@@ -79,7 +71,6 @@ pub fn serve(
     let runtime = tokio::runtime::Runtime::new().map_err(Error::ledger)?;
     let served = runtime.block_on(async {
         let listener = UnixListener::bind(socket).map_err(in_socket)?;
-        // Whoever can use the socket can write to the ledger.
         fs::set_permissions(socket, fs::Permissions::from_mode(0o600)).map_err(in_socket)?;
         let mut interrupt = signal(SignalKind::interrupt()).map_err(in_socket)?;
         let mut terminate = signal(SignalKind::terminate()).map_err(in_socket)?;

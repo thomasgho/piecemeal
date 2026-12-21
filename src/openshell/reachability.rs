@@ -1,5 +1,3 @@
-//! What a policy lets a sandbox reach, as edges between the sandbox and what the catalog lists.
-
 use super::{Endpoint, Policy};
 use crate::catalog::{Catalog, PUBLIC, Role, is_address, normalize_host, release_violation};
 use crate::error::{self, Result};
@@ -7,17 +5,14 @@ use crate::plan::Edge;
 use std::collections::BTreeSet;
 use wildmatch::WildMatch;
 
-/// Names OpenShell resolves to the machine the gateway runs on.
 const GATEWAY_HOST_NAMES: [&str; 3] = [
     "host.openshell.internal",
     "host.containers.internal",
     "host.docker.internal",
 ];
 const MAX_WILDCARDS: usize = 100;
-/// Every endpoint of a policy is recorded, and the ledger never shrinks.
 const MAX_ENDPOINTS: usize = 10_000;
 
-/// A host name of a policy, which may hold wildcards.
 struct Pattern(String);
 
 impl Pattern {
@@ -30,7 +25,6 @@ impl Pattern {
         };
         let Self(host) = &pattern;
         if endpoint.sets_allowed_ips {
-            // OpenShell then resolves the name with the sandbox's own hosts file.
             return error::unresolved(format!(
                 "{host} sets allowed_ips, so the sandbox chooses which address there it reaches"
             ));
@@ -43,37 +37,36 @@ impl Pattern {
     }
 
     fn admits(&self, host: &str) -> bool {
-        match self.is_wildcard() {
-            // `*` stands for any run of characters, dots too. That is at least all that OpenShell
-            // lets it match.
-            true => WildMatch::new(&self.0).matches(host),
-            false => self.0 == host,
+        if self.is_wildcard() {
+            WildMatch::new(&self.0).matches(host)
+        } else {
+            self.0 == host
         }
     }
 
-    /// The catalog's hosts the pattern admits.
     fn listed_hosts<'a>(&self, catalog: &'a Catalog) -> Result<BTreeSet<&'a str>> {
-        let unlisted = |host: &&&str| self.admits(host) && !catalog.lists_host(host);
-        if let Some(host) = GATEWAY_HOST_NAMES.iter().find(unlisted) {
+        if let Some(host) = GATEWAY_HOST_NAMES
+            .iter()
+            .find(|host| self.admits(host) && !catalog.lists_host(host))
+        {
             return error::unresolved(format!(
                 "{host} is the gateway's own machine, which the catalog does not list"
             ));
         }
-        Ok(match self.is_wildcard() {
-            true => catalog.hosts().filter(|host| self.admits(host)).collect(),
-            false => catalog.entries_for_host(&self.0).collect(),
+        Ok(if self.is_wildcard() {
+            catalog.hosts().filter(|host| self.admits(host)).collect()
+        } else {
+            catalog.entries_for_host(&self.0).collect()
         })
     }
 }
 
-/// The edges for a sandbox that can reach a place with this role.
 fn edges_for(role: &Role, sandbox: &str) -> Vec<Edge> {
     let sandbox = || sandbox.to_string();
     match role {
         Role::Source { node } => vec![[node.clone(), sandbox()]],
         Role::Sink { node } => vec![[sandbox(), node.clone()]],
-        // A store can be read back by anyone who reaches it, so what is sent to it counts
-        // even where the policy allows reading only.
+        // A policy that allows reading may allow writing too.
         Role::Store { node } | Role::ReleasePoint { node, .. } => {
             vec![[node.clone(), sandbox()], [sandbox(), node.clone()]]
         }
@@ -81,7 +74,6 @@ fn edges_for(role: &Role, sandbox: &str) -> Vec<Edge> {
     }
 }
 
-/// Adds the edges for a sandbox that can reach an endpoint.
 fn add_edges(
     catalog: &Catalog,
     sandbox: &str,
@@ -93,7 +85,6 @@ fn add_edges(
     for host in &listed {
         for port in &endpoint.ports {
             let Some(role) = catalog.role_of(host, *port) else {
-                // Another port of a listed host may serve the same data.
                 return error::unresolved(format!(
                     "{host}:{port} is a host the catalog lists, on a port it does not"
                 ));
@@ -102,9 +93,8 @@ fn add_edges(
         }
     }
     if pattern.is_wildcard() || listed.is_empty() {
-        // An unlisted name is taken to be public. An unlisted address is more likely another
-        // way to a host the catalog does list.
         let Pattern(host) = &pattern;
+        // An unlisted address may be another way to a listed host.
         if is_address(host) {
             return error::unresolved(format!(
                 "{host} is or could match an address the catalog does not list"
@@ -115,8 +105,6 @@ fn add_edges(
     Ok(())
 }
 
-/// The edges a policy gives a sandbox. A policy may leave out what an earlier one had. The
-/// earlier edges stay in force all the same, until the sandbox is confirmed to be gone.
 pub fn edges(catalog: &Catalog, sandbox: &str, policy: &Policy) -> Result<BTreeSet<Edge>> {
     if let Some(reason) = &policy.unknown_reach {
         return error::unresolved(reason.clone());
@@ -131,7 +119,6 @@ pub fn edges(catalog: &Catalog, sandbox: &str, policy: &Policy) -> Result<BTreeS
         .iter()
         .map(|endpoint| endpoint.host.as_str())
         .collect();
-    // Each wildcard host is matched against every host of the catalog.
     if hosts.iter().filter(|host| host.contains('*')).count() > MAX_WILDCARDS {
         let limit = format!("the policy has more than {MAX_WILDCARDS} wildcard hosts");
         return error::invalid(limit);
@@ -146,8 +133,6 @@ pub fn edges(catalog: &Catalog, sandbox: &str, policy: &Policy) -> Result<BTreeS
     }
 }
 
-/// The destinations of a policy that the catalog does not list. In a route they are all
-/// `public`.
 pub fn unlisted_destinations(catalog: &Catalog, policy: &Policy) -> Vec<String> {
     let mut unlisted = BTreeSet::new();
     for endpoint in &policy.endpoints {
