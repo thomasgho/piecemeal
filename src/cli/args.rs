@@ -51,8 +51,8 @@ old one beside it.
 serve answers a gateway as an interceptor, on a socket in DIR, and keeps its
 ledger there. It reads the catalog, piecemeal.yaml by default. Without --enforce
 it allows every operation and logs what it would have refused. What it records
-then knows less than the fleet does, so --enforce needs a state directory of
-its own. With --trace each operation it was asked about is appended to FILE
+then knows less than the fleet does, so a state directory keeps to the way it
+was first served, with --enforce or without. With --trace each operation it was asked about is appended to FILE
 with its answer.
 An export holds one file of a store's repository at a full commit id, and a
 manifest whose digest names exactly those bytes. declassify takes that digest

@@ -10,19 +10,22 @@ use piecemeal::error::{self, Error, Result};
 use piecemeal::ledger::{self, History, Ledger, Replay};
 use piecemeal::openshell::{self, Failure, Policy};
 use piecemeal::{Decision, Kernel, Origin, Outcome, PROTOCOL, Plan, Presence};
+use rusqlite::{Connection, ErrorCode};
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufWriter, Write};
 use std::os::unix::fs::OpenOptionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::time::Duration;
 
 const DEFAULT_PLAN: &str = "plan.yaml";
 const DEFAULT_CATALOG: &str = "piecemeal.yaml";
 /// The ledger and the socket that `serve` keeps in its state directory.
 const LEDGER: &str = "ledger.sqlite";
 const SOCKET: &str = "interceptor.sock";
+/// Held by whoever writes to a state directory's ledger as its interceptor would.
+const LOCK: &str = "lock";
 /// Where `rebase --state` writes a ledger before it takes the place of the one served.
 const REBASED: &str = "ledger.sqlite.rebased";
 
@@ -153,6 +156,26 @@ fn named<T>(path: &Path, result: Result<T>) -> Result<T> {
     result.map_err(|error| error.within(path.display()))
 }
 
+/// Takes a state directory for this process alone, until what is returned is dropped or the
+/// process ends, however it ends. Which sandbox a name stands for is read from the ledger
+/// and then written to, so two interceptors on one ledger could each miss what the other
+/// was told. The lock is SQLite's, on a database that stays empty.
+fn claim(state: &Path) -> Result<Connection> {
+    let path = state.join(LOCK);
+    let taken = Connection::open(&path).and_then(|lock| {
+        lock.busy_timeout(Duration::ZERO)?;
+        lock.execute_batch("BEGIN EXCLUSIVE")?;
+        Ok(lock)
+    });
+    taken.map_err(|error| match error.sqlite_error_code() {
+        Some(ErrorCode::DatabaseBusy) => Error::ledger(format!(
+            "{}: an interceptor is serving this state. Stop it first",
+            state.display()
+        )),
+        _ => Error::ledger(error).within(path.display()),
+    })
+}
+
 fn verified(ledger: &Ledger) -> Result<(History, Outcome)> {
     named(&ledger.path, ledger::verified(&Kernel::bundled()?, ledger))
 }
@@ -201,8 +224,8 @@ fn load(input: &Input) -> Result<Loaded> {
             typed: true,
             edges: edges.into_iter().collect(),
             // A policy that leads nowhere under any catalog leaves nothing to record.
-            basis: (!document.is_idle()).then(|| document.record(sandbox, sandbox, false).basis()),
-            always: false,
+            basis: Some(document.record(sandbox, sandbox, false).basis()),
+            news: !document.is_idle(),
         },
         Err(Failure::Invalid(error)) => return named(policy, error::invalid(error)),
         Err(Failure::Unresolved(reason)) => {
@@ -370,9 +393,7 @@ fn replace_ledger(ledger: &Ledger, history: &History, out: &Path) -> Result<Path
 fn rebase(ledger: &Ledger, catalog: &Path, out: &Path, state: Option<&Path>) -> Result<ExitCode> {
     // An interceptor that is serving holds the ledger open and would go on recording to
     // the old one.
-    if state.is_some_and(|state| UnixStream::connect(state.join(SOCKET)).is_ok()) {
-        return error::invalid("an interceptor is serving this state. Stop it first");
-    }
+    let _claimed = state.map(claim).transpose()?;
     if state.is_some() {
         // What an attempt that was cut short left is of no use.
         let _ = std::fs::remove_file(out);

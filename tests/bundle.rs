@@ -169,3 +169,22 @@ fn the_kernel_refuses_a_request_it_cannot_read_in_full() {
         assert!(!result.stderr.is_empty(), "{request:?}");
     }
 }
+
+/// A recorded decision that is not the kernel's own is found, also where the route is a
+/// real one, or only the list of newly exposed nodes is cut short.
+#[test]
+fn a_recorded_decision_the_kernel_would_not_make_is_found() {
+    let recorded = |first: &str, second: &str| {
+        let steps = format!("add s a\n{first}\nadd s t a t\n{second}\n");
+        let answer = kernel(&format!("piecemeal/1\nsources s\nsinks t\n{steps}"));
+        assert!(answer.status.success());
+        let answer = String::from_utf8(answer.stdout).unwrap();
+        answer.split_once("\n\n").unwrap().1.to_string()
+    };
+    assert!(!recorded("approve a", "reject s t").contains("diverged"));
+    assert_eq!(
+        recorded("approve a", "reject s a t"),
+        "diverged 2 reject s t\n"
+    );
+    assert_eq!(recorded("approve", "reject s t"), "diverged 1 approve a\n");
+}

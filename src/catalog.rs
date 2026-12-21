@@ -273,6 +273,13 @@ impl Catalog {
         released.collect()
     }
 
+    /// Whether a node holds what was released for a sink.
+    pub fn releases_from(&self, node: &str) -> bool {
+        self.released()
+            .iter()
+            .any(|(released, _)| *released == node)
+    }
+
     /// The nodes that are neither a source nor a sink: the stores and what was released.
     pub fn nodes(&self) -> Vec<String> {
         let mut nodes = self.stores();

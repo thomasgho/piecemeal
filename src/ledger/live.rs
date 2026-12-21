@@ -3,11 +3,9 @@
 
 use super::{Admission, Entry, History, connect, create_private, initialize, json, load, store};
 use crate::error::{self, Error, Result};
-use crate::kernel::{Decision, Kernel, Session};
+use crate::kernel::{Kernel, Session};
 use crate::plan::{Edge, Plan};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
-use serde_json::Value;
-use std::collections::HashSet;
 use std::fs;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -18,8 +16,6 @@ pub struct Live {
     session: Session,
     /// The device and inode of the file, which a path stops naming when it is replaced.
     file: (u64, u64),
-    /// What the entries that took effect were decided from.
-    noted: HashSet<String>,
 }
 
 impl Live {
@@ -84,12 +80,8 @@ impl Live {
             .path()
             .ok_or_else(|| Error::ledger("the ledger has no file"))?;
         let file = fs::metadata(path).map_err(Error::ledger)?;
-        let took_effect =
-            (history.entries.iter()).filter(|entry| matches!(entry.decision, Decision::Approve(_)));
-        let noted = took_effect.filter_map(|entry| entry.basis.as_ref());
         Ok(Self {
             file: (file.dev(), file.ino()),
-            noted: noted.map(Value::to_string).collect(),
             connection,
             history,
             session,
@@ -125,11 +117,6 @@ impl Live {
     /// Whether every one of the edges is already in force.
     pub fn granted(&mut self, edges: &[Edge]) -> Result<bool> {
         Ok(edges.is_empty() || self.session.granted(edges)?)
-    }
-
-    /// Whether an entry that took effect was decided from this.
-    pub fn notes(&self, basis: &Value) -> bool {
-        self.noted.contains(&basis.to_string())
     }
 
     /// The last revision in the file and its head.
@@ -185,12 +172,6 @@ impl Live {
             decisions.push(decision);
         }
         transaction.commit().map_err(Error::ledger)?;
-        let took_effect = decisions
-            .iter()
-            .any(|decision| matches!(decision, Decision::Approve(_)));
-        if let Some(basis) = plan.basis().filter(|_| took_effect) {
-            self.noted.insert(basis.to_string());
-        }
         Ok(Some(Admission {
             baseline,
             decisions,

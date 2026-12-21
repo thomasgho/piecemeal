@@ -4,7 +4,7 @@
 //! It can be put to the whole history: every grant that was approved is worked out again
 //! from the endpoints it was decided from, in order, and must be approved again.
 
-use super::adapter::{beyond_release_ever, note, retire};
+use super::adapter::{beyond_release_ever, retire};
 use super::record::{Event, Record};
 use super::{Failure, edges};
 use crate::admission::{Gate, Grant, Ruling};
@@ -28,19 +28,17 @@ fn again(gate: &Gate, revision: usize, entry: &Entry) -> Result<()> {
             "under this catalog revision {revision} cannot be classified: {reason}"
         ))
     };
-    let (policy, creating) = match (&record.event, record.policy()) {
-        (Event::Granted { creating, .. }, Some(policy)) => (policy, *creating),
+    match &record.event {
+        Event::Granted { .. } => {}
         // A release stands while the catalog still serves releases for its sink.
-        (Event::Released { .. }, _) => {
-            let noted = gate.note(&record.node, record.basis());
-            return noted
-                .map(drop)
-                .or_else(|error| unresolved(error.to_string()));
+        Event::Released { .. } if !gate.catalog().releases_from(&record.node) => {
+            return unresolved(format!("{} is not where it serves releases", record.node));
         }
         // What the gateway reported is true under any catalog.
-        (Event::Deleted { .. }, _) => return retire(gate, &record).map(drop),
-        _ => return note(gate, &record).map(drop),
-    };
+        Event::Deleted { .. } => return retire(gate, &record).map(drop),
+        _ => return gate.note(&record.node, record.basis()).map(drop),
+    }
+    let policy = record.policy();
     let edges = match edges(gate.catalog(), &record.node, &policy) {
         Ok(edges) => edges,
         Err(Failure::Unresolved(reason) | Failure::Invalid(reason)) => return unresolved(reason),
@@ -54,8 +52,9 @@ fn again(gate: &Gate, revision: usize, entry: &Entry) -> Result<()> {
         typed: false,
         edges: edges.into_iter().collect(),
         basis: Some(record.basis()),
-        // The ledger that results holds every creation the old one held.
-        always: creating,
+        // Every entry told something when it was recorded, and may again under the next
+        // catalog, so the ledger that results holds them all.
+        news: true,
     };
     match gate.decide(&grant)? {
         Ruling::Approved { .. } | Ruling::Unaffected => Ok(()),
@@ -76,6 +75,21 @@ fn again(gate: &Gate, revision: usize, entry: &Entry) -> Result<()> {
 pub fn rebase(kernel: Kernel, history: &History, catalog: Catalog, out: &Path) -> Result<usize> {
     if out.exists() {
         return error::invalid("there is a file here already");
+    }
+    // What such a ledger refused went ahead, so leaving it out would be wrong, and it could
+    // not be approved again either.
+    let records = history
+        .entries
+        .iter()
+        .filter_map(|entry| entry.basis.as_ref());
+    if records
+        .filter_map(Record::read)
+        .any(|record| record.event == Event::Unenforced)
+    {
+        return error::invalid(
+            "this ledger was started without enforcing, when operations that were refused \
+             went ahead. Serve the new catalog from an empty state directory",
+        );
     }
     let gate = Gate::new(kernel, catalog, out.to_path_buf());
     let approved = history

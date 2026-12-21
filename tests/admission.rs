@@ -828,7 +828,7 @@ fn a_gate_does_not_answer_from_a_history_another_gate_moved_on() {
         typed: false,
         edges: edges.iter().map(|edge| edge.map(String::from)).collect(),
         basis: None,
-        always: false,
+        news: false,
     };
     let sender = grant(
         "default/a",
@@ -1167,4 +1167,161 @@ fn a_reader_of_what_was_released_is_held_to_its_sink_for_good() {
     let refused = openshell::rebase(kernel(), &history, plain, &never);
     let refused = refused.unwrap_err().to_string();
     assert!(refused.contains("cannot be classified"), "{refused}");
+}
+
+/// A ledger is started for one mode. While nothing is enforced the gateway goes on with
+/// what is refused and with what it could not ask, so what such a ledger holds is less
+/// than the fleet, whether or not anything was refused.
+#[test]
+fn a_ledger_keeps_to_the_mode_it_was_started_in() {
+    let open = |ledger: &Path, mode: Mode| {
+        let catalog = Catalog::read(CATALOG.as_bytes()).unwrap();
+        Adapter::open(Gate::new(kernel(), catalog, ledger.to_path_buf()), mode)
+    };
+    let refused = |ledger: &Path, mode: Mode| open(ledger, mode).err().unwrap().to_string();
+    let history = |ledger: &Path| {
+        let recorded = Ledger {
+            path: ledger.to_path_buf(),
+            head: None,
+        };
+        ledger::verified(&kernel(), &recorded).unwrap().0
+    };
+
+    let ledger = scratch("advised");
+    assert_eq!(open(&ledger, Mode::Advisory).unwrap().1, 1);
+    assert!(refused(&ledger, Mode::Enforcing).contains("started without enforcing"));
+    let advised = open(&ledger, Mode::Advisory).unwrap();
+    assert_eq!(advised.1, 1);
+    let leaky = create("a", &[CUSTOMERS, COLLECTOR]);
+    let ruling = advised.0.decide("CreateSandbox", &leaky, None).unwrap();
+    assert!(matches!(ruling, Ruling::Rejected { revision: 2, .. }));
+    // What it refused went ahead, so it is not decided again as if it had not.
+    let catalog = Catalog::read(CATALOG.as_bytes()).unwrap();
+    let out = ledger.with_file_name("again.sqlite");
+    let error = openshell::rebase(kernel(), &history(&ledger), catalog, &out).unwrap_err();
+    assert!(
+        error.to_string().contains("started without enforcing"),
+        "{error}"
+    );
+    assert!(!out.exists());
+
+    let ledger = scratch("enforced");
+    let (enforced, entries) = open(&ledger, Mode::Enforcing).unwrap();
+    assert_eq!(entries, 0);
+    let reader = create("a", &[DOCS]);
+    enforced.decide("CreateSandbox", &reader, None).unwrap();
+    assert!(refused(&ledger, Mode::Advisory).contains("not started by serving without"));
+    assert_eq!(open(&ledger, Mode::Enforcing).unwrap().1, 1);
+}
+
+/// Reports of two sandboxes under one name may come in either order. Neither locks the
+/// other out, and a sandbox may not create one itself.
+#[test]
+fn a_late_report_does_not_take_a_name_from_a_living_sandbox() {
+    let ledger = scratch("late");
+    let gate = gate(&ledger);
+    let make = |asking: Option<&str>| {
+        gate.decide("CreateSandbox", &create("a", &[DOCS]), asking)
+            .unwrap()
+    };
+    let sync = |id: &str| {
+        let whole = update("a", json!({"policy": policy(&[DOCS])}));
+        gate.decide("UpdateConfig", &whole, Some(id)).unwrap()
+    };
+    match make(Some("id-9")) {
+        Ruling::Unresolved(reason) => assert!(reason.contains("may not create"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+    assert!(matches!(make(None), Ruling::Approved { revision: 1, .. }));
+    assert!(matches!(make(None), Ruling::Approved { revision: 2, .. }));
+    for id in ["id-2", "id-1", "id-2", "id-1"] {
+        gate.observe("CreateSandbox", &created("a", id)).unwrap();
+    }
+    assert_eq!(sync("id-2"), Ruling::Unaffected);
+    assert_eq!(sync("id-1"), Ruling::Unaffected);
+    assert!(matches!(sync("id-9"), Ruling::Unresolved(_)));
+    // A report without an id names no sandbox.
+    gate.observe("CreateSandbox", &created("a", "")).unwrap();
+    assert!(matches!(sync(""), Ruling::Unresolved(_)));
+    // Each was recorded once, however often it was reported.
+    let recorded = Ledger {
+        path: ledger.clone(),
+        head: None,
+    };
+    assert_eq!(
+        ledger::verified(&kernel(), &recorded)
+            .unwrap()
+            .0
+            .entries
+            .len(),
+        4
+    );
+}
+
+/// The ledger keeps every endpoint a sandbox was given, and each once, however a policy
+/// is written.
+#[test]
+fn a_policy_written_another_way_is_not_recorded_again() {
+    let gate = gate(&scratch("spelled"));
+    let hosts = ["one.example", "two.example", "three.example"];
+    let made = gate.decide("CreateSandbox", &create("a", &hosts), None);
+    assert!(matches!(made, Ok(Ruling::Approved { revision: 1, .. })));
+    gate.observe("CreateSandbox", &created("a", "id-1"))
+        .unwrap();
+    let sync = |hosts: &[&str]| {
+        let whole = update("a", json!({"policy": policy(hosts)}));
+        gate.decide("UpdateConfig", &whole, Some("id-1")).unwrap()
+    };
+    for hosts in [
+        &["three.example", "one.example", "two.example"][..],
+        &["two.example"],
+        &["one.example", "one.example"],
+        &["TWO.example", "one.example."],
+    ] {
+        assert_eq!(sync(hosts), Ruling::Unaffected, "{hosts:?}");
+    }
+    let wider = sync(&["one.example", "four.example"]);
+    assert!(
+        matches!(wider, Ruling::Approved { revision: 3, .. }),
+        "{wider:?}"
+    );
+    let many: Vec<String> = (0..10_001)
+        .map(|index| format!("h{index}.example"))
+        .collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    match sync(&many) {
+        Ruling::Unresolved(reason) => assert!(reason.contains("more than 10000"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+/// A catalog that starts to serve releases at a host is put to everything a sandbox was
+/// ever given, not to each of its policies alone.
+#[test]
+fn a_catalog_that_starts_to_serve_releases_is_held_to_its_rule() {
+    const RELEASES: &str = "releases.internal.test";
+    let ledger = scratch("serving");
+    let gate = gate(&ledger);
+    gate.decide("CreateSandbox", &create("a", &[DOCS]), None)
+        .unwrap();
+    gate.observe("CreateSandbox", &created("a", "id-1"))
+        .unwrap();
+    let wider = update("a", json!({"policy": policy(&[RELEASES])}));
+    let wider = gate.decide("UpdateConfig", &wider, None).unwrap();
+    assert!(
+        matches!(wider, Ruling::Approved { revision: 3, .. }),
+        "{wider:?}"
+    );
+    let recorded = Ledger {
+        path: ledger.clone(),
+        head: None,
+    };
+    let history = ledger::verified(&kernel(), &recorded).unwrap().0;
+    let endpoint = "    endpoint: https://collector.public.test:443";
+    let serving = format!("{endpoint}\n    releases: https://{RELEASES}");
+    let catalog = Catalog::read(CATALOG.replace(endpoint, &serving).as_bytes()).unwrap();
+    let out = ledger.with_file_name("out.sqlite");
+    let error = openshell::rebase(kernel(), &history, catalog, &out).unwrap_err();
+    let expected = "revision 3 cannot be classified: a sandbox that reads what was released";
+    assert!(error.to_string().contains(expected), "{error}");
 }

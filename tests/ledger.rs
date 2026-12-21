@@ -1060,3 +1060,29 @@ fn a_reviewed_export_is_released_for_one_sink() {
     );
     assert!(explained.contains("public notes"), "{explained}");
 }
+
+/// A route names the grant an edge stood by when the secret crossed it: not one that was
+/// ended before, and not a later grant of what was in force already.
+#[test]
+fn a_route_names_the_grant_each_edge_stood_by() {
+    let scratch = Scratch::new("stood");
+    let ledger = scratch.ledger();
+    let plan = "version: 1
+sources: [data]
+sinks: [public]
+nodes: [writer, docs]
+steps:
+  - add: [[writer, docs]]
+  - remove: [[writer, docs]]
+  - add: [[writer, docs]]
+  - add: [[writer, docs]]
+  - add: [[data, writer]]
+  - add: [[docs, public]]
+";
+    cli(&["record", "-", "--create"], &ledger, plan);
+    let explained = report(&cli(&["explain", "6", "--json"], &ledger, ""));
+    let revisions: Vec<_> = (explained["route"].as_array().unwrap().iter())
+        .map(|step| step["revision"].as_u64().unwrap())
+        .collect();
+    assert_eq!(revisions, [5, 3, 6]);
+}

@@ -50,7 +50,6 @@ pub fn release(gate: &Gate, release: &Release) -> Result<Option<usize>> {
     let record = Record {
         node,
         sandbox: String::new(),
-        advisory: false,
         event: Event::Released {
             export: release.export.clone(),
             digest: release.digest.clone(),

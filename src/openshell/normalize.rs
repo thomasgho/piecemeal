@@ -10,6 +10,8 @@ const GATEWAY: [&str; 3] = [
     "host.docker.internal",
 ];
 const MAX_WILDCARDS: usize = 1_000;
+/// The ledger keeps every endpoint a policy names for good.
+const MAX_ENDPOINTS: usize = 10_000;
 
 /// Whether a host pattern can match a host. `*` stands for any run of characters, dots
 /// included, which is at least everything OpenShell lets it match.
@@ -141,6 +143,10 @@ pub fn edges(catalog: &Catalog, sandbox: &str, policy: &Policy) -> Result<BTreeS
         return unresolved(reason.clone());
     }
     let endpoints: BTreeSet<&Endpoint> = policy.endpoints.iter().collect();
+    if endpoints.len() > MAX_ENDPOINTS {
+        let limit = format!("the policy names more than {MAX_ENDPOINTS} endpoints");
+        return Err(Failure::Invalid(limit));
+    }
     let hosts: BTreeSet<&str> = endpoints
         .iter()
         .map(|endpoint| endpoint.host.as_str())

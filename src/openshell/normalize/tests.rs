@@ -25,7 +25,7 @@ fn plan(
         typed: true,
         edges: edges(catalog, sandbox, policy)?.into_iter().collect(),
         basis: None,
-        always: false,
+        news: false,
     };
     grant
         .plan(catalog)

@@ -14,7 +14,6 @@ use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
-use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -186,9 +185,11 @@ impl Interceptor {
             }
             _ => return Ok(self.answer("not-asked", None, None)),
         };
-        // A sandbox that asks is known by the id the gateway gave it.
+        // A sandbox that asks is known by the id the gateway gave it. Whoever is not known to
+        // be a person, such as a supervisor, is taken for a sandbox, without an id for none.
         let principal = &evaluation.principal;
-        let by_sandbox = principal.get("kind").map(String::as_str) == Some("sandbox");
+        let kind = principal.get("kind").map_or("", String::as_str);
+        let by_sandbox = !["user", "operator"].contains(&kind);
         let id = principal.get("sandbox_id").map_or("", String::as_str);
         let asking = by_sandbox.then_some(id);
         let ruling = match routes::unresolved(service, method) {
@@ -425,13 +426,8 @@ impl Stream for Incoming {
 pub fn serve(interceptor: Interceptor, socket: &Path, ready: impl FnOnce()) -> error::Result<()> {
     let named =
         |error: std::io::Error| error::Error::ledger(format!("{}: {error}", socket.display()));
-    if UnixStream::connect(socket).is_ok() {
-        return error::ledger(format!(
-            "{}: another interceptor is serving here",
-            socket.display()
-        ));
-    }
-    // Nothing answered, so a socket file here is left over from a run that was killed.
+    // Whoever serves a state holds it alone, so a socket file here is left over from a run
+    // that was killed.
     match fs::remove_file(socket) {
         Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(named(error)),
         _ => {}

@@ -56,22 +56,7 @@ pub struct Adapter {
 /// A sandbox sends its policy as it starts. Should that arrive before the gateway's
 /// report it is refused, and the sandbox sends it again.
 fn speaks_for(names: &Names, sandbox: &str, asking: Option<&str>) -> bool {
-    match (names.reported(sandbox), asking) {
-        (Some(reported), Some(asking)) => reported == asking,
-        (Some(_), None) => true,
-        (None, _) => false,
-    }
-}
-
-/// Whether an entry was recorded while nothing was enforced.
-fn unenforced(history: &History) -> bool {
-    let records = history
-        .entries
-        .iter()
-        .filter_map(|entry| entry.basis.as_ref());
-    records
-        .filter_map(Record::read)
-        .any(|record| record.advisory)
+    names.reported(sandbox, asking)
 }
 
 /// Holds a node to the rule for what was released over all it was ever given: the edges it
@@ -95,47 +80,52 @@ pub(super) fn beyond_release_ever(
     Ok(beyond_release(catalog, node, &all))
 }
 
-/// Puts to a gate something that grants nothing and is recorded for what it says.
-pub(super) fn note(gate: &Gate, record: &Record) -> Result<Ruling> {
-    gate.decide(&Grant {
-        subject: record.node.clone(),
-        presence: Presence::Any,
-        typed: false,
-        edges: Vec::new(),
-        basis: Some(record.basis()),
-        always: true,
-    })
-}
-
 /// Ends a node's grants at a gate for a sandbox that is gone. The revision that ended
 /// them, if it held any. The deletion is recorded either way.
 pub(super) fn retire(gate: &Gate, record: &Record) -> Result<Option<usize>> {
     let ended = gate.retire(&record.node, record.basis())?;
     if ended.is_none() {
-        note(gate, record)?;
+        gate.note(&record.node, record.basis())?;
     }
     Ok(ended)
 }
 
 impl Adapter {
-    /// Opens the ledger. Also the number of entries it holds, or none if it has not been
-    /// started.
-    pub fn open(gate: Gate, mode: Mode) -> Result<(Self, Option<usize>)> {
-        let entries = gate.open()?;
-        // While nothing is enforced the gateway goes on with what was refused or could not
-        // be classified, and the ledger then holds less than the fleet does.
-        if mode == Mode::Enforcing && gate.history(unenforced)? == Some(true) {
-            return error::ledger(
-                "this ledger was recorded without enforcing, when operations that were \
-                 refused went ahead. Enforce from an empty state directory",
-            );
-        }
+    /// Opens the ledger. Also the number of entries it holds.
+    ///
+    /// A ledger is started for one mode and keeps to it. While nothing is enforced the
+    /// gateway goes on with what is refused, with what could not be classified and with
+    /// what it could not ask, so such a ledger holds less than the fleet does.
+    pub fn open(gate: Gate, mode: Mode) -> Result<(Self, usize)> {
+        let entries = gate.open()?.unwrap_or(0);
         let adapter = Self {
             gate,
             mode,
             names: Mutex::default(),
         };
-        Ok((adapter, entries))
+        let unenforced = adapter.names()?.unenforced;
+        match mode {
+            Mode::Enforcing if unenforced => error::ledger(
+                "this ledger was started without enforcing, when operations that were refused \
+                 went ahead. Enforce from an empty state directory",
+            ),
+            Mode::Advisory if entries == 0 => {
+                let fleet = adapter.gate.catalog().fleet().to_string();
+                let start = Record {
+                    node: fleet.clone(),
+                    sandbox: String::new(),
+                    event: Event::Unenforced,
+                };
+                adapter.gate.note(&fleet, start.basis())?;
+                Ok((adapter, 1))
+            }
+            Mode::Advisory if !unenforced => error::ledger(
+                "this ledger was not started by serving without --enforce, and doing so now \
+                 would let operations go ahead that it does not hold. Serve without --enforce \
+                 from an empty state directory",
+            ),
+            _ => Ok((adapter, entries)),
+        }
     }
 
     pub fn gate(&self) -> &Gate {
@@ -160,18 +150,9 @@ impl Adapter {
             Some(news) => (taken, news.to_vec()),
             None => (0, history.entries.clone()),
         };
-        if let Some((from, news)) = self.gate.history(news)? {
-            names.resume(from, &news);
-        }
-        Ok(())
-    }
-
-    fn record(&self, node: &str, sandbox: &str, event: Event) -> Record {
-        Record {
-            node: node.to_string(),
-            sandbox: sandbox.to_string(),
-            advisory: self.mode == Mode::Advisory,
-            event,
+        match self.gate.history(news)? {
+            Some((from, news)) => names.resume(from, &news),
+            None => Ok(()),
         }
     }
 
@@ -192,6 +173,11 @@ impl Adapter {
             }) => (sandbox, creating, policy),
             Err(failure) => return unresolved(failure),
         };
+        if creating && asking.is_some() {
+            return Ok(Ruling::Unresolved(
+                "a sandbox may not create another: who it would be for is not known".into(),
+            ));
+        }
         let names = self.names()?;
         let subject = names.node(&sandbox);
         let edges = match edges(self.gate.catalog(), &subject, &policy) {
@@ -201,10 +187,6 @@ impl Adapter {
         if let Some(reason) = beyond_release_ever(&self.gate, &subject, &edges)? {
             return Ok(Ruling::Unresolved(reason));
         }
-        let record = Record {
-            advisory: self.mode == Mode::Advisory,
-            ..policy.record(&subject, &sandbox, creating)
-        };
         // A change that comes this far names an endpoint.
         if !creating && !speaks_for(&names, &sandbox, asking) {
             return Ok(Ruling::Unresolved(format!(
@@ -212,13 +194,9 @@ impl Adapter {
                  what it already reaches is not known"
             )));
         }
-        // A creation counts each time, until the name may stand for two sandboxes and a
-        // third changes nothing. Beyond that a policy is recorded the first time it is
-        // given to the node: a running sandbox sends its policy back.
-        let counts = creating && names.creations(&sandbox) < 2;
-        let recorded = counts || !(policy.is_idle() || names.knows(&record));
+        let record = policy.record(&subject, &sandbox, creating);
         self.gate.decide(&Grant {
-            basis: recorded.then(|| record.basis()),
+            basis: Some(record.basis()),
             subject,
             // A name the ledger holds is a sandbox whose creation the gateway refused
             // after it was approved here, or one whose deletion was not reported. It
@@ -227,7 +205,10 @@ impl Adapter {
             // The gateway keeps the sandbox's name, so it is taken exactly.
             typed: false,
             edges: edges.into_iter().collect(),
-            always: counts,
+            // An endpoint is recorded the first time it is given to the node, also where it
+            // adds no edge, since it may under another catalog. A running sandbox sends its
+            // policy back, which tells nothing.
+            news: (creating && names.counts(&sandbox)) || !names.knows(&record),
         })
     }
 
@@ -250,34 +231,31 @@ impl Adapter {
         let names = self.names()?;
         Ok(match request::committed(method, response) {
             Committed::Created { sandbox, id } if names.is_news(&sandbox, &id) => {
+                let node = names.node(&sandbox);
                 let event = Event::Reported { id };
-                note(
-                    &self.gate,
-                    &self.record(&names.node(&sandbox), &sandbox, event),
-                )?;
+                let record = Record {
+                    node,
+                    sandbox,
+                    event,
+                };
+                self.gate.note(&record.node, record.basis())?;
                 None
             }
             Committed::Deleted { id } => {
-                let Some(sandbox) = names.bound(&id).map(String::from) else {
+                let Some((sandbox, alone)) = names.bound(&id) else {
                     return Ok(None);
                 };
-                let node = names.node(&sandbox);
-                // Grants are ended only when the name can stand for no other sandbox:
-                // exactly one creation under it was let through since it was last given
-                // out. With two, the gateway may have gone on with either, or with one
-                // after the other was deleted, and the grants of both went to one node.
-                match names.creations(&sandbox) {
-                    1 => retire(
-                        &self.gate,
-                        &self.record(&node, &sandbox, Event::Deleted { id }),
-                    )?,
-                    _ => {
-                        note(
-                            &self.gate,
-                            &self.record(&node, &sandbox, Event::Gone { id }),
-                        )?;
-                        None
-                    }
+                let record = |event| Record {
+                    node: names.node(sandbox),
+                    sandbox: sandbox.to_string(),
+                    event,
+                };
+                if alone {
+                    retire(&self.gate, &record(Event::Deleted { id }))?
+                } else {
+                    let gone = record(Event::Gone { id });
+                    self.gate.note(&gone.node, gone.basis())?;
+                    None
                 }
             }
             Committed::Created { .. } | Committed::Other => None,

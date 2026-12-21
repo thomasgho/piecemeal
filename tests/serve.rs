@@ -303,17 +303,6 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     );
 
     // A sandbox asking for itself is told that it was refused, not what else there is.
-    let own = served.evaluate(
-        "CreateSandbox",
-        "sandbox",
-        create("publisher", &[DOCS, COLLECTOR]),
-    );
-    assert!(!own.allowed);
-    assert_eq!(
-        own.reason,
-        "PM001: refused by the fleet's information-flow rules"
-    );
-    assert_eq!(own.log_annotations["piecemeal.revision"], "2");
     let hidden = served.evaluate("CreateSandbox", "sandbox", create("probe", &["10.0.5.20"]));
     assert_eq!(hidden.reason, "PM002: the change cannot be classified");
 
@@ -358,6 +347,7 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     let mut other = InterceptorEvaluation {
         service: "openshell.v1.SandboxUpdates".into(),
         method: "UpdateSandbox".into(),
+        principal: BTreeMap::from([("kind".to_string(), "user".to_string())]),
         phase: Some(Phase::Validate(ValidateEvaluation::default())),
         ..Default::default()
     };
@@ -382,8 +372,23 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     let own = served.evaluate("UpdateConfig", "sandbox", sync.clone());
     assert!(own.allowed);
     assert_eq!(own.log_annotations["piecemeal.decision"], "unaffected");
-    let other = served.evaluate_as("UpdateConfig", "sandbox", "id-2", sync);
+    let other = served.evaluate_as("UpdateConfig", "sandbox", "id-2", sync.clone());
     assert!(!other.allowed);
+    // Neither does a caller of a kind that is not known to be a person.
+    assert!(
+        !served
+            .evaluate_as("UpdateConfig", "supervisor", "", sync.clone())
+            .allowed
+    );
+    let mut wider = sync;
+    wider["policy"] = create("writer", &[COLLECTOR])["spec"]["policy"].clone();
+    let own = served.evaluate("UpdateConfig", "sandbox", wider);
+    assert!(!own.allowed);
+    assert_eq!(
+        own.reason,
+        "PM001: refused by the fleet's information-flow rules"
+    );
+    assert_eq!(own.log_annotations["piecemeal.revision"], "6");
     let completed = json!({"sandboxId": "id-1", "outcome": "DELETION_OUTCOME_COMPLETED"});
     // Only the service that keeps the sandboxes says when one is gone.
     let foreign = InterceptorEvaluation {
@@ -397,7 +402,7 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     let foreign: InterceptorResult = served.call("Evaluate", foreign).unwrap();
     assert_eq!(foreign.log_annotations["piecemeal.decision"], "not-asked");
     let deleted = served.observe("DeleteSandbox", completed);
-    assert_eq!(deleted.log_annotations["piecemeal.revision"], "6");
+    assert_eq!(deleted.log_annotations["piecemeal.revision"], "7");
 
     // A gateway that needs what this interceptor does not offer is told so.
     let gateway = |major: u32, required: &[&str]| DescribeRequest {
@@ -425,7 +430,7 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     assert!(!state.join("interceptor.sock").exists());
     // The create that was refused twice is one entry, as are each leak, the gateway's
     // report of the writer and its deletion.
-    assert_eq!(revision(&state), 6);
+    assert_eq!(revision(&state), 7);
     // What is kept names every sandbox, so it is its owner's alone.
     let mode = fs::metadata(state.join("ledger.sqlite"))
         .unwrap()
@@ -469,7 +474,7 @@ fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
     let state = served.stop();
     // What was recorded while nothing was enforced knows less than the fleet does.
     let message = refuses_to_serve(&state, "examples/release/piecemeal.yaml");
-    assert!(message.contains("recorded without enforcing"), "{message}");
+    assert!(message.contains("started without enforcing"), "{message}");
     let traced: Vec<Value> = fs::read_to_string(&trace)
         .unwrap()
         .lines()
@@ -515,6 +520,15 @@ fn a_served_ledger_is_decided_again_under_another_catalog() {
             .output()
             .unwrap()
     };
+    // One interceptor serves a state, held by a lock and not by the socket's file.
+    let config = "examples/release/piecemeal.yaml";
+    fs::rename(served.socket(), served.state.join("moved.sock")).unwrap();
+    let second = refuses_to_serve(&served.state, config);
+    assert!(
+        second.contains("an interceptor is serving this state"),
+        "{second}"
+    );
+    fs::rename(served.state.join("moved.sock"), served.socket()).unwrap();
     let serving = rebase(&served.state);
     assert_eq!(serving.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&serving.stderr).contains("Stop it first"));

@@ -1,4 +1,4 @@
-use super::{LEDGER, REBASED, SOCKET, named, print};
+use super::{LEDGER, REBASED, SOCKET, claim, named, print};
 use piecemeal::Kernel;
 use piecemeal::admission::Gate;
 use piecemeal::catalog::Catalog;
@@ -45,6 +45,7 @@ pub(super) fn serve(
     let kernel = Kernel::bundled()?;
     kernel.probe()?;
     let state = private_directory(state)?;
+    let _claimed = claim(&state)?;
     let ledger = state.join(LEDGER);
     let socket = state.join(SOCKET);
     let gate = Gate::new(kernel, catalog, ledger.clone());
@@ -61,8 +62,8 @@ pub(super) fn serve(
     }
     let (adapter, entries) = named(&state, Adapter::open(gate, mode))?;
     let recorded = match entries {
-        Some(entries) => format!("revision {entries}"),
-        None => "not started".into(),
+        0 => "not started".into(),
+        entries => format!("revision {entries}"),
     };
     let banner = format!(
         "Piecemeal interceptor · {} · fleet {}\n\

@@ -16,14 +16,11 @@ pub struct Grant {
     /// Whether a person typed the subject's name, as opposed to a system that keeps it.
     pub typed: bool,
     pub edges: Vec<Edge>,
-    /// What the edges were worked out from, which is recorded with the decision. A grant
-    /// that is let through is recorded for it even where it adds no edge, so that the
-    /// history can be decided again in full under another reading of what it was
-    /// worked out from.
+    /// What the edges were worked out from, which is recorded with the decision.
     pub basis: Option<serde_json::Value>,
-    /// Whether the grant is recorded each time it is let through, and not only the first
-    /// time the ledger sees what it was decided from. So is what an adapter counts.
-    pub always: bool,
+    /// Whether the grant is recorded though it may add no edge: it tells something the
+    /// ledger does not hold, such as endpoints that lead somewhere under another catalog.
+    pub news: bool,
 }
 
 impl Grant {
@@ -56,7 +53,7 @@ impl Grant {
             typed: self.typed,
             basis: self.basis.clone(),
         };
-        if self.edges.is_empty() && self.basis.is_none() {
+        if self.edges.is_empty() && !self.news {
             return Ok((origin, None));
         }
         let change = Change::Add(self.edges.clone());
@@ -154,13 +151,10 @@ impl Gate {
         Ok(live)
     }
 
-    /// Records something about one of the catalog's own nodes that changes no edge. The
-    /// revision that records it.
+    /// Records something about a node, or the fleet, that changes no edge. The revision that
+    /// records it.
     pub fn note(&self, node: &str, basis: serde_json::Value) -> Result<usize> {
         let nodes = self.catalog.nodes();
-        if !nodes.iter().any(|listed| listed == node) {
-            return error::invalid(format!("{node} is not a node the catalog names"));
-        }
         let origin = Origin {
             catalog: self.catalog.digest().to_string(),
             subject: node.to_string(),
@@ -220,7 +214,7 @@ impl Gate {
             Ok(planned) => planned,
             Err(reason) => return Ok(Ruling::Unresolved(reason.to_string())),
         };
-        self.with_ledger(|live| self.put(live, &origin, plan.as_ref(), grant.always))
+        self.with_ledger(|live| self.put(live, &origin, plan.as_ref(), grant.news))
     }
 
     /// Records that a subject is gone: every edge to or from it is out of force. For whoever
@@ -285,7 +279,7 @@ impl Gate {
         live: &mut Option<Live>,
         origin: &Origin,
         plan: Option<&Plan>,
-        always: bool,
+        news: bool,
     ) -> Result<Option<Ruling>> {
         // A ledger that was not started holds nothing.
         let accepted = match live.as_ref() {
@@ -306,10 +300,9 @@ impl Gate {
             Some(live) => live,
             None => live.insert(Live::create(&self.kernel, &self.ledger, plan)?),
         };
-        // The same grant is often asked for again. What is already in force, from what the
-        // ledger already holds, needs no decision and no entry.
-        let noted = (origin.basis.as_ref()).is_none_or(|basis| live.notes(basis));
-        if noted && !always && live.granted(&plan.added())? {
+        // The same grant is often asked for again. What is already in force needs no
+        // decision and no entry.
+        if !news && live.granted(&plan.added())? {
             return Ok(Some(Ruling::Unaffected));
         }
         // A caller that is refused tends to ask again. The refusal stands while nothing has

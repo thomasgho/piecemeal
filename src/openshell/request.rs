@@ -322,8 +322,10 @@ pub enum Committed {
 /// Reads the response to an operation. A deletion counts only once the gateway says it is
 /// complete. One that is accepted with cleanup still pending may leave the sandbox running.
 pub fn committed(method: &str, response: &Value) -> Committed {
-    let field =
-        |value: &Value, name: &str| value.get(name).and_then(Value::as_str).map(String::from);
+    let field = |value: &Value, name: &str| {
+        let given = value.get(name).and_then(Value::as_str);
+        given.filter(|text| !text.is_empty()).map(String::from)
+    };
     match method {
         "CreateSandbox" => {
             let metadata = &response["sandbox"]["metadata"];

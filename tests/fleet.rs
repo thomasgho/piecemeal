@@ -167,8 +167,8 @@ struct Name {
     ended: usize,
     /// How many creations were let through since the name was last given out.
     creations: usize,
-    /// The id the gateway last reported under it.
-    reported: Option<String>,
+    /// The ids the gateway reported under it since then.
+    reported: BTreeSet<String>,
 }
 
 /// The fleet as the model sees it.
@@ -189,14 +189,14 @@ struct Model {
     /// What was approved, in order.
     took_effect: Vec<Effect>,
     /// The policies that took effect, by the node they were given to.
-    noted: BTreeSet<Policy>,
+    noted: BTreeSet<(String, (String, u16))>,
 }
 
 /// An entry that took effect: what a node was given, as the endpoints of its policy, the
 /// end of a node's grants, or what the gateway reported.
 enum Effect {
-    /// The revision, the node, its endpoints, and whether it is recorded each time.
-    Granted(usize, String, Vec<(String, u16)>, bool),
+    /// The revision, the node and its endpoints.
+    Granted(usize, String, Vec<(String, u16)>),
     Ended(String),
     /// A report that ended nothing.
     Noted,
@@ -245,20 +245,16 @@ impl Model {
     /// Whether a change is to the sandbox the gateway reported creating under the name:
     /// asked for by anyone but another sandbox.
     fn speaks_for(&self, name: &str, asking: Option<&str>) -> bool {
-        let reported = self
-            .names
-            .get(name)
-            .and_then(|name| name.reported.as_deref());
-        match (reported, asking) {
-            (Some(reported), Some(asking)) => reported == asking,
-            (Some(_), None) => true,
-            (None, _) => false,
-        }
+        let reported = self.names.get(name).map(|name| &name.reported);
+        reported.is_some_and(|reported| match asking {
+            Some(id) => reported.contains(id),
+            None => !reported.is_empty(),
+        })
     }
 
     /// Decides what the endpoints of a policy give a node. A policy that is let through is
-    /// recorded the first time the node is given it, also where it gives nothing new, and
-    /// `always` where it is a creation that counts.
+    /// recorded when it names an endpoint the node was not given before, also where that
+    /// gives nothing new, and `always` where it is a creation that counts.
     fn decide(
         &mut self,
         fleet: &Fleet,
@@ -266,12 +262,18 @@ impl Model {
         policy: &Policy,
         always: bool,
     ) -> Expected {
-        let noted = policy.1.is_empty() || self.noted.contains(policy);
+        let (node, endpoints) = policy;
+        let named = || {
+            endpoints
+                .iter()
+                .map(|endpoint| (node.clone(), endpoint.clone()))
+        };
+        let noted = named().all(|given| self.noted.contains(&given));
         if granted.is_subset(&self.approved) && noted && !always {
             return Expected::Unaffected;
         }
         if granted.is_subset(&self.approved) {
-            self.noted.insert(policy.clone());
+            self.noted.extend(named());
             return Expected::Approved(self.note(), BTreeSet::new());
         }
         if let Some(revision) = self.standing.get(&granted) {
@@ -288,7 +290,7 @@ impl Model {
         self.ever.extend(granted);
         self.approved = wider;
         self.standing.clear();
-        self.noted.insert(policy.clone());
+        self.noted.extend(named());
         let newly = after.difference(&before).cloned().collect();
         self.exposed = after;
         Expected::Approved(self.recorded, newly)
@@ -310,9 +312,10 @@ impl Model {
                 // A report counts under a name a creation was let through for, and not
                 // for a sandbox that is known to be gone or was reported already.
                 let awaited = self.names.get(name).filter(|name| name.creations > 0);
-                let news = awaited.filter(|name| name.reported.as_ref() != Some(id));
+                let news = awaited.filter(|name| !name.reported.contains(id));
                 if news.is_some() && !self.gone.contains(id) {
-                    self.names.get_mut(name).unwrap().reported = Some(id.clone());
+                    let reported = &mut self.names.get_mut(name).unwrap().reported;
+                    reported.insert(id.clone());
                     self.note();
                     self.took_effect.push(Effect::Noted);
                 }
@@ -321,7 +324,7 @@ impl Model {
             Report::Deleted(_, false) => return None,
             Report::Deleted(id, true) => id,
         };
-        let reported = |name: &&Name| name.reported.as_ref() == Some(id);
+        let reported = |name: &&Name| name.reported.contains(id);
         let name = (self.names.iter())
             .find(|(_, name)| reported(name))?
             .0
@@ -329,7 +332,7 @@ impl Model {
         self.gone.insert(id.clone());
         if self.names[&name].creations != 1 {
             // The name may stand for another sandbox, so it keeps its node.
-            self.names.get_mut(&name).unwrap().reported = None;
+            self.names.get_mut(&name).unwrap().reported.remove(id);
             self.note();
             self.took_effect.push(Effect::Noted);
             return None;
@@ -506,8 +509,6 @@ impl Gateway {
 /// states its whole policy, and the edges that policy gives the node the name stands for.
 struct Asked {
     name: String,
-    /// Whether a creation under the name is recorded each time.
-    counts: bool,
     node: String,
     /// The id of the sandbox that asks, where the sandbox itself does.
     asking: Option<String>,
@@ -529,9 +530,17 @@ fn operation(
     let endpoints: Vec<_> = (0..random.below(4))
         .map(|_| fleet.endpoint(random))
         .collect();
-    let written: Vec<Value> = (endpoints.iter())
-        .map(|(host, port)| json!({"host": host, "port": f64::from(*port)}))
+    // The same places are written in any order, twice, or in capitals.
+    let mut written: Vec<Value> = (endpoints.iter())
+        .map(|(host, port)| match random.below(4) {
+            0 => json!({"host": host.to_uppercase(), "port": f64::from(*port)}),
+            _ => json!({"host": host, "port": f64::from(*port)}),
+        })
         .collect();
+    if random.below(2) == 0 {
+        written.reverse();
+        written.extend(written.first().cloned());
+    }
     let policy = json!({"version": 1.0, "networkPolicies": {"r": {"endpoints": written}}});
     let scope = json!({"workspace": "default"});
     let reached: Option<BTreeSet<Edge>> = (endpoints.iter())
@@ -551,6 +560,12 @@ fn operation(
     let asking = gateway.live.get(&name).filter(|_| random.below(2) == 0);
     let asking = asking.filter(|sandbox| sandbox.granted.is_some());
     let asking = asking.map(|sandbox| sandbox.id.clone());
+    // Now and then another sandbox asks in its place.
+    let other = gateway.live.values().nth(random.below(6));
+    let asking = match (random.below(8), other) {
+        (0, Some(other)) => Some(other.id.clone()),
+        _ => asking,
+    };
     // A change is added to what the sandbox was given before, which is known only of the
     // sandbox the gateway reported creating. One that names no endpoint needs no such
     // thing.
@@ -560,10 +575,16 @@ fn operation(
         }
         _ => decided(model, false),
     };
+    let by_sandbox = asking.is_some() && random.below(4) == 0;
     let (method, operation, expected, creates, whole) = match random.below(10) {
         0..=2 => {
             let create = json!({"name": name, "workspaceScope": scope, "spec": {"policy": policy}});
-            ("CreateSandbox", create, decided(model, counts), true, true)
+            // A sandbox may not create another.
+            let expected = match by_sandbox {
+                true => Expected::Unresolved,
+                false => decided(model, counts),
+            };
+            ("CreateSandbox", create, expected, true, true)
         }
         3..=5 => {
             let update = json!({"sandbox": name, "workspaceScope": scope, "policy": policy});
@@ -587,10 +608,8 @@ fn operation(
     };
     let asked = Asked {
         name,
-        counts,
         node: sandbox,
-        // Only a change is ever asked for by a sandbox.
-        asking: asking.filter(|_| !creates),
+        asking: asking.filter(|_| !creates || by_sandbox),
         endpoints,
         creates,
         whole,
@@ -630,7 +649,7 @@ fn decided_again(fleet: &Fleet, took_effect: &[Effect]) -> Result<Model, (usize,
     let mut model = Model::default();
     for effect in took_effect {
         match effect {
-            Effect::Granted(revision, node, endpoints, always) => {
+            Effect::Granted(revision, node, endpoints) => {
                 let reached = (endpoints.iter())
                     .map(|endpoint| fleet.edges(node, endpoint))
                     .try_fold(BTreeSet::new(), |mut all, edges| {
@@ -639,7 +658,7 @@ fn decided_again(fleet: &Fleet, took_effect: &[Effect]) -> Result<Model, (usize,
                     });
                 let edges = reached.ok_or((*revision, "cannot be classified"))?;
                 let policy = (node.clone(), endpoints.clone());
-                if let Expected::Rejected(_) = model.decide(fleet, edges, &policy, *always) {
+                if let Expected::Rejected(_) = model.decide(fleet, edges, &policy, true) {
                     return Err((*revision, "would have been refused"));
                 }
             }
@@ -655,32 +674,61 @@ fn decided_again(fleet: &Fleet, took_effect: &[Effect]) -> Result<Model, (usize,
     Ok(model)
 }
 
-/// Every rejected revision can say where its route came from: each edge was asked for by
-/// the revision itself or granted by an approved one before it.
+/// Every rejected revision can say where its route came from. Each edge is given with the
+/// grant it stood by when the secret could first cross it, after crossing the one before.
 fn check_origins(history: &ledger::History, seed: u64) {
+    // For each edge, the revisions after which it was in force and the grant it stood by.
+    let mut standing: BTreeMap<[String; 2], BTreeMap<usize, usize>> = BTreeMap::new();
+    let mut now: BTreeMap<[String; 2], usize> = BTreeMap::new();
     for (index, entry) in history.entries.iter().enumerate() {
-        let (Decision::Reject(route), Change::Add(asked)) = (&entry.decision, &entry.change) else {
-            continue;
-        };
         let revision = index + 1;
-        let origins = history.route(revision);
-        let origins =
-            origins.unwrap_or_else(|| panic!("seed {seed}: revision {revision} has no origins"));
-        let hops: Vec<_> = route
-            .windows(2)
-            .map(|pair| [pair[0].clone(), pair[1].clone()])
-            .collect();
-        let edges: Vec<_> = origins.iter().map(|(edge, _)| edge.clone()).collect();
-        assert_eq!(edges, hops, "seed {seed}: revision {revision}");
-        for (edge, granted) in &origins {
-            let from = &history.entries[granted - 1];
-            let adds = matches!(&from.change, Change::Add(edges) if edges.contains(edge));
-            let took_effect = matches!(from.decision, Decision::Approve(_));
-            let here = *granted == revision && asked.contains(edge);
-            assert!(
-                here || (*granted < revision && adds && took_effect),
-                "seed {seed}: {edge:?}"
+        if let (Decision::Reject(route), Change::Add(asked)) = (&entry.decision, &entry.change) {
+            let mut from = 1;
+            let mut expected = Vec::new();
+            for hop in route
+                .windows(2)
+                .map(|pair| [pair[0].clone(), pair[1].clone()])
+            {
+                let times = standing
+                    .get(&hop)
+                    .and_then(|times| times.range(from..).next());
+                let granted = match times {
+                    Some((when, granted)) => {
+                        from = *when;
+                        *granted
+                    }
+                    // After an edge that is asked for here come those that stand now.
+                    None => {
+                        let stands = now.get(&hop).copied();
+                        let here = asked.contains(&hop);
+                        assert!(
+                            stands.is_some() || here,
+                            "seed {seed}: {hop:?} at {revision}"
+                        );
+                        from = revision;
+                        stands.unwrap_or(revision)
+                    }
+                };
+                expected.push((hop, granted));
+            }
+            assert_eq!(
+                history.route(revision),
+                Some(expected),
+                "seed {seed}: {revision}"
             );
+        } else {
+            match &entry.change {
+                Change::Add(edges) => edges.iter().for_each(|edge| {
+                    now.entry(edge.clone()).or_insert(revision);
+                }),
+                Change::Remove(edges) => edges.iter().for_each(|edge| _ = now.remove(edge)),
+            }
+        }
+        for (edge, granted) in &now {
+            standing
+                .entry(edge.clone())
+                .or_default()
+                .insert(revision, *granted);
         }
     }
 }
@@ -788,8 +836,7 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
                     let Asked { name, node, .. } = &asked;
                     if let Expected::Approved(revision, _) = &expected {
                         let endpoints = asked.endpoints.clone();
-                        let always = asked.counts && asked.creates;
-                        let granted = Effect::Granted(*revision, node.clone(), endpoints, always);
+                        let granted = Effect::Granted(*revision, node.clone(), endpoints);
                         model.took_effect.push(granted);
                         // A creation that was recorded is one the name may stand for.
                         if asked.creates {
