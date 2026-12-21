@@ -56,9 +56,11 @@ pub struct Record {
 }
 
 impl Record {
-    /// The record an entry was decided from, if this adapter wrote it.
+    /// The record an entry was decided from, if this version of the adapter would write it.
+    /// One that says more than is read here could mean something else.
     pub fn read(basis: &Value) -> Option<Self> {
-        serde_json::from_value(basis.clone()).ok()
+        let record: Self = serde_json::from_value(basis.clone()).ok()?;
+        (record.basis() == *basis).then_some(record)
     }
 
     pub fn basis(&self) -> Value {

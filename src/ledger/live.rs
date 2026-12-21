@@ -1,13 +1,13 @@
 //! A ledger held open by the process that writes to it, with a kernel that has followed its
 //! history. A decision then costs one step and not a replay of everything before it.
 
-use super::{Admission, Entry, History, connect, create_private, initialize, json, load, store};
+use super::{
+    Admission, Entry, History, connect, create_private, identity, initialize, json, load, store,
+};
 use crate::error::{self, Error, Result};
 use crate::kernel::{Kernel, Session};
 use crate::plan::{Edge, Plan};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior};
-use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 
 pub struct Live {
@@ -40,8 +40,7 @@ impl Live {
     /// Whether the path still names the file this ledger was opened from. A file that was
     /// removed or replaced would take what is recorded from now on with it.
     pub fn is_in_place(&self, path: &Path) -> bool {
-        let found = fs::metadata(path).map(|file| (file.dev(), file.ino()));
-        found.is_ok_and(|found| found == self.file)
+        identity(path).is_ok_and(|found| found == self.file)
     }
 
     /// Starts a ledger for the fleet and the catalog of a plan, or opens the one another
@@ -79,9 +78,8 @@ impl Live {
         let path = connection
             .path()
             .ok_or_else(|| Error::ledger("the ledger has no file"))?;
-        let file = fs::metadata(path).map_err(Error::ledger)?;
         Ok(Self {
-            file: (file.dev(), file.ino()),
+            file: identity(Path::new(path))?,
             connection,
             history,
             session,
@@ -109,18 +107,13 @@ impl Live {
         Ok(stored.as_deref() == Some(head))
     }
 
-    /// The edges in force.
-    pub fn grants(&mut self) -> Result<Vec<Edge>> {
-        Ok(self.session.state()?.0)
-    }
-
     /// Whether every one of the edges is already in force.
     pub fn granted(&mut self, edges: &[Edge]) -> Result<bool> {
         Ok(edges.is_empty() || self.session.granted(edges)?)
     }
 
     /// The last revision in the file and its head.
-    fn stored(connection: &Connection) -> Result<Option<(i64, String)>> {
+    pub(super) fn stored(connection: &Connection) -> Result<Option<(i64, String)>> {
         connection
             .query_row(
                 "SELECT revision, head FROM entry ORDER BY revision DESC LIMIT 1",
@@ -156,7 +149,9 @@ impl Live {
             .connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(Error::ledger)?;
-        if Self::stored(&transaction)? != held {
+        // Whoever puts another file in this one's place holds the lock while doing so.
+        let place = transaction.path().map(|path| identity(Path::new(path)));
+        if Self::stored(&transaction)? != held || place.transpose()? != Some(self.file) {
             return Ok(None);
         }
         self.history.admissible(plan)?;

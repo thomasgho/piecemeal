@@ -46,10 +46,11 @@ def growFresh (indexed : Indexed) (fresh : Placed) (next : Nat) : Trails :=
 exposed nodes and the edges in force are not read. -/
 def stepFast (indexed : Indexed) (sinks : List Node) : Change → Indexed × Decision
   | .remove removed =>
+    let gone := Std.HashSet.ofList removed
     ({ indexed with
-        fleet := ⟨indexed.fleet.paths, candidateEdges indexed.fleet (.remove removed)⟩
+        fleet := ⟨indexed.fleet.paths, indexed.fleet.edges.filter (!gone.contains ·)⟩
         granted := eraseFast indexed.granted removed
-        leaving := forget indexed.leaving removed }, .approve [])
+        leaving := forget indexed.leaving gone removed }, .approve [])
   | .add added =>
     let fresh := freshFast indexed.granted ∅ added
     let (placed, next) := number indexed.next fresh
@@ -83,6 +84,10 @@ def runHistoryFast (sources sinks : List Node) (changes : List Change) : History
 
 def Plan.runFast (plan : Plan) : History :=
   runHistoryFast plan.sources plan.sinks plan.changes
+
+/-- What a session holds after some changes. -/
+def Indexed.after (sinks : List Node) (indexed : Indexed) (changes : List Change) : Indexed :=
+  changes.foldl (fun indexed change ↦ (stepFast indexed sinks change).1) indexed
 
 /-- The decisions made when the changes arrive one at a time, each answered before the next
 is known. -/

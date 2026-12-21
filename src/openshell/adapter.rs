@@ -3,13 +3,12 @@
 use super::names::Names;
 use super::record::{Event, Record};
 use super::request::{self, Committed, Proposal};
-use super::{Failure, beyond_release, edges, unlisted};
+use super::{Failure, edges, unlisted};
 use crate::admission::{Gate, Grant, Ruling};
 use crate::error::{self, Result};
 use crate::ledger::History;
-use crate::plan::{Edge, Presence};
+use crate::plan::Presence;
 use serde_json::Value;
-use std::collections::BTreeSet;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,27 +58,6 @@ fn speaks_for(names: &Names, sandbox: &str, asking: Option<&str>) -> bool {
     names.reported(sandbox, asking)
 }
 
-/// Holds a node to the rule for what was released over all it was ever given: the edges it
-/// would get, with those it has. Why they would break the rule, if they would.
-pub(super) fn beyond_release_ever(
-    gate: &Gate,
-    node: &str,
-    edges: &BTreeSet<Edge>,
-) -> Result<Option<String>> {
-    let catalog = gate.catalog();
-    let from = |released: &str| [released.to_string(), node.to_string()];
-    let mut reads = false;
-    for (released, _) in catalog.released() {
-        reads |= edges.contains(&from(released)) || gate.granted(&[from(released)])?;
-    }
-    if !reads {
-        return Ok(None);
-    }
-    let mut all = edges.clone();
-    all.extend(gate.grants(node)?);
-    Ok(beyond_release(catalog, node, &all))
-}
-
 /// Ends a node's grants at a gate for a sandbox that is gone. The revision that ended
 /// them, if it held any. The deletion is recorded either way.
 pub(super) fn retire(gate: &Gate, record: &Record) -> Result<Option<usize>> {
@@ -107,7 +85,8 @@ impl Adapter {
         match mode {
             Mode::Enforcing if unenforced => error::ledger(
                 "this ledger was started without enforcing, when operations that were refused \
-                 went ahead. Enforce from an empty state directory",
+                 went ahead. Enforce from an empty state directory, on a fleet whose \
+                 sandboxes are new. A store that may hold a secret by now is listed as a secret",
             ),
             Mode::Advisory if entries == 0 => {
                 let fleet = adapter.gate.catalog().fleet().to_string();
@@ -184,9 +163,6 @@ impl Adapter {
             Ok(edges) => edges,
             Err(failure) => return unresolved(failure),
         };
-        if let Some(reason) = beyond_release_ever(&self.gate, &subject, &edges)? {
-            return Ok(Ruling::Unresolved(reason));
-        }
         // A change that comes this far names an endpoint.
         if !creating && !speaks_for(&names, &sandbox, asking) {
             return Ok(Ruling::Unresolved(format!(

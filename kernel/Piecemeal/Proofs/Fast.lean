@@ -255,7 +255,15 @@ theorem stepFast_eq (indexed : Indexed) (sinks : List Node) (change : Change)
         ¬ enabled indexed.fleet.paths edge = true := by
       intro edge member
       exact closed_idle closed edge (List.mem_filter.mp member).1
+    have gone : ∀ edge, (Std.HashSet.ofList removed).contains edge = removed.contains edge :=
+      fun edge ↦ Std.HashSet.contains_ofList
+    have left : indexed.fleet.edges.filter (!(Std.HashSet.ofList removed).contains ·) =
+        candidateEdges indexed.fleet (.remove removed) :=
+      List.filter_congr fun edge _ ↦ by rw [gone]
     rw [step_idle safe idle]
+    unfold stepFast
+    dsimp only
+    rw [left]
     refine ⟨rfl, follows.trailed, held_remove follows.held removed, ?_⟩
     obtain ⟨placed, same, falling, below, listed⟩ := follows.placed
     refine ⟨placed.filter (fun edge ↦ !removed.contains edge.2), ?_, ?_, ?_, ?_⟩
@@ -266,15 +274,28 @@ theorem stepFast_eq (indexed : Indexed) (sinks : List Node) (change : Change)
     · intro edge member
       exact below edge (List.mem_filter.mp member).1
     · intro node
-      show (forget indexed.leaving removed).getD node [] = _
-      rw [getD_forget _ _ _ (by
-        intro edge member
-        rw [listed] at member
-        simpa [leaves] using (List.mem_filter.mp member).2), listed, List.filter_filter,
-        List.filter_filter]
-      apply List.filter_congr
-      intro edge _
-      exact Bool.and_comm _ _
+      show (forget indexed.leaving _ removed).getD node [] = _
+      rw [getD_forget, listed]
+      simp only [gone]
+      split
+      · rw [List.filter_filter, List.filter_filter]
+        apply List.filter_congr
+        intro edge _
+        exact Bool.and_comm _ _
+      · next none =>
+        rw [List.filter_filter]
+        apply List.filter_congr
+        intro edge _
+        cases at_node : leaves node edge with
+        | false => rfl
+        | true =>
+          have kept : removed.contains edge.2 = false := by
+            apply Bool.eq_false_iff.mpr
+            intro member
+            apply none
+            exact List.any_eq_true.mpr ⟨edge.2, List.contains_iff_mem.mp member, at_node⟩
+          rw [kept]
+          rfl
   | add added =>
     have fresh := freshFast_fresh follows.held added
     have grown := growFresh_eq follows closed (freshEdges indexed.fleet added)
@@ -410,6 +431,32 @@ theorem stepFast_holds {indexed : Indexed} (follows : Follows indexed) (sinks : 
   obtain ⟨same, _⟩ := stepFast_eq indexed sinks (.add edges) follows closed safe
   rw [step_idle safe (by rw [candidates]; exact closed_idle closed), candidates] at same
   exact ⟨congrArg Prod.snd same, congrArg Prod.fst same⟩
+
+/-- What a session holds, after any changes, says what its fleet says, and the fleet is
+closed and safe. So `stepFast_holds` is true of a session whenever it is asked. -/
+theorem after_follows {indexed : Indexed} (follows : Follows indexed) (sinks : List Node)
+    (closed : Closed indexed.fleet) (safe : Safe indexed.fleet sinks) (changes : List Change) :
+    Follows (indexed.after sinks changes) ∧ Closed (indexed.after sinks changes).fleet ∧
+      Safe (indexed.after sinks changes).fleet sinks := by
+  induction changes generalizing indexed with
+  | nil => exact ⟨follows, closed, safe⟩
+  | cons change rest next =>
+    obtain ⟨same, kept⟩ := stepFast_eq indexed sinks change follows closed safe
+    have state : (stepFast indexed sinks change).1.fleet = (step indexed.fleet sinks change).1 :=
+      congrArg Prod.fst same
+    exact next kept (by rw [state]; exact step_closed indexed.fleet sinks change closed)
+      (by rw [state]; exact step_preserves_safety indexed.fleet sinks change safe)
+
+/-- At any point of a session, edges that are all in force need no decision. -/
+theorem Plan.holds_after (plan : Plan) (changes : List Change) (edges : List Edge)
+    (holds : ((Indexed.start plan.sources).after plan.sinks changes).holds edges = true) :
+    let session := (Indexed.start plan.sources).after plan.sinks changes
+    (stepFast session plan.sinks (.add edges)).2 = .approve [] ∧
+      (stepFast session plan.sinks (.add edges)).1.fleet = session.fleet := by
+  obtain ⟨follows, closed, safe⟩ := after_follows (start_follows plan.sources) plan.sinks
+    (initial_tracks (sinks := plan.sinks) plan.separate).closed
+    (initial_safe plan.sources plan.sinks plan.separate) changes
+  exact stepFast_holds follows plan.sinks closed safe edges holds
 
 /-- A change that is rejected leaves the kernel as it was, so the rejection stands until
 a change is approved. -/

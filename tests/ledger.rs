@@ -944,7 +944,6 @@ fn concurrent_writers_are_serialized() {
 fn a_reviewed_export_is_released_for_one_sink() {
     let scratch = Scratch::new("release");
     let state = scratch.file("state");
-    fs::create_dir_all(&state).unwrap();
     let catalog = scratch.file("piecemeal.yaml");
     let endpoint = "    endpoint: https://collector.public.test:443";
     let serving = format!("{endpoint}\n    releases: https://releases.internal.test");
@@ -1036,8 +1035,19 @@ fn a_reviewed_export_is_released_for_one_sink() {
         &declassify(&digest, "public"),
         "not a sink the catalog says releases are served for",
     );
+    let unsaid = ["", "  ", "two\nlines"].map(|reason| {
+        let to = ["--to", "release-collector", "--config", config];
+        let args = ["declassify", &id, "--digest", &digest, "--reason", reason];
+        run(&[&args[..], &to].concat())
+    });
+    for unsaid in &unsaid {
+        refused(unsaid, "a release needs a reason");
+    }
     let ledger = state.join("ledger.sqlite");
     assert!(!ledger.exists());
+    let mode =
+        std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&state).unwrap().permissions());
+    assert_eq!(mode & 0o777, 0o700);
     let released = said(&declassify(&digest, "release-collector"));
     assert!(
         released.contains(&format!("Released {id} for release-collector · revision 1")),
@@ -1085,4 +1095,57 @@ steps:
         .map(|step| step["revision"].as_u64().unwrap())
         .collect();
     assert_eq!(revisions, [5, 3, 6]);
+}
+
+/// The command holds a sandbox to what a ledger says of it as an interceptor would: with
+/// all it was ever given, and for the sandbox its name stands for now.
+#[test]
+fn a_policy_is_checked_as_an_interceptor_would_decide_it() {
+    let scratch = Scratch::new("held");
+    let ledger = scratch.ledger();
+    let endpoint = "    endpoint: https://collector.public.test:443";
+    let serving = format!("{endpoint}\n    releases: https://releases.internal.test");
+    let listed = include_str!("../examples/release/piecemeal.yaml").replace(endpoint, &serving);
+    let catalog = scratch.file("piecemeal.yaml");
+    fs::write(&catalog, listed).unwrap();
+    let policy = |name: &str, hosts: &[&str]| {
+        let path = scratch.file(name);
+        let endpoints: Vec<_> = (hosts.iter())
+            .map(|host| format!("{{host: {host}, port: 443}}"))
+            .collect();
+        let rules = format!(
+            "  r:\n    name: r\n    endpoints: [{}]\n",
+            endpoints.join(", ")
+        );
+        fs::write(&path, format!("version: 1\nnetwork_policies:\n{rules}")).unwrap();
+        path
+    };
+    let put = |args: &[&str], policy: &Path| {
+        let files = [
+            "--policy",
+            policy.to_str().unwrap(),
+            "--catalog",
+            catalog.to_str().unwrap(),
+        ];
+        cli(&[args, &files].concat(), &ledger, "")
+    };
+    let reads = policy("reads.yaml", &["releases.internal.test"]);
+    let made = put(&["record", "--create", "--new-sandbox", "team/p"], &reads);
+    assert_eq!(made.status.code(), Some(0));
+    for host in ["docs.internal.test", "example.com"] {
+        let wider = policy("wider.yaml", &[host]);
+        for command in ["check", "record"] {
+            refused(
+                &put(&[command, "--sandbox", "team/p"], &wider),
+                "may send to release-collector only",
+            );
+        }
+    }
+    let sends = policy("sends.yaml", &["collector.public.test"]);
+    assert_eq!(
+        put(&["record", "--sandbox", "team/p"], &sends)
+            .status
+            .code(),
+        Some(0)
+    );
 }

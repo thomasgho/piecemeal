@@ -1,30 +1,14 @@
-use super::{LEDGER, REBASED, SOCKET, claim, named, print};
+use super::{LEDGER, REBASED, SOCKET, claim, named, print, private_directory};
 use piecemeal::Kernel;
 use piecemeal::admission::Gate;
 use piecemeal::catalog::Catalog;
 use piecemeal::error::{Error, Result};
 use piecemeal::openshell::interceptor::{self, Interceptor};
 use piecemeal::openshell::{Adapter, Mode};
-use std::fs::{DirBuilder, File, OpenOptions};
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::fs::{File, OpenOptions};
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use std::process::ExitCode;
-
-/// The directory that holds the ledger and the socket, open to its owner only. One that
-/// is there already and open to others is refused: they could put back an older ledger.
-fn private_directory(state: &Path) -> Result<PathBuf> {
-    let made = DirBuilder::new().recursive(true).mode(0o700).create(state);
-    let found = made.and_then(|()| state.canonicalize());
-    let directory = named(state, found.map_err(Error::invalid))?;
-    let mode = std::fs::metadata(&directory).map(|found| found.permissions().mode());
-    match named(state, mode.map_err(Error::invalid))? & 0o077 {
-        0 => Ok(directory),
-        _ => named(
-            state,
-            piecemeal::error::invalid("it is open to other users. Make it 0700"),
-        ),
-    }
-}
 
 /// A trace holds every policy the gateway was asked to apply.
 fn private_file(path: &Path) -> Result<File> {

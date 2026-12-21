@@ -37,13 +37,19 @@ fn released_before(history: &History, node: &str, release: &Release) -> bool {
 /// for the sink before: that needs no second release.
 pub fn release(gate: &Gate, release: &Release) -> Result<Option<usize>> {
     let served = gate.catalog().released();
-    let Some((node, _)) = served.iter().find(|(_, sink)| *sink == release.sink) else {
+    let Some(served) = served
+        .into_iter()
+        .find(|served| served.sink == release.sink)
+    else {
         return error::invalid(format!(
             "{} is not a sink the catalog says releases are served for",
             release.sink
         ));
     };
-    let node = node.to_string();
+    let node = served.node;
+    if release.reason.trim().is_empty() || release.reason.contains(char::is_control) {
+        return error::invalid("a release needs a reason, in one line of text");
+    }
     if gate.history(|history| released_before(history, &node, release))? == Some(true) {
         return Ok(None);
     }

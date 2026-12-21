@@ -62,37 +62,24 @@ theorem getD_enter (leaving : Std.HashMap Node Placed) (placed : Placed) (node :
       simp [next]
     · simp [same, next]
 
-theorem getD_forget (leaving : Std.HashMap Node Placed) (removed : List Edge) (node : Node)
-    (listed : ∀ edge ∈ leaving.getD node [], edge.2.1 = node) :
-    (forget leaving removed).getD node [] =
-      (leaving.getD node []).filter (fun placed ↦ !removed.contains placed.2) := by
+theorem getD_forget (leaving : Std.HashMap Node Placed) (gone : Std.HashSet Edge)
+    (removed : List Edge) (node : Node) :
+    (forget leaving gone removed).getD node [] =
+      if removed.any (fun edge ↦ edge.1 == node) then
+        (leaving.getD node []).filter (fun placed ↦ !gone.contains placed.2)
+      else leaving.getD node [] := by
   induction removed generalizing leaving with
-  | nil => exact (List.filter_eq_self.mpr fun _ _ ↦ rfl).symm
+  | nil => rfl
   | cons first rest next =>
-    have step : forget leaving (first :: rest) = forget (leaving.insert first.1
-        ((leaving.getD first.1 []).filter (fun placed ↦ placed.2 != first))) rest := rfl
-    have here : (leaving.insert first.1
-        ((leaving.getD first.1 []).filter (fun placed ↦ placed.2 != first))).getD node [] =
-        (leaving.getD node []).filter (fun placed ↦ placed.2 != first) := by
-      rw [Std.HashMap.getD_insert]
-      by_cases same : first.1 = node
-      · subst same
-        simp
-      · simp only [beq_iff_eq, same, ↓reduceIte]
-        symm
-        apply List.filter_eq_self.mpr
-        intro edge member
-        apply bne_iff_ne.mpr
-        intro equal
-        exact same (equal ▸ listed edge member)
-    rw [step, next _ (by
-      intro edge member
-      rw [here] at member
-      exact listed edge (List.mem_filter.mp member).1), here, List.filter_filter]
-    apply List.filter_congr
-    intro edge _
-    apply Bool.eq_iff_iff.mpr
-    simp [and_comm]
+    have step : forget leaving gone (first :: rest) = forget (leaving.insert first.1
+        ((leaving.getD first.1 []).filter (fun placed ↦ !gone.contains placed.2))) gone rest := rfl
+    rw [step, next, Std.HashMap.getD_insert, List.any_cons]
+    by_cases same : first.1 = node
+    · subst same
+      simp only [beq_self_eq_true, ↓reduceIte, Bool.true_or, List.filter_filter, Bool.and_self,
+        ite_self]
+    · have differs : (first.1 == node) = false := beq_eq_false_iff_ne.mpr same
+      simp only [differs, Bool.false_eq_true, ↓reduceIte, Bool.false_or]
 
 theorem getElem?_queue_of (ready : Std.TreeMap Nat Edge) (placed : Placed) (place : Nat)
     (edge : Edge) (found : (queue ready placed)[place]? = some edge) :

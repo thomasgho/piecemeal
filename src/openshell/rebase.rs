@@ -4,7 +4,7 @@
 //! It can be put to the whole history: every grant that was approved is worked out again
 //! from the endpoints it was decided from, in order, and must be approved again.
 
-use super::adapter::{beyond_release_ever, retire};
+use super::adapter::retire;
 use super::record::{Event, Record};
 use super::{Failure, edges};
 use crate::admission::{Gate, Grant, Ruling};
@@ -15,6 +15,11 @@ use crate::ledger::{Entry, History};
 use crate::plan::Presence;
 use std::fs;
 use std::path::Path;
+
+fn serves(catalog: &Catalog, node: &str) -> bool {
+    let released = catalog.released();
+    released.iter().any(|released| released.node == node)
+}
 
 /// Decides one approved entry again, at the gate of the new ledger.
 fn again(gate: &Gate, revision: usize, entry: &Entry) -> Result<()> {
@@ -31,7 +36,7 @@ fn again(gate: &Gate, revision: usize, entry: &Entry) -> Result<()> {
     match &record.event {
         Event::Granted { .. } => {}
         // A release stands while the catalog still serves releases for its sink.
-        Event::Released { .. } if !gate.catalog().releases_from(&record.node) => {
+        Event::Released { .. } if !serves(gate.catalog(), &record.node) => {
             return unresolved(format!("{} is not where it serves releases", record.node));
         }
         // What the gateway reported is true under any catalog.
@@ -43,9 +48,6 @@ fn again(gate: &Gate, revision: usize, entry: &Entry) -> Result<()> {
         Ok(edges) => edges,
         Err(Failure::Unresolved(reason) | Failure::Invalid(reason)) => return unresolved(reason),
     };
-    if let Some(reason) = beyond_release_ever(gate, &record.node, &edges)? {
-        return unresolved(reason);
-    }
     let grant = Grant {
         subject: record.node.clone(),
         presence: Presence::Any,
@@ -88,7 +90,8 @@ pub fn rebase(kernel: Kernel, history: &History, catalog: Catalog, out: &Path) -
     {
         return error::invalid(
             "this ledger was started without enforcing, when operations that were refused \
-             went ahead. Serve the new catalog from an empty state directory",
+             went ahead. Serve the new catalog from an empty state directory, on a fleet whose \
+             sandboxes are new",
         );
     }
     let gate = Gate::new(kernel, catalog, out.to_path_buf());

@@ -1,3 +1,4 @@
+use crate::catalog::Released;
 use crate::error::{self, Result};
 use crate::yaml::{self, counted};
 use serde::{Deserialize, Serialize};
@@ -22,6 +23,9 @@ pub struct Plan {
 pub struct Origin {
     /// Identifies the catalog that gave the grant's destinations their names.
     pub(crate) catalog: String,
+    /// What the catalog says was released, which the ledger holds the node to over all it
+    /// was ever given.
+    pub(crate) released: Vec<Released>,
     /// The node the grant is for.
     pub subject: String,
     pub presence: Presence,

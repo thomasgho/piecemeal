@@ -18,10 +18,13 @@ def enter (leaving : Std.HashMap Node Placed) (placed : Placed) : Std.HashMap No
   placed.foldr (fun edge leaving ↦
     leaving.insert edge.2.1 (edge :: leaving.getD edge.2.1 [])) leaving
 
-/-- Takes removed edges from the nodes they are listed under. -/
-def forget (leaving : Std.HashMap Node Placed) (removed : List Edge) : Std.HashMap Node Placed :=
+/-- Takes removed edges, which `gone` holds, from the nodes they are listed under. All that
+leave one node go at once, so that a node with many costs them once. -/
+def forget (leaving : Std.HashMap Node Placed) (gone : Std.HashSet Edge) (removed : List Edge) :
+    Std.HashMap Node Placed :=
   removed.foldl (fun leaving edge ↦
-    leaving.insert edge.1 ((leaving.getD edge.1 []).filter (fun placed ↦ placed.2 != edge))) leaving
+    leaving.insert edge.1 ((leaving.getD edge.1 []).filter (fun placed ↦ !gone.contains placed.2)))
+    leaving
 
 def queue (ready : Std.TreeMap Nat Edge) (placed : Placed) : Std.TreeMap Nat Edge :=
   placed.foldl (fun ready edge ↦ ready.insert edge.1 edge.2) ready

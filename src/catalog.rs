@@ -1,9 +1,9 @@
 use crate::error::{self, Error, Result};
-use crate::plan::{alike, validate_name};
+use crate::plan::{Edge, alike, validate_name};
 use crate::yaml::{self, Text, counted, counted_map};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::net::Ipv4Addr;
 
@@ -18,8 +18,9 @@ pub enum Class {
     Source(String),
     Store(String),
     Sink(String),
-    /// Where what was released for a sink is served. It is a node of its own that
-    /// nothing writes to, so it holds no secret. Who reads it may send to `sink` only.
+    /// Where what was released for a sink is served. It is a node of its own, exposed like
+    /// a store if someone who could have read a secret reaches it, since what a policy
+    /// calls reading may write. Who reads it may send to `sink` only.
     Released {
         node: String,
         sink: String,
@@ -37,6 +38,34 @@ impl Class {
             Self::Trusted => None,
         }
     }
+}
+
+/// A node that holds what was released, and the sink it was released for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Released {
+    pub node: String,
+    pub sink: String,
+}
+
+/// What was released was reviewed for one sink. A node that reads it may send there and
+/// nowhere else: not to another sink, not to a store that others read, and not to where
+/// something was released for another sink. Why these edges would let it, if they would.
+/// The kernel cannot hold this, since to it what was released is a node like any other.
+pub fn beyond_release(released: &[Released], node: &str, edges: &BTreeSet<Edge>) -> Option<String> {
+    let reads = |from: &str| edges.contains(&[from.to_string(), node.to_string()]);
+    released
+        .iter()
+        .filter(|released| reads(&released.node))
+        .find_map(|read| {
+            let allowed = [&read.sink, &read.node];
+            let elsewhere = |[from, to]: &&Edge| from == node && !allowed.contains(&to);
+            let [_, other] = edges.iter().find(elsewhere)?;
+            Some(format!(
+                "a sandbox that reads what was released for {} may send to {} only, and this would \
+             let {node} reach {other}",
+                read.sink, read.sink
+            ))
+        })
 }
 
 /// What each destination of a fleet is. A catalog grants nothing.
@@ -128,6 +157,21 @@ impl Document {
         }
     }
 
+    /// The name of a sink that releases are served for also names a directory of them.
+    fn check_releases(&self) -> Result<()> {
+        let serving = self
+            .sinks
+            .iter()
+            .filter(|(_, sink)| sink.releases.is_some());
+        let odd = |name: &&String| name.contains('/') || name.starts_with('.');
+        match serving.map(|(name, _)| name).find(odd) {
+            Some(name) => error::invalid(format!(
+                "{name} serves releases, so its name may not hold a / or start with a dot"
+            )),
+            None => Ok(()),
+        }
+    }
+
     /// Every entry with what it is and where.
     fn listed(self) -> impl Iterator<Item = (Class, String)> {
         let secrets = self.secret.into_iter();
@@ -203,6 +247,7 @@ impl Catalog {
     pub fn read(input: impl Read) -> Result<Self> {
         let document: Document = yaml::read(input, MAX_INPUT)?;
         document.check()?;
+        document.check_releases()?;
         let fleet = document.fleet.0.clone();
         let mut names = BTreeMap::from([(alike(PUBLIC), PUBLIC.to_string())]);
         let mut places = BTreeMap::new();
@@ -265,29 +310,21 @@ impl Catalog {
     }
 
     /// The nodes that hold what was released, each with the sink it was released for.
-    pub fn released(&self) -> Vec<(&str, &str)> {
+    pub fn released(&self) -> Vec<Released> {
         let released = self.places.values().filter_map(|class| match class {
-            Class::Released { node, sink } => Some((node.as_str(), sink.as_str())),
+            Class::Released { node, sink } => Some(Released {
+                node: node.clone(),
+                sink: sink.clone(),
+            }),
             _ => None,
         });
         released.collect()
     }
 
-    /// Whether a node holds what was released for a sink.
-    pub fn releases_from(&self, node: &str) -> bool {
-        self.released()
-            .iter()
-            .any(|(released, _)| *released == node)
-    }
-
     /// The nodes that are neither a source nor a sink: the stores and what was released.
     pub fn nodes(&self) -> Vec<String> {
         let mut nodes = self.stores();
-        nodes.extend(
-            self.released()
-                .into_iter()
-                .map(|(node, _)| node.to_string()),
-        );
+        nodes.extend(self.released().into_iter().map(|released| released.node));
         nodes
     }
 
@@ -299,7 +336,7 @@ impl Catalog {
 
 #[cfg(test)]
 mod tests {
-    use super::{Catalog, Class, is_address};
+    use super::{Catalog, Class, Released, is_address};
 
     const RELEASE: &str = include_str!("../examples/release/piecemeal.yaml");
 
@@ -361,10 +398,11 @@ mod tests {
             catalog.find("releases.internal.test", 8080),
             Some(&released)
         );
-        assert_eq!(
-            catalog.released(),
-            [("release-collector.releases", "release-collector")]
-        );
+        let served = Released {
+            node: "release-collector.releases".into(),
+            sink: "release-collector".into(),
+        };
+        assert_eq!(catalog.released(), [served]);
         assert_eq!(catalog.nodes(), ["docs", "release-collector.releases"]);
         assert_eq!(catalog.sinks(), ["release-collector"]);
         assert_ne!(catalog.digest(), plain.digest());
@@ -378,6 +416,12 @@ mod tests {
             "https://docs.internal.test",
         );
         assert!(Catalog::read(twice.as_bytes()).is_err());
+        // Its name is a directory of what is served, so it stays inside its own.
+        for odd in ["a/exp", "..", ".a"] {
+            let named = serving.replace("  release-collector:", &format!("  {odd}:"));
+            let refused = Catalog::read(named.as_bytes()).unwrap_err().to_string();
+            assert!(refused.contains("may not hold a /"), "{odd}: {refused}");
+        }
     }
 
     #[test]

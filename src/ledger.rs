@@ -1,16 +1,17 @@
 mod live;
 
+use crate::catalog::beyond_release;
 use crate::error::{self, Error, Result};
 use crate::kernel::{Answer, Decision, Kernel, Outcome, PROTOCOL};
 use crate::plan::{Change, Edge, Origin, Plan, Presence, alike};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet};
-use std::fs::OpenOptions;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, OpenOptions};
 use std::io::ErrorKind;
 use std::io::Read;
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -70,6 +71,10 @@ pub struct History {
     pub entries: Vec<Entry>,
     /// Chains the fleet and every entry in order.
     pub head: String,
+    /// The edges in force that each node is an end of, by the entries that were pushed. A
+    /// history read from a bundle has none.
+    #[serde(skip)]
+    in_force: HashMap<String, BTreeSet<Edge>>,
 }
 
 pub use live::Live;
@@ -132,6 +137,7 @@ impl History {
             catalog: plan.origin.as_ref().map(|origin| origin.catalog.clone()),
             entries: Vec::new(),
             head: String::new(),
+            in_force: HashMap::new(),
         };
         history.head = history.genesis()?;
         Ok(history)
@@ -239,10 +245,16 @@ impl History {
         Some(steps)
     }
 
+    /// The edges in force that a node is an end of.
+    pub fn grants(&self, node: &str) -> BTreeSet<Edge> {
+        self.in_force.get(node).cloned().unwrap_or_default()
+    }
+
     /// Whether the history can be continued from there. What a destination is must not
     /// change under a history, and a node is the one it was when first recorded, so a
-    /// misspelt name must not pass for a new one.
-    pub fn accepts(&self, origin: Option<&Origin>) -> Result<()> {
+    /// misspelt name must not pass for a new one. A node that reads what was released is
+    /// held to its sink with all it was ever given.
+    pub fn accepts(&self, origin: Option<&Origin>, added: &[Edge]) -> Result<()> {
         let origin = match (origin, &self.catalog) {
             (None, None) => return Ok(()),
             (Some(origin), Some(catalog)) if origin.catalog == *catalog => origin,
@@ -271,13 +283,24 @@ impl History {
         // The history is read only where it matters, so that a subject that may be either
         // costs nothing as the ledger grows.
         match origin.presence {
-            Presence::New if held() => error::invalid(format!(
-                "{subject} is already in the ledger, so it is not new"
-            )),
-            Presence::Known if !held() => {
-                error::invalid(format!("{subject} is not in the ledger, so it is new"))
+            Presence::New if held() => {
+                return error::invalid(format!(
+                    "{subject} is already in the ledger, so it is not new"
+                ));
             }
-            _ => Ok(()),
+            Presence::Known if !held() => {
+                return error::invalid(format!("{subject} is not in the ledger, so it is new"));
+            }
+            _ => {}
+        }
+        if origin.released.is_empty() || added.is_empty() {
+            return Ok(());
+        }
+        let mut edges = self.grants(subject);
+        edges.extend(added.iter().cloned());
+        match beyond_release(&origin.released, subject, &edges) {
+            Some(reason) => error::invalid(reason),
+            None => Ok(()),
         }
     }
 
@@ -291,8 +314,25 @@ impl History {
 
     fn push(&mut self, entry: Entry) -> Result<()> {
         self.head = Self::next(&self.head, &entry)?;
+        if matches!(entry.decision, Decision::Approve(_)) {
+            self.follow(&entry.change);
+        }
         self.entries.push(entry);
         Ok(())
+    }
+
+    /// Notes what an approved change did to the edges in force.
+    fn follow(&mut self, change: &Change) {
+        let (Change::Add(edges) | Change::Remove(edges)) = change;
+        for edge in edges {
+            for node in edge {
+                let held = self.in_force.entry(node.clone()).or_default();
+                match change {
+                    Change::Add(_) => held.insert(edge.clone()),
+                    Change::Remove(_) => held.remove(edge),
+                };
+            }
+        }
     }
 
     /// Why the history cannot be replayed at all, if so: a format this version does not
@@ -348,7 +388,7 @@ impl History {
     /// Whether the plan continues this history: the same fleet, the same catalog and no
     /// name that could be mistaken for a recorded one.
     fn admissible(&self, plan: &Plan) -> Result<()> {
-        self.accepts(plan.origin.as_ref())?;
+        self.accepts(plan.origin.as_ref(), &plan.added())?;
         let endpoints = |nodes: &[String]| {
             let mut sorted = nodes.to_vec();
             sorted.sort();
@@ -454,6 +494,7 @@ fn fleet(connection: &Connection) -> Result<History> {
         catalog,
         entries: Vec::new(),
         head: String::new(),
+        in_force: HashMap::new(),
     };
     history.head = history.genesis()?;
     Ok(history)
@@ -497,7 +538,8 @@ fn load(connection: &Connection) -> Result<Option<History>> {
     Ok(Some(history))
 }
 
-fn recorded(ledger: &Ledger) -> Result<History> {
+/// The recorded history as it stands in the file. The kernel has not decided it again.
+pub fn recorded(ledger: &Ledger) -> Result<History> {
     // Writable when possible, so that an interrupted write can be rolled back.
     let mut connection = connect(&ledger.path, OpenFlags::SQLITE_OPEN_READ_WRITE)
         .or_else(|_| connect(&ledger.path, OpenFlags::SQLITE_OPEN_READ_ONLY))?;
@@ -598,7 +640,27 @@ fn store(transaction: &Connection, history: &mut History, entry: Entry) -> Resul
     }
 }
 
+/// The device and inode of a file, which a path stops naming when it is replaced.
+fn identity(path: &Path) -> Result<(u64, u64)> {
+    let file = fs::metadata(path).map_err(Error::ledger)?;
+    Ok((file.dev(), file.ino()))
+}
+
+/// Does something while nobody can write to a ledger, if it still ends at a head. For
+/// putting another file in its place: whoever waits to write finds it replaced.
+pub fn while_at<T>(path: &Path, head: &str, action: impl FnOnce() -> Result<T>) -> Result<T> {
+    let mut connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let transaction = connection
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(Error::ledger)?;
+    match Live::stored(&transaction)? {
+        Some((_, stored)) if stored == head => action(),
+        _ => error::ledger("the ledger was written to meanwhile. Try again"),
+    }
+}
+
 fn append(kernel: &Kernel, ledger: &Ledger, plan: &Plan, create: bool) -> Result<Admission> {
+    let file = identity(&ledger.path)?;
     let mut connection = connect(&ledger.path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     // The write lock is held while the kernel runs, so writers queue behind one another.
     let transaction = connection
@@ -611,6 +673,9 @@ fn append(kernel: &Kernel, ledger: &Ledger, plan: &Plan, create: bool) -> Result
         (None, false) => return error::invalid("the ledger is empty; pass --create to start it"),
     };
     ledger.expect(&history)?;
+    if identity(&ledger.path)? != file {
+        return error::ledger("the ledger was replaced meanwhile. Try again");
+    }
     let baseline = history.entries.len();
     let decisions = history.admit(kernel, plan)?;
     for (change, decision) in plan.steps.iter().zip(&decisions) {

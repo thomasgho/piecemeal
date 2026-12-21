@@ -1,5 +1,5 @@
 use super::{Endpoint, Failure, Policy};
-use crate::catalog::{Catalog, Class, PUBLIC, hostname, is_address};
+use crate::catalog::{Catalog, Class, PUBLIC, beyond_release, hostname, is_address};
 use crate::plan::Edge;
 use std::collections::BTreeSet;
 
@@ -9,7 +9,7 @@ const GATEWAY: [&str; 3] = [
     "host.containers.internal",
     "host.docker.internal",
 ];
-const MAX_WILDCARDS: usize = 1_000;
+const MAX_WILDCARDS: usize = 100;
 /// The ledger keeps every endpoint a policy names for good.
 const MAX_ENDPOINTS: usize = 10_000;
 
@@ -95,8 +95,10 @@ fn granted(class: &Class, sandbox: &str) -> Vec<Edge> {
         Class::Sink(name) => vec![[sandbox(), name.clone()]],
         // A store can be read back by anyone who reaches it, so what is sent to it counts
         // even where the policy allows reading only.
-        Class::Store(name) => vec![[name.clone(), sandbox()], [sandbox(), name.clone()]],
-        Class::Released { node, .. } => vec![[node.clone(), sandbox()]],
+        Class::Store(name) | Class::Released { node: name, .. } => {
+            vec![[name.clone(), sandbox()], [sandbox(), name.clone()]]
+        }
+
         Class::Trusted => vec![],
     }
 }
@@ -160,25 +162,10 @@ pub fn edges(catalog: &Catalog, sandbox: &str, policy: &Policy) -> Result<BTreeS
     for endpoint in endpoints {
         reach(catalog, sandbox, endpoint, &mut edges)?;
     }
-    match beyond_release(catalog, sandbox, &edges) {
+    match beyond_release(&catalog.released(), sandbox, &edges) {
         Some(reason) => unresolved(reason),
         None => Ok(edges),
     }
-}
-
-/// What was released was reviewed for one sink. A sandbox that reads it may send there and
-/// nowhere else: not to another sink, and not to a store that another sandbox reads. Why
-/// these edges would let it, if they would. The kernel cannot hold this, since to it what
-/// was released is a node like any other that holds no secret.
-pub fn beyond_release(catalog: &Catalog, sandbox: &str, edges: &BTreeSet<Edge>) -> Option<String> {
-    let reads = |node: &str| edges.contains(&[node.to_string(), sandbox.to_string()]);
-    let (_, sink) = (catalog.released().into_iter()).find(|(node, _)| reads(node))?;
-    let elsewhere = |[from, to]: &&Edge| from == sandbox && to != sink;
-    let [_, other] = edges.iter().find(elsewhere)?;
-    Some(format!(
-        "a sandbox that reads what was released for {sink} may send to {sink} only, and this \
-         would let {sandbox} reach {other}"
-    ))
 }
 
 /// The destinations of a policy that the catalog does not list, which is what `public`

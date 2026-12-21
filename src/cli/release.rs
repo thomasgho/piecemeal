@@ -1,6 +1,6 @@
 //! Preparing an export, looking at it, and releasing it for one sink.
 
-use super::{LEDGER, named, print};
+use super::{LEDGER, named, print, private_directory};
 use piecemeal::Kernel;
 use piecemeal::admission::Gate;
 use piecemeal::catalog::Catalog;
@@ -56,6 +56,7 @@ pub(super) fn prepare(
     {
         return named(config, error::invalid(format!("{store} is not a store")));
     }
+    let state = &private_directory(state)?;
     let exports = state.join(EXPORTS);
     let manifest = export::prepare(&exports, store, from, commit, &[path.to_string()])?;
     print(format!(
@@ -99,6 +100,7 @@ pub(super) fn declassify(
     sink: &str,
     reason: &str,
 ) -> Result<ExitCode> {
+    let state = &private_directory(state)?;
     let by = operator(state)?;
     let exports = state.join(EXPORTS);
     let manifest = export::inspect(&exports, id)?;
@@ -116,7 +118,7 @@ pub(super) fn declassify(
     };
     let recorded = named(state, openshell::release(&gate, &release))?;
     let served = state.join(RELEASED).join(sink);
-    export::publish(&exports, id, &served)?;
+    export::publish(&exports, id, digest, &served)?;
     let recorded = match recorded {
         Some(revision) => format!("revision {revision}"),
         None => "it was released before".into(),

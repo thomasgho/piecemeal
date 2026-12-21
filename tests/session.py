@@ -47,6 +47,19 @@ def check_answers():
     assert said == HEADER + answers, said
 
 
+def check_many():
+    # More grants than a glance would show, asked about in one question of several edges.
+    edges = [f"a{index} b{index}" for index in range(100)]
+    asked = [f"add {edge}" for edge in edges]
+    held = " ".join(edges[90:])
+    asked += [f"granted {held}", f"granted {held} a1 b2", "remove a99 b99", f"granted {held}", "state"]
+    code, said, error = follow(HEADER + asked)
+    assert (code, error) == (0, ""), (code, error)
+    answers = said[len(HEADER) + 2 * len(edges):]
+    assert answers[1::2][:4] == ["yes", "no", "approve", "no"], answers
+    assert sorted(answers[-2].split()[1::2]) == sorted(f"a{index}" for index in range(99))
+
+
 def check_refused_lines():
     long = "x" * 161
     refused = [
@@ -110,6 +123,7 @@ def check_cut_short():
 
 
 check_answers()
+check_many()
 check_refused_lines()
 check_refused_headers()
 check_cut_short()

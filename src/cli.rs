@@ -12,9 +12,9 @@ use piecemeal::openshell::{self, Failure, Policy};
 use piecemeal::{Decision, Kernel, Origin, Outcome, PROTOCOL, Plan, Presence};
 use rusqlite::{Connection, ErrorCode};
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::{DirBuilder, File, OpenOptions};
 use std::io::{self, BufWriter, Write};
-use std::os::unix::fs::OpenOptionsExt;
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -156,6 +156,22 @@ fn named<T>(path: &Path, result: Result<T>) -> Result<T> {
     result.map_err(|error| error.within(path.display()))
 }
 
+/// The directory that holds the ledger and the socket, open to its owner only. One that
+/// is there already and open to others is refused: they could put back an older ledger.
+fn private_directory(state: &Path) -> Result<PathBuf> {
+    let made = DirBuilder::new().recursive(true).mode(0o700).create(state);
+    let found = made.and_then(|()| state.canonicalize());
+    let directory = named(state, found.map_err(Error::invalid))?;
+    let mode = std::fs::metadata(&directory).map(|found| found.permissions().mode());
+    match named(state, mode.map_err(Error::invalid))? & 0o077 {
+        0 => Ok(directory),
+        _ => named(
+            state,
+            error::invalid("it is open to other users. Make it 0700"),
+        ),
+    }
+}
+
 /// Takes a state directory for this process alone, until what is returned is dropped or the
 /// process ends, however it ends. Which sandbox a name stands for is read from the ledger
 /// and then written to, so two interceptors on one ledger could each miss what the other
@@ -200,7 +216,7 @@ enum Loaded {
     Unresolved,
 }
 
-fn load(input: &Input) -> Result<Loaded> {
+fn load(input: &Input, ledger: Option<&Ledger>) -> Result<Loaded> {
     let (sandbox, presence, policy, catalog) = match input {
         Input::Plan(path) => {
             let name = path.display().to_string();
@@ -217,6 +233,13 @@ fn load(input: &Input) -> Result<Loaded> {
     let classified = named(catalog, open(catalog).and_then(Catalog::read))?;
     let document = named(policy, open(policy).and_then(Policy::read))?;
     let title = format!("{} as {sandbox}", policy.display());
+    // A ledger kept for a gateway may say that the name stands for a new sandbox by now.
+    let recorded = ledger.filter(|ledger| ledger.path.exists());
+    let recorded = recorded.map(|ledger| named(&ledger.path, ledger::recorded(ledger)));
+    let sandbox = &match recorded.transpose()? {
+        Some(history) if history.catalog().is_some() => openshell::node(&history, sandbox)?,
+        _ => sandbox.clone(),
+    };
     let grant = match openshell::edges(&classified, sandbox, &document) {
         Ok(edges) => Grant {
             subject: sandbox.clone(),
@@ -262,7 +285,7 @@ fn nothing(
         None => return error::invalid(unknown(&origin.subject)),
         Some(ledger) => {
             let (history, _) = verified(ledger)?;
-            named(&ledger.path, history.accepts(Some(origin)))?;
+            named(&ledger.path, history.accepts(Some(origin), &[]))?;
             Some(history)
         }
     };
@@ -297,7 +320,7 @@ fn verdict(decisions: &[Decision]) -> ExitCode {
 }
 
 fn check(input: &Input, ledger: Option<&Ledger>, format: Format) -> Result<ExitCode> {
-    let (plan, name, unlisted) = match load(input)? {
+    let (plan, name, unlisted) = match load(input, ledger)? {
         Loaded::Plan(plan, name, unlisted) => (plan, name, unlisted),
         Loaded::Nothing(origin, title) => return nothing(&origin, &title, ledger, format),
         Loaded::Unresolved => return Ok(ExitCode::from(UNRESOLVED)),
@@ -343,7 +366,7 @@ fn check(input: &Input, ledger: Option<&Ledger>, format: Format) -> Result<ExitC
 }
 
 fn record(input: &Input, ledger: &Ledger, create: bool, format: Format) -> Result<ExitCode> {
-    let (plan, name, unlisted) = match load(input)? {
+    let (plan, name, unlisted) = match load(input, Some(ledger))? {
         Loaded::Plan(plan, name, unlisted) => (plan, name, unlisted),
         Loaded::Nothing(_, title) if create => {
             return error::invalid(format!("{title} reaches nothing, so no ledger is started"));
@@ -375,7 +398,7 @@ fn replace_ledger(ledger: &Ledger, history: &History, out: &Path) -> Result<Path
     let kept = ledger
         .path
         .with_extension(format!("sqlite.{}", &history.head[..12]));
-    let aside = match out.exists() {
+    let aside = || match out.exists() {
         // Under the new catalog nothing is granted, and then there is no ledger.
         false => std::fs::rename(&ledger.path, &kept),
         true => {
@@ -386,7 +409,11 @@ fn replace_ledger(ledger: &Ledger, history: &History, out: &Path) -> Result<Path
             linked.and_then(|()| std::fs::rename(out, &ledger.path))
         }
     };
-    named(&ledger.path, aside.map_err(Error::ledger))?;
+    // `declassify` may write while this runs. What it wrote is then not in the new ledger.
+    let replaced = ledger::while_at(&ledger.path, &history.head, || {
+        aside().map_err(Error::ledger)
+    });
+    named(&ledger.path, replaced)?;
     Ok(kept)
 }
 

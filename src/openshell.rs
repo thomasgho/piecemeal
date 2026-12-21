@@ -14,7 +14,8 @@ pub mod routes;
 pub mod wire;
 
 pub use adapter::{Adapter, Mode};
-pub use normalize::{beyond_release, edges, unlisted};
+pub use names::node;
+pub use normalize::{edges, unlisted};
 pub(crate) use policy::Endpoint;
 pub use policy::{Failure, Policy};
 pub use rebase::rebase;

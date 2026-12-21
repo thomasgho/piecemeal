@@ -5,7 +5,9 @@
 use crate::error::{self, Error, Result};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use std::ffi::OsStr;
 use std::fs;
+use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -58,11 +60,15 @@ impl Manifest {
     }
 }
 
-/// Runs git on a repository, with no configuration but its own and nothing to prompt for.
-fn git(repository: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let ran = Command::new("git")
-        .arg("--git-dir")
-        .arg(repository)
+/// Runs git with no configuration but the repository's own, nothing taken from the
+/// caller's environment, and nothing to prompt for.
+fn git(args: &[&OsStr]) -> Result<Vec<u8>> {
+    let mut command = Command::new("git");
+    let inherited = std::env::vars_os().map(|(name, _)| name);
+    for name in inherited.filter(|name| name.as_encoded_bytes().starts_with(b"GIT_")) {
+        command.env_remove(name);
+    }
+    let ran = command
         .args(args)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -74,6 +80,12 @@ fn git(repository: &Path, args: &[&str]) -> Result<Vec<u8>> {
         true => Ok(ran.stdout),
         false => error::invalid(String::from_utf8_lossy(&ran.stderr).trim().to_string()),
     }
+}
+
+fn within(repository: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let place = [OsStr::new("--git-dir"), repository.as_os_str()];
+    let args = args.iter().map(OsStr::new);
+    git(&place.into_iter().chain(args).collect::<Vec<_>>())
 }
 
 /// A path inside a repository as it is taken into an export: relative, and made of plain
@@ -91,7 +103,7 @@ fn plain(path: &str) -> Result<&Path> {
 /// submodule names bytes that are somewhere else.
 fn blob(repository: &Path, commit: &str, path: &str) -> Result<Vec<u8>> {
     plain(path)?;
-    let listed = git(repository, &["ls-tree", "-z", commit, "--", path])?;
+    let listed = within(repository, &["ls-tree", "-z", commit, "--", path])?;
     let listed = String::from_utf8_lossy(&listed);
     let entry = listed.trim_end_matches('\0');
     let regular = ["100644 blob ", "100755 blob "];
@@ -102,7 +114,7 @@ fn blob(repository: &Path, commit: &str, path: &str) -> Result<Vec<u8>> {
     if name != path {
         return error::invalid(format!("{path} is not a regular file of {commit}"));
     }
-    git(repository, &["cat-file", "blob", object])
+    within(repository, &["cat-file", "blob", object])
 }
 
 fn is_object_id(text: &str) -> bool {
@@ -112,10 +124,23 @@ fn is_object_id(text: &str) -> bool {
     hex && [40, 64].contains(&text.len())
 }
 
-fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
-    let written = fs::write(path, bytes)
-        .and_then(|()| fs::set_permissions(path, fs::Permissions::from_mode(0o444)));
-    written.map_err(|error| Error::ledger(format!("{}: {error}", path.display())))
+/// Puts bytes at a path so that they are there whole or not at all, and nothing that was
+/// there before is left.
+fn place(path: &Path, bytes: &[u8]) -> Result<()> {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let unfinished = parent.join(format!(".unfinished-{}", std::process::id()));
+    let written = fs::create_dir_all(parent).and_then(|()| {
+        let mut file = fs::File::create(&unfinished)?;
+        file.write_all(bytes)?;
+        file.set_permissions(fs::Permissions::from_mode(0o444))?;
+        file.sync_all()?;
+        fs::rename(&unfinished, path)?;
+        fs::File::open(parent)?.sync_all()
+    });
+    written.map_err(|error| {
+        let _ = fs::remove_file(&unfinished);
+        Error::ledger(format!("{}: {error}", path.display()))
+    })
 }
 
 /// Copies the files of a commit into a new export under `exports` and writes its
@@ -135,36 +160,37 @@ pub fn prepare(
     }
     let failed = |error: std::io::Error| Error::ledger(format!("{}: {error}", exports.display()));
     fs::create_dir_all(exports).map_err(failed)?;
-    // The repository is copied first, so that what is read is one state of it.
+    // The repository is copied first, so that what is read is one state of it. The copy is
+    // made as from another machine, which has git check every object against its name.
     let copy = exports.join(format!(".fetch-{}", std::process::id()));
     let _ = fs::remove_dir_all(&copy);
-    let cloned = Command::new("git")
-        .args(["clone", "--quiet", "--bare", "--no-tags", "--", repository])
-        .arg(&copy)
-        .env("GIT_CONFIG_NOSYSTEM", "1")
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
-        .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|error| Error::invalid(format!("git could not be run: {error}")))?;
-    let read = match cloned.status.success() {
-        true => collect(&copy, store, repository, commit, paths),
-        false => error::invalid(String::from_utf8_lossy(&cloned.stderr).trim().to_string()),
-    };
+    let cloning = [
+        "clone",
+        "--quiet",
+        "--bare",
+        "--no-tags",
+        "--no-local",
+        "--",
+        repository,
+    ];
+    let mut cloning: Vec<&OsStr> = cloning.iter().map(OsStr::new).collect();
+    cloning.push(copy.as_os_str());
+    let read = git(&cloning).and_then(|_| collect(&copy, store, repository, commit, paths));
     let _ = fs::remove_dir_all(&copy);
     let (manifest, contents) = read?;
     let home = exports.join(manifest.id());
-    if home.exists() {
-        return inspect(exports, &manifest.id());
+    if home.join(MANIFEST).exists() {
+        let there = inspect(exports, &manifest.id())?;
+        return match there == manifest {
+            true => Ok(manifest),
+            false => error::ledger(format!("another export is already named {}", there.id())),
+        };
     }
-    let files = home.join(FILES);
+    // The manifest comes last. Without one there is no export yet.
     for (file, content) in manifest.files.iter().zip(&contents) {
-        let target = files.join(&file.path);
-        let parent = target.parent().unwrap_or(&files);
-        fs::create_dir_all(parent).map_err(failed)?;
-        write_private(&target, content)?;
+        place(&home.join(FILES).join(&file.path), content)?;
     }
-    write_private(&home.join(MANIFEST), manifest.text().as_bytes())?;
+    place(&home.join(MANIFEST), manifest.text().as_bytes())?;
     Ok(manifest)
 }
 
@@ -175,7 +201,7 @@ fn collect(
     commit: &str,
     paths: &[String],
 ) -> Result<(Manifest, Vec<Vec<u8>>)> {
-    git(
+    within(
         repository,
         &["cat-file", "-e", &format!("{commit}^{{commit}}")],
     )
@@ -209,6 +235,19 @@ pub fn file(exports: &Path, id: &str, file: &File) -> PathBuf {
     exports.join(id).join(FILES).join(&file.path)
 }
 
+/// Reads an export's file, which must still be what the manifest says.
+fn content(exports: &Path, id: &str, listed: &File) -> Result<Vec<u8>> {
+    plain(&listed.path)?;
+    let content = fs::read(file(exports, id, listed)).map_err(Error::ledger)?;
+    if content.len() as u64 != listed.size || sha256(&content) != listed.sha256 {
+        return error::ledger(format!(
+            "{} of {id} is not the file that was exported",
+            listed.path
+        ));
+    }
+    Ok(content)
+}
+
 /// Reads an export's manifest and checks that it is the export of that name and that
 /// every file is still what the manifest says.
 pub fn inspect(exports: &Path, id: &str) -> Result<Manifest> {
@@ -226,14 +265,7 @@ pub fn inspect(exports: &Path, id: &str) -> Result<Manifest> {
         return error::ledger(format!("{id} holds the manifest of {}", manifest.id()));
     }
     for listed in &manifest.files {
-        plain(&listed.path)?;
-        let content = fs::read(file(exports, id, listed)).map_err(Error::ledger)?;
-        if content.len() as u64 != listed.size || sha256(&content) != listed.sha256 {
-            return error::ledger(format!(
-                "{} of {id} is not the file that was exported",
-                listed.path
-            ));
-        }
+        content(exports, id, listed)?;
     }
     Ok(manifest)
 }
@@ -242,18 +274,17 @@ fn is_plain_name(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|c| c.is_ascii_alphanumeric())
 }
 
-/// Copies an export's files to where what was released is served from, under its name.
-/// Each is checked against the manifest on the way.
-pub fn publish(exports: &Path, id: &str, released: &Path) -> Result<()> {
+/// Puts the files of the export with a digest where what was released is served from,
+/// under its name. What is served is the bytes that were checked, and replaces whatever
+/// was there.
+pub fn publish(exports: &Path, id: &str, digest: &str, released: &Path) -> Result<()> {
     let manifest = inspect(exports, id)?;
-    let failed = |error: std::io::Error| Error::ledger(format!("{}: {error}", released.display()));
+    if manifest.digest() != digest {
+        return error::invalid(format!("{digest} is not the digest of {id}"));
+    }
     for listed in &manifest.files {
-        let target = released.join(id).join(&listed.path);
-        fs::create_dir_all(target.parent().unwrap_or(released)).map_err(failed)?;
-        if !target.exists() {
-            let content = fs::read(file(exports, id, listed)).map_err(Error::ledger)?;
-            write_private(&target, &content)?;
-        }
+        let content = content(exports, id, listed)?;
+        place(&released.join(id).join(&listed.path), &content)?;
     }
     Ok(())
 }
@@ -325,9 +356,27 @@ mod tests {
         assert_eq!(other.files[0].path, "docs/notes.md");
 
         let released = scratch.join("released");
-        publish(&exports, &id, &released).unwrap();
+        let digest = manifest.digest();
+        assert!(publish(&exports, &id, "sha256:00", &released).is_err());
+        assert!(!released.exists());
+        publish(&exports, &id, &digest, &released).unwrap();
         let served = released.join(&id).join("docs/notes.md");
-        assert_eq!(fs::read_to_string(served).unwrap(), "release notes\n");
+        assert_eq!(fs::read_to_string(&served).unwrap(), "release notes\n");
+        // What is there already, such as half of a file, does not stay.
+        fs::remove_file(&served).unwrap();
+        fs::write(&served, "rel").unwrap();
+        publish(&exports, &id, &digest, &released).unwrap();
+        assert_eq!(fs::read_to_string(&served).unwrap(), "release notes\n");
+        assert_eq!(fs::read_dir(served.parent().unwrap()).unwrap().count(), 1);
+        // An export that was cut short has no manifest, and is prepared again.
+        fs::remove_file(exports.join(&id).join("manifest.json")).unwrap();
+        fs::remove_file(&kept).unwrap();
+        assert!(inspect(&exports, &id).is_err());
+        assert_eq!(
+            prepare(&exports, "docs", work, &commit, &paths).unwrap(),
+            manifest
+        );
+        assert_eq!(inspect(&exports, &id).unwrap(), manifest);
 
         for (commit, path, reason) in [
             (&commit[..12], "docs/notes.md", "full object id"),

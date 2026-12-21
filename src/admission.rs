@@ -48,6 +48,7 @@ impl Grant {
 
         let origin = Origin {
             catalog: catalog.digest().to_string(),
+            released: catalog.released(),
             subject: subject.clone(),
             presence: self.presence,
             typed: self.typed,
@@ -157,6 +158,7 @@ impl Gate {
         let nodes = self.catalog.nodes();
         let origin = Origin {
             catalog: self.catalog.digest().to_string(),
+            released: self.catalog.released(),
             subject: node.to_string(),
             presence: Presence::Any,
             typed: false,
@@ -176,26 +178,6 @@ impl Gate {
             Ruling::Approved { revision, .. } => Ok(revision),
             other => error::ledger(format!("the note was not recorded: {other:?}")),
         }
-    }
-
-    /// Whether every one of the edges is in force.
-    pub fn granted(&self, edges: &[Edge]) -> Result<bool> {
-        self.with_ledger(|live| match live {
-            Some(live) => live.granted(edges).map(Some),
-            None => Ok(Some(edges.is_empty())),
-        })
-    }
-
-    /// The edges in force that a node is an end of.
-    pub fn grants(&self, node: &str) -> Result<Vec<Edge>> {
-        self.with_ledger(|live| {
-            let mut edges = match live {
-                Some(live) => live.grants()?,
-                None => Vec::new(),
-            };
-            edges.retain(|edge| edge.iter().any(|end| end == node));
-            Ok(Some(edges))
-        })
     }
 
     /// Reads the recorded history, if the ledger was started.
@@ -227,13 +209,13 @@ impl Gate {
             let Some(live) = live else {
                 return Ok(Some(None));
             };
-            let mut edges = live.grants()?;
-            edges.retain(|edge| edge.iter().any(|node| node == subject));
+            let edges: Vec<Edge> = live.history().grants(subject).into_iter().collect();
             if edges.is_empty() {
                 return Ok(Some(None));
             }
             let origin = Origin {
                 catalog: self.catalog.digest().to_string(),
+                released: self.catalog.released(),
                 subject: subject.to_string(),
                 presence: Presence::Known,
                 typed: false,
@@ -283,7 +265,10 @@ impl Gate {
     ) -> Result<Option<Ruling>> {
         // A ledger that was not started holds nothing.
         let accepted = match live.as_ref() {
-            Some(live) => live.history().accepts(Some(origin)),
+            Some(live) => {
+                let added = plan.map(Plan::added).unwrap_or_default();
+                live.history().accepts(Some(origin), &added)
+            }
             None if origin.presence == Presence::Known => error::ledger(format!(
                 "{} is not in the ledger, so it is new",
                 origin.subject

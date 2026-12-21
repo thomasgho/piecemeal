@@ -805,7 +805,18 @@ fn an_interceptor_that_starts_again_knows_the_names_from_the_ledger() {
         path: ledger.clone(),
         head: None,
     };
-    let grants = ledger::verified(&kernel(), &recorded).unwrap().1.grants;
+    let (history, outcome) = ledger::verified(&kernel(), &recorded).unwrap();
+    let grants = outcome.grants;
+    assert!(history.grants("default/a:2").is_empty());
+    assert!(!history.grants("default/twice").is_empty());
+    // A command that reads the ledger takes the name for the same node.
+    for (name, node) in [
+        ("default/a", "default/a:3"),
+        ("default/twice", "default/twice"),
+        ("default/z", "default/z"),
+    ] {
+        assert_eq!(openshell::node(&history, name).unwrap(), node);
+    }
     assert!(
         grants
             .iter()
@@ -1336,4 +1347,115 @@ fn a_catalog_that_starts_to_serve_releases_is_held_to_its_rule() {
     let error = openshell::rebase(kernel(), &history, catalog, &out).unwrap_err();
     let expected = "revision 3 cannot be classified: a sandbox that reads what was released";
     assert!(error.to_string().contains(expected), "{error}");
+}
+
+/// What a policy calls reading may write, so where a sink's releases are served is exposed
+/// like a store: by a sandbox that read a secret, and by what was there before a catalog
+/// called it so.
+#[test]
+fn a_secret_does_not_leave_by_way_of_what_is_released() {
+    const RELEASES: &str = "releases.internal.test";
+    let endpoint = "    endpoint: https://collector.public.test:443";
+    let releases = |host: &str| {
+        let serving = format!("{endpoint}\n    releases: https://{host}");
+        CATALOG.replace(endpoint, &serving)
+    };
+    let route = |ruling: Ruling| match ruling {
+        Ruling::Rejected { route, .. } => route.join(" "),
+        other => panic!("{other:?}"),
+    };
+    let ledger = scratch("leaves");
+    let gate = with_catalog(
+        &ledger,
+        Catalog::read(releases(RELEASES).as_bytes()).unwrap(),
+    );
+    let holder = create("holder", &[CUSTOMERS, RELEASES]);
+    let holder = gate.decide("CreateSandbox", &holder, None).unwrap();
+    assert!(matches!(holder, Ruling::Approved { .. }), "{holder:?}");
+    let publisher = create("publisher", &[RELEASES, COLLECTOR]);
+    let by = "customer-data default/holder release-collector.releases default/publisher release-collector";
+    assert_eq!(
+        route(gate.decide("CreateSandbox", &publisher, None).unwrap()),
+        by
+    );
+
+    // The docs hold the secret. Calling them releases does not make them clean.
+    let ledger = scratch("renamed");
+    let gate = self::gate(&ledger);
+    let writer = create("writer", &[CUSTOMERS, DOCS]);
+    gate.decide("CreateSandbox", &writer, None).unwrap();
+    let recorded = Ledger {
+        path: ledger.clone(),
+        head: None,
+    };
+    let history = ledger::verified(&kernel(), &recorded).unwrap().0;
+    let docs = "  docs:\n    kind: git\n    endpoint: https://docs.internal.test:443\n";
+    let renamed = releases(DOCS).replace(
+        docs,
+        "  other:\n    kind: git\n    endpoint: https://o.test\n",
+    );
+    let renamed = || Catalog::read(renamed.as_bytes()).unwrap();
+    let out = ledger.with_file_name("renamed.sqlite");
+    openshell::rebase(kernel(), &history, renamed(), &out).unwrap();
+    let publisher = create("publisher", &[DOCS, COLLECTOR]);
+    let ruling = with_catalog(&out, renamed()).decide("CreateSandbox", &publisher, None);
+    assert!(route(ruling.unwrap()).starts_with("customer-data default/writer"));
+}
+
+/// Nobody writes to a ledger while another file is put in its place, and what was written
+/// before that stops it. Whoever waited then finds the new file.
+#[test]
+fn a_ledger_that_was_written_to_is_not_replaced() {
+    let ledger = scratch("replaced");
+    let gate = gate(&ledger);
+    let make = |name: &str| {
+        let made = create(name, &[DOCS]);
+        gate.decide("CreateSandbox", &made, None)
+    };
+    make("a").unwrap();
+    let recorded = Ledger {
+        path: ledger.clone(),
+        head: None,
+    };
+    let history = || ledger::verified(&kernel(), &recorded).unwrap().0;
+    let before = history();
+    make("b").unwrap();
+    let error = ledger::while_at(&ledger, &before.head, || Ok(())).unwrap_err();
+    assert!(
+        error.to_string().contains("written to meanwhile"),
+        "{error}"
+    );
+
+    let now = history();
+    let copy = ledger.with_file_name("copy.sqlite");
+    thread::scope(|scope| {
+        let waiting = ledger::while_at(&ledger, &now.head, || {
+            let waiting = scope.spawn(|| make("c"));
+            thread::sleep(std::time::Duration::from_millis(200));
+            fs::copy(&ledger, &copy).unwrap();
+            fs::rename(&copy, &ledger).unwrap();
+            Ok(waiting)
+        });
+        assert!(matches!(
+            waiting.unwrap().join().unwrap(),
+            Ok(Ruling::Approved { revision: 3, .. })
+        ));
+    });
+    assert_eq!(history().entries.len(), 3);
+}
+
+/// An entry that says more than this version reads could mean something else, as those of
+/// an earlier version that marked what was not enforced.
+#[test]
+fn an_entry_that_says_more_than_is_read_stops_the_interceptor() {
+    let catalog = || Catalog::read(CATALOG.as_bytes()).unwrap();
+    let ledger = scratch("more");
+    let gate = Gate::new(kernel(), catalog(), ledger.clone());
+    let more = json!({"node": "default/a", "sandbox": "default/a", "event": "granted",
+        "creating": true, "endpoints": [], "advisory": true});
+    gate.note("default/a", more).unwrap();
+    drop(gate);
+    let error = Adapter::open(Gate::new(kernel(), catalog(), ledger), Mode::Enforcing);
+    let error = error.err().unwrap().to_string();
+    assert!(error.contains("revision 1 was not recorded by"), "{error}");
 }

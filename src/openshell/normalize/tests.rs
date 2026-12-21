@@ -256,14 +256,15 @@ fn a_reader_of_what_was_released_may_send_to_its_sink_only() {
             .collect();
         edges(&catalog, "box", &policy(&endpoints.join(", ")))
     };
-    let released = ["release-collector.releases".to_string(), "box".to_string()];
-    let sent = ["box".to_string(), "release-collector".to_string()];
+    let edge = |from: &str, to: &str| [from.to_string(), to.to_string()];
+    let served = "release-collector.releases";
+    let released = [edge(served, "box"), edge("box", served)];
+    let sent = edge("box", "release-collector");
     let both = ["releases.internal.test", "collector.public.test"];
-    assert_eq!(
-        reached(&both).unwrap(),
-        BTreeSet::from([released.clone(), sent])
-    );
-    assert_eq!(reached(&both[..1]).unwrap(), BTreeSet::from([released]));
+    let mut all = BTreeSet::from(released.clone());
+    all.insert(sent);
+    assert_eq!(reached(&both).unwrap(), all);
+    assert_eq!(reached(&both[..1]).unwrap(), BTreeSet::from(released));
     // A trusted host keeps nothing, so it is no way on.
     assert!(reached(&["releases.internal.test", "inference.internal.test"]).is_ok());
     for (beyond, reason) in [
@@ -284,14 +285,26 @@ fn a_reader_of_what_was_released_may_send_to_its_sink_only() {
         }
     }
     // Whether a reader of a secret may have it too is the kernel's to decide.
-    assert_eq!(
-        reached(&["releases.internal.test", "customers.internal.test"])
-            .unwrap()
-            .len(),
-        2
+    let insider = reached(&["releases.internal.test", "customers.internal.test"]);
+    assert_eq!(insider.unwrap().len(), 3);
+    // Two sinks' releases may not be read together, whichever is listed first.
+    let other = serving.replace(
+        "endpoint: https://other.public.test",
+        "endpoint: https://other.public.test\n    releases: https://a-releases.internal.test",
     );
-    // A catalog that serves no releases knows no such rule.
-    assert!(super::beyond_release(&self::catalog(), "box", &BTreeSet::new()).is_none());
+    let catalog = Catalog::read(other.as_bytes()).unwrap();
+    for sink in [
+        "collector.public.test",
+        "other.public.test",
+        "inference.internal.test",
+    ] {
+        let hosts = ["releases.internal.test", "a-releases.internal.test", sink];
+        let endpoints: Vec<_> = (hosts.iter())
+            .map(|host| format!("{{host: '{host}', port: 443}}"))
+            .collect();
+        let both = edges(&catalog, "box", &policy(&endpoints.join(", ")));
+        assert!(matches!(both, Err(Failure::Unresolved(_))), "{both:?}");
+    }
 }
 
 #[test]
@@ -544,7 +557,9 @@ fn every_connection_a_policy_admits_is_covered_by_an_edge() {
                         Some(Class::Source(name)) => vec![edge(name, "box")],
                         Some(Class::Sink(name)) => vec![edge("box", name)],
                         Some(Class::Store(name)) => vec![edge(name, "box"), edge("box", name)],
-                        Some(Class::Released { node, .. }) => vec![edge(node, "box")],
+                        Some(Class::Released { node, .. }) => {
+                            vec![edge(node, "box"), edge("box", node)]
+                        }
                         Some(Class::Trusted) => vec![],
                         None => vec![edge("box", PUBLIC)],
                     };

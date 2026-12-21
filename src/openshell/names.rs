@@ -9,7 +9,7 @@
 use super::record::{Event, Reached, Record};
 use crate::error::{self, Result};
 use crate::kernel::Decision;
-use crate::ledger::Entry;
+use crate::ledger::{Entry, History};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Default)]
@@ -141,6 +141,13 @@ impl Names {
             .find(|(_, name)| name.reported.contains(id))?;
         Some((sandbox, name.creations == 1 && name.reported.len() == 1))
     }
+}
+
+/// The node a sandbox's name stands for by a ledger kept for a gateway.
+pub fn node(history: &History, sandbox: &str) -> Result<String> {
+    let mut names = Names::default();
+    names.resume(0, &history.entries)?;
+    Ok(names.node(sandbox))
 }
 
 /// The places a policy names, one for each port.
