@@ -1,0 +1,344 @@
+//! Policy files given to `check` and `record`.
+
+use crate::support::command::{installed, on_ledger, refused, report, status};
+use crate::support::{CATALOG, PLAN, Scratch};
+use serde_json::json;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+/// A ledger that a writer was recorded to and a publisher refused by, and how to ask more
+/// of it with the policies of the example.
+struct Recorded {
+    scratch: Scratch,
+}
+
+impl Recorded {
+    fn new() -> Self {
+        let recorded = Self {
+            scratch: Scratch::new("policies"),
+        };
+        let first = recorded.decide("record", new("writer"), WRITER, &["--create"]);
+        assert_eq!(first.status.code(), Some(0));
+        assert_eq!(
+            report(&first)["steps"],
+            json!([{"decision": "approve", "newly_exposed": ["writer", "docs"]}])
+        );
+        let refused = recorded.decide("record", new("publisher"), PUBLISHER, &[]);
+        assert_eq!(refused.status.code(), Some(1));
+        recorded
+    }
+
+    fn ledger(&self) -> PathBuf {
+        self.scratch.ledger()
+    }
+
+    fn file(&self, name: &str, text: &str) -> String {
+        let file = self.scratch.file(name);
+        fs::write(&file, text).unwrap();
+        file.to_str().unwrap().to_string()
+    }
+
+    fn decide(&self, command: &str, sandbox: [&str; 2], policy: &str, more: &[&str]) -> Output {
+        let mut args = vec![command, sandbox[0], sandbox[1], "--policy", policy];
+        if !more.contains(&"--catalog") {
+            args.extend(["--catalog", LISTED]);
+        }
+        args.extend(more);
+        args.push("--json");
+        on_ledger(&args, &self.ledger(), "")
+    }
+}
+
+const WRITER: &str = "examples/release/writer.yaml";
+const PUBLISHER: &str = "examples/release/publisher.yaml";
+const LISTED: &str = "examples/release/piecemeal.yaml";
+
+fn new(name: &str) -> [&str; 2] {
+    ["--new-sandbox", name]
+}
+
+fn known(name: &str) -> [&str; 2] {
+    ["--sandbox", name]
+}
+
+/// The catalog of the example with the store trusted instead.
+fn trusting(ledger: &Recorded) -> String {
+    let listed = CATALOG;
+    let trusting = listed
+        .replace(
+            "stores:\n  docs:\n    kind: git\n    endpoint: https://docs.internal.test:443\n",
+            "",
+        )
+        .replace("trusted:", "trusted:\n  - https://docs.internal.test:443");
+    assert_ne!(trusting, listed);
+    ledger.file("trusting.yaml", &trusting)
+}
+
+#[test]
+fn a_policy_is_decided_against_what_earlier_policies_were_granted() {
+    let ledger = Recorded::new();
+    for command in ["check", "record"] {
+        let output = ledger.decide(command, new("publisher"), PUBLISHER, &[]);
+        assert_eq!(output.status.code(), Some(1), "{command}");
+        let route = [
+            "customer-data",
+            "writer",
+            "docs",
+            "publisher",
+            "release-collector",
+        ];
+        assert_eq!(report(&output)["steps"][0]["witness"], json!(route));
+    }
+    let widened = ledger.decide("check", known("writer"), PUBLISHER, &[]);
+    assert_eq!(widened.status.code(), Some(1));
+    assert_eq!(
+        report(&widened)["steps"][0]["witness"],
+        json!(["customer-data", "writer", "release-collector"])
+    );
+    // Each time the command is asked it records its answer. A check records none.
+    assert_eq!(status(&ledger.ledger())["revision"], 3);
+}
+
+#[test]
+fn a_sandbox_goes_by_the_name_it_was_recorded_under() {
+    let ledger = Recorded::new();
+    // A sandbox is the node it was when first approved. One that was rejected never began.
+    refused(
+        &ledger.decide("check", known("writr"), PUBLISHER, &[]),
+        "writr is not in the ledger, so it is new",
+    );
+    refused(
+        &ledger.decide("check", known("publisher"), PUBLISHER, &[]),
+        "publisher is not in the ledger",
+    );
+    refused(
+        &ledger.decide("check", new("writer"), PUBLISHER, &[]),
+        "writer is already in the ledger, so it is not new",
+    );
+    refused(
+        &ledger.decide("check", new("Writer"), PUBLISHER, &[]),
+        "Writer differs only in case or punctuation from writer",
+    );
+    refused(
+        &ledger.decide("check", new("docs"), WRITER, &[]),
+        "docs is too close to docs, which the catalog names",
+    );
+    let alone = Command::new(installed())
+        .args([
+            "check",
+            "--sandbox",
+            "writer",
+            "--policy",
+            WRITER,
+            "--catalog",
+            LISTED,
+        ])
+        .output()
+        .unwrap();
+    refused(&alone, "writer is not known without a ledger");
+}
+
+#[test]
+fn a_ledger_keeps_to_the_catalog_it_was_started_with() {
+    let ledger = Recorded::new();
+    // What a destination is must not change under a history that was decided with it.
+    let trusting = trusting(&ledger);
+    refused(
+        &ledger.decide(
+            "check",
+            new("publisher"),
+            PUBLISHER,
+            &["--catalog", &trusting],
+        ),
+        "the ledger was started with another catalog",
+    );
+    refused(
+        &on_ledger(&["check", "-"], &ledger.ledger(), PLAN),
+        "started with a catalog and continues from policies",
+    );
+    let plain = ledger.scratch.file("plain.sqlite");
+    on_ledger(&["record", "-", "--create"], &plain, PLAN);
+    let mismatched = [
+        "check",
+        "--new-sandbox",
+        "probe",
+        "--policy",
+        WRITER,
+        "--catalog",
+        LISTED,
+    ];
+    refused(
+        &on_ledger(&mismatched, &plain, ""),
+        "the ledger was started without a catalog",
+    );
+}
+
+#[test]
+fn a_policy_that_cannot_be_classified_or_read_is_not_decided() {
+    let ledger = Recorded::new();
+    let unlisted = ledger.file(
+        "unlisted.yaml",
+        "version: 1\nnetwork_policies: {r: {endpoints: [{host: 10.0.5.20, port: 443}]}}\n",
+    );
+    for command in ["check", "record"] {
+        let output = ledger.decide(command, new("probe"), &unlisted, &[]);
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(3), "{message}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            message.starts_with("piecemeal: unresolved: ")
+                && message.contains("10.0.5.20 is or could match an address"),
+            "{message}"
+        );
+    }
+    refused(
+        &ledger.decide(
+            "check",
+            new("probe"),
+            &ledger.file("bad.yaml", "version: 1\nextra: 1\n"),
+            &[],
+        ),
+        "unknown field",
+    );
+}
+
+#[test]
+fn a_policy_that_reaches_nothing_is_still_held_to_its_ledger() {
+    let ledger = Recorded::new();
+    let trusting = trusting(&ledger);
+    let idle = ledger.file("idle.yaml", "version: 1\n");
+    let nothing = ledger.decide("record", new("idle"), &idle, &[]);
+    assert_eq!(nothing.status.code(), Some(0));
+    let head = status(&ledger.ledger())["head"].clone();
+    assert_eq!(
+        (
+            &report(&nothing)["steps"],
+            &report(&nothing)["baseline"],
+            &report(&nothing)["head"]
+        ),
+        (&json!([]), &json!(2), &head)
+    );
+    refused(
+        &ledger.decide("record", known("ghost"), &idle, &[]),
+        "ghost is not in the ledger",
+    );
+    refused(
+        &ledger.decide(
+            "check",
+            new("idle"),
+            &idle,
+            &["--expected-head", &"0".repeat(64)],
+        ),
+        "not the expected one",
+    );
+    refused(
+        &ledger.decide("check", new("idle"), &idle, &["--catalog", &trusting]),
+        "another catalog",
+    );
+    let absent = ledger.scratch.file("absent.sqlite");
+    let start = [
+        "record",
+        "--new-sandbox",
+        "idle",
+        "--policy",
+        &idle,
+        "--catalog",
+        LISTED,
+        "--create",
+    ];
+    refused(
+        &on_ledger(&start, &absent, ""),
+        "reaches nothing, so no ledger is started",
+    );
+    assert!(!absent.exists());
+}
+
+#[test]
+fn a_command_decides_a_ledger_again_under_another_catalog() {
+    let ledger = Recorded::new();
+    let plain = ledger.scratch.file("plain.sqlite");
+    on_ledger(&["record", "-", "--create"], &plain, PLAN);
+    // The history can be decided again under another catalog, into a ledger of its own.
+    let rebased = ledger.scratch.file("rebased.sqlite");
+    let rebase = |ledger: &Path, catalog: &str, out: &Path| {
+        let out = out.to_str().unwrap();
+        on_ledger(&["rebase", "--catalog", catalog, "--out", out], ledger, "")
+    };
+    let again = rebase(&ledger.ledger(), LISTED, &rebased);
+    let said = String::from_utf8_lossy(&again.stdout);
+    assert!(again.status.success());
+    assert!(said.contains("Decided 1 entries again"), "{said}");
+    assert!(
+        said.contains("1 that were rejected never took effect"),
+        "{said}"
+    );
+    // The second says which ledger it was made from.
+    assert_eq!(status(&rebased)["revision"], 2);
+    refused(
+        &rebase(&ledger.ledger(), LISTED, &rebased),
+        "there is a ledger here already",
+    );
+    refused(
+        &rebase(&plain, LISTED, &ledger.scratch.file("never.sqlite")),
+        "this ledger was not started with a catalog",
+    );
+    assert!(!ledger.scratch.file("never.sqlite").exists());
+}
+
+/// The command holds a sandbox to what a ledger says of it as an interceptor would: with
+/// all it was ever given, and for the sandbox its name stands for now.
+#[test]
+fn a_policy_is_checked_as_an_interceptor_would_decide_it() {
+    let scratch = Scratch::new("held");
+    let ledger = scratch.ledger();
+    let endpoint = "    endpoint: https://collector.public.test:443";
+    let serving = format!("{endpoint}\n    releases: https://releases.internal.test");
+    let listed =
+        include_str!("../../../examples/release/piecemeal.yaml").replace(endpoint, &serving);
+    let catalog = scratch.file("piecemeal.yaml");
+    fs::write(&catalog, listed).unwrap();
+    let policy = |name: &str, hosts: &[&str]| {
+        let path = scratch.file(name);
+        let endpoints: Vec<_> = (hosts.iter())
+            .map(|host| format!("{{host: {host}, port: 443}}"))
+            .collect();
+        let rules = format!(
+            "  r:\n    name: r\n    endpoints: [{}]\n",
+            endpoints.join(", ")
+        );
+        fs::write(&path, format!("version: 1\nnetwork_policies:\n{rules}")).unwrap();
+        path
+    };
+    let put = |args: &[&str], policy: &Path| {
+        let files = [
+            "--policy",
+            policy.to_str().unwrap(),
+            "--catalog",
+            catalog.to_str().unwrap(),
+        ];
+        on_ledger(&[args, &files].concat(), &ledger, "")
+    };
+    let reads = policy("reads.yaml", &["releases.internal.test"]);
+    let made = put(&["record", "--create", "--new-sandbox", "team/p"], &reads);
+    assert_eq!(made.status.code(), Some(0));
+    for host in ["docs.internal.test", "example.com"] {
+        let wider = policy("wider.yaml", &[host]);
+        for command in ["check", "record"] {
+            let output = put(&[command, "--sandbox", "team/p"], &wider);
+            let message = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(3), "{message}");
+            assert!(
+                message.contains("may send to release-collector only"),
+                "{message}"
+            );
+        }
+    }
+    let sends = policy("sends.yaml", &["collector.public.test"]);
+    assert_eq!(
+        put(&["record", "--sandbox", "team/p"], &sends)
+            .status
+            .code(),
+        Some(0)
+    );
+}

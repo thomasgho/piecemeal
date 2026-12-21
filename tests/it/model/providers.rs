@@ -3,16 +3,15 @@
 //! let through, refused or not reported, no sandbox reaches a host by a provider that the
 //! ledger does not hold for it.
 
+use crate::support::random::Random;
+use crate::support::{CATALOG, Scratch, catalog, kernel};
+use piecemeal::Decision;
 use piecemeal::admission::Ruling;
-use piecemeal::catalog::Catalog;
 use piecemeal::openshell::{self, Adapter, Mode, Record, request};
-use piecemeal::{Decision, Kernel};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::time::Duration;
 
-const CATALOG: &str = include_str!("../examples/release/piecemeal.yaml");
 const SCOPES: [&str; 3] = ["", "a", "b"];
 const HOSTS: [&str; 6] = [
     "customers.internal.test",
@@ -25,30 +24,15 @@ const HOSTS: [&str; 6] = [
 
 type Place = (String, u16);
 
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, bound: usize) -> usize {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        (self.0 % bound as u64) as usize
-    }
-
-    fn pick<'a>(&mut self, from: &[&'a str]) -> &'a str {
-        from[self.below(from.len())]
-    }
-
-    /// Where a profile leads. A listed host is on the port the catalog has it on.
-    fn places(&mut self) -> BTreeSet<Place> {
-        let count = self.below(3);
-        let mut place = || {
-            let host = self.pick(&HOSTS);
-            let other = ["one.test", "two.test"].contains(&host) && self.below(2) == 0;
-            (host.to_string(), if other { 8443 } else { 443 })
-        };
-        (0..count).map(|_| place()).collect()
-    }
+/// Where a profile leads. A listed host is on the port the catalog has it on.
+fn random_places(random: &mut Random) -> BTreeSet<Place> {
+    let count = random.below(3);
+    let mut place = || {
+        let host = random.pick(&HOSTS);
+        let other = ["one.test", "two.test"].contains(&host) && random.below(2) == 0;
+        (host.to_string(), if other { 8443 } else { 443 })
+    };
+    (0..count).map(|_| place()).collect()
 }
 
 /// The gateway's own state, by the rules its source has for each operation.
@@ -190,7 +174,7 @@ fn places(profile: &Value) -> BTreeSet<Place> {
 
 fn profile(random: &mut Random) -> Value {
     let endpoint = |(host, port): Place| json!({"host": host, "port": f64::from(port)});
-    let endpoints: Vec<Value> = random.places().into_iter().map(endpoint).collect();
+    let endpoints: Vec<Value> = random_places(random).into_iter().map(endpoint).collect();
     json!({"id": random.pick(&["git", "api"]), "endpoints": endpoints})
 }
 
@@ -279,18 +263,14 @@ fn held(gate: &Adapter, sandbox: &str) -> (String, BTreeSet<Place>, BTreeSet<[St
 
 /// Plays one gateway. How many sandboxes got a provider and how many were deleted.
 fn play(seed: u64, steps: usize) -> [usize; 2] {
-    let mut random = Random(seed);
-    let name = format!("piecemeal-{}-providers-{seed}", std::process::id());
-    let scratch = std::env::temp_dir().join(name);
-    let _ = fs::remove_dir_all(&scratch);
-    fs::create_dir_all(&scratch).unwrap();
+    let mut random = Random::new(seed);
+    let scratch = Scratch::new("providers");
     let open = || {
-        let kernel = Kernel::at(fs::canonicalize("dist/libexec/piecemeal/kernel").unwrap());
-        let catalog = Catalog::read(CATALOG.as_bytes()).unwrap();
-        let ledger = scratch.join("fleet.sqlite");
+        let catalog = catalog(CATALOG);
+        let ledger = scratch.ledger();
         let adapter = match ledger.exists() {
-            true => Adapter::open(kernel, catalog, ledger),
-            false => Adapter::start(kernel, catalog, ledger, Mode::Enforcing),
+            true => Adapter::open(kernel(), catalog, ledger),
+            false => Adapter::start(kernel(), catalog, ledger, Mode::Enforcing),
         };
         adapter.unwrap().settling_in(Duration::ZERO)
     };
@@ -377,7 +357,6 @@ fn play(seed: u64, steps: usize) -> [usize; 2] {
         }
     }
     drop(gate);
-    let _ = fs::remove_dir_all(&scratch);
     [given, deleted]
 }
 

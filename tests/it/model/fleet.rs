@@ -14,30 +14,20 @@
 //! model decides the same operations under that catalog from nothing, and must agree on
 //! whether the catalog is taken and on the fleet that results.
 
+use crate::support::random::Random;
+use crate::support::{Scratch, kernel, verified};
 use piecemeal::admission::Ruling;
 use piecemeal::catalog::Catalog;
-use piecemeal::ledger::{self, Ledger};
+use piecemeal::ledger::{self};
 use piecemeal::openshell::{self, Adapter, Mode};
-use piecemeal::{Change, Decision, Kernel};
+use piecemeal::{Change, Decision};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
 use std::time::Duration;
 
 type Edge = (String, String);
 /// A node and the endpoints of a policy it was given, as written.
 type Policy = (String, Vec<(String, u16)>);
-
-/// A small generator, so that a failure can be reproduced from its seed.
-struct Random(u64);
-
-impl Random {
-    fn below(&mut self, bound: usize) -> usize {
-        let step = self.0.wrapping_mul(6364136223846793005);
-        self.0 = step.wrapping_add(1442695040888963407);
-        ((self.0 >> 33) as usize) % bound
-    }
-}
 
 #[derive(Clone, Copy, PartialEq)]
 enum Kind {
@@ -741,12 +731,8 @@ fn check_origins(history: &ledger::History, seed: u64) {
 }
 
 /// The grants in force and the exposed nodes of a ledger.
-fn fleet_of(kernel: &Kernel, path: &std::path::Path) -> (usize, BTreeSet<Edge>, BTreeSet<String>) {
-    let recorded = Ledger {
-        path: path.to_path_buf(),
-        head: None,
-    };
-    let (history, outcome) = ledger::verified(kernel, &recorded).unwrap();
+fn fleet_of(path: &std::path::Path) -> (usize, BTreeSet<Edge>, BTreeSet<String>) {
+    let (history, outcome) = verified(path);
     let grants = outcome.grants.iter();
     let granted = grants
         .map(|[from, to]| (from.clone(), to.clone()))
@@ -799,171 +785,185 @@ fn check_ruling(
     }
 }
 
-#[test]
-fn the_gate_rules_as_a_model_of_the_fleet_does() {
-    let kernel = fs::canonicalize("dist/libexec/piecemeal/kernel").unwrap();
-    let scratch = std::env::temp_dir().join(format!("piecemeal-{}-fleet", std::process::id()));
-    let _ = fs::remove_dir_all(&scratch);
-    fs::create_dir_all(&scratch).unwrap();
+/// Plays one fleet and its gateway. How often each kind of thing happened.
+fn play(seed: u64) -> BTreeMap<&'static str, usize> {
+    let scratch = Scratch::new("fleet");
     let mut counts = BTreeMap::new();
-    for seed in 0..60 {
-        let mut random = Random(seed);
-        let fleet = Fleet::generate(&mut random);
-        let path = scratch.join(format!("{seed}.sqlite"));
-        let open = || {
-            let (kernel, catalog) = (Kernel::at(kernel.clone()), fleet.catalog());
-            let adapter = match path.exists() {
-                true => Adapter::open(kernel, catalog, path.clone()),
-                false => Adapter::start(kernel, catalog, path.clone(), Mode::Enforcing),
-            };
-            adapter.unwrap().settling_in(Duration::ZERO)
+    let mut random = Random::new(seed);
+    let fleet = Fleet::generate(&mut random);
+    let path = scratch.ledger();
+    let open = || {
+        let (kernel, catalog) = (kernel(), fleet.catalog());
+        let adapter = match path.exists() {
+            true => Adapter::open(kernel, catalog, path.clone()),
+            false => Adapter::start(kernel, catalog, path.clone(), Mode::Enforcing),
         };
-        let mut gate = open();
-        let mut model = Model::default();
-        // The ledger says how it was started before anything is decided.
-        model.note();
-        model.took_effect.push(Effect::Noted);
-        let mut gateway = Gateway::default();
-        if seed % 2 == 0 {
-            let (id, granted) = ("before".to_string(), None);
-            gateway.live.insert("box5".into(), Sandbox { id, granted });
+        adapter.unwrap().settling_in(Duration::ZERO)
+    };
+    let mut gate = open();
+    let mut model = Model::default();
+    // The ledger says how it was started before anything is decided.
+    model.note();
+    model.took_effect.push(Effect::Noted);
+    let mut gateway = Gateway::default();
+    if seed % 2 == 0 {
+        let (id, granted) = ("before".to_string(), None);
+        gateway.live.insert("box5".into(), Sandbox { id, granted });
+    }
+    for step in 0..200 {
+        // Now and then the interceptor starts again. All it knows is in the ledger.
+        if random.below(25) == 0 {
+            gate = open();
+            *counts.entry("restarted").or_insert(0) += 1;
         }
-        for step in 0..200 {
-            // Now and then the interceptor starts again. All it knows is in the ledger.
-            if random.below(25) == 0 {
-                gate = open();
-                *counts.entry("restarted").or_insert(0) += 1;
+        let report = match random.below(16) {
+            0..=7 => {
+                let before: BTreeSet<Edge> = model.approved.clone();
+                let (method, sent, expected, asked) =
+                    operation(&mut random, &fleet, &mut model, &gateway);
+                let asking = asked.asking.as_deref();
+                let ruling = gate.decide(method, &sent, asking).unwrap();
+                let context =
+                    format!("seed {seed} step {step}: {method} {sent} {asking:?}\n{ruling:?}");
+                let edges = &asked.edges;
+                let kind =
+                    check_ruling(&fleet, &model, &before, edges, &expected, &ruling, &context);
+                *counts.entry(kind).or_insert(0) += 1;
+                let Asked { name, node, .. } = &asked;
+                if let Expected::Approved(revision, _) = &expected {
+                    let endpoints = asked.endpoints.clone();
+                    let granted = Effect::Granted(*revision, node.clone(), endpoints);
+                    model.took_effect.push(granted);
+                    // A creation that was recorded is one the name may stand for.
+                    if asked.creates {
+                        model.names.entry(name.clone()).or_default().creations += 1;
+                    }
+                }
+                // The gateway goes on with what it was not told to deny.
+                let allowed = matches!(expected, Expected::Unaffected | Expected::Approved(..));
+                match (allowed, asked.creates) {
+                    (false, _) => {}
+                    (true, true) => {
+                        (gateway.pending).push((name.clone(), node.clone(), edges.clone()));
+                    }
+                    (true, false) => gateway.update(name, node, asked.whole, edges, &context),
+                }
+                None
             }
-            let report = match random.below(16) {
-                0..=7 => {
-                    let before: BTreeSet<Edge> = model.approved.clone();
-                    let (method, sent, expected, asked) =
-                        operation(&mut random, &fleet, &mut model, &gateway);
-                    let asking = asked.asking.as_deref();
-                    let ruling = gate.decide(method, &sent, asking).unwrap();
-                    let context =
-                        format!("seed {seed} step {step}: {method} {sent} {asking:?}\n{ruling:?}");
-                    let edges = &asked.edges;
-                    let kind =
-                        check_ruling(&fleet, &model, &before, edges, &expected, &ruling, &context);
-                    *counts.entry(kind).or_insert(0) += 1;
-                    let Asked { name, node, .. } = &asked;
-                    if let Expected::Approved(revision, _) = &expected {
-                        let endpoints = asked.endpoints.clone();
-                        let granted = Effect::Granted(*revision, node.clone(), endpoints);
-                        model.took_effect.push(granted);
-                        // A creation that was recorded is one the name may stand for.
-                        if asked.creates {
-                            model.names.entry(name.clone()).or_default().creations += 1;
-                        }
-                    }
-                    // The gateway goes on with what it was not told to deny.
-                    let allowed = matches!(expected, Expected::Unaffected | Expected::Approved(..));
-                    match (allowed, asked.creates) {
-                        (false, _) => {}
-                        (true, true) => {
-                            (gateway.pending).push((name.clone(), node.clone(), edges.clone()));
-                        }
-                        (true, false) => gateway.update(name, node, asked.whole, edges, &context),
-                    }
-                    None
-                }
-                8..=10 => {
-                    (gateway.create(&mut random)).and_then(|made| gateway.send(&mut random, made))
-                }
-                11..=13 => {
-                    (gateway.delete(&mut random)).and_then(|gone| gateway.send(&mut random, gone))
-                }
-                _ => gateway.arrive(&mut random),
-            };
-            let Some(report) = report else { continue };
-            let (method, sent) = report.sent();
-            let context = format!("seed {seed} step {step}: {method} {sent}");
-            let ended = model.observe(&report);
-            assert_eq!(gate.observe(method, &sent).unwrap(), ended, "{context}");
-            *counts.entry("ended").or_insert(0) += usize::from(ended.is_some());
-            gateway.check(&model, &context);
+            8..=10 => {
+                (gateway.create(&mut random)).and_then(|made| gateway.send(&mut random, made))
+            }
+            11..=13 => {
+                (gateway.delete(&mut random)).and_then(|gone| gateway.send(&mut random, gone))
+            }
+            _ => gateway.arrive(&mut random),
+        };
+        let Some(report) = report else { continue };
+        let (method, sent) = report.sent();
+        let context = format!("seed {seed} step {step}: {method} {sent}");
+        let ended = model.observe(&report);
+        assert_eq!(gate.observe(method, &sent).unwrap(), ended, "{context}");
+        *counts.entry("ended").or_insert(0) += usize::from(ended.is_some());
+        gateway.check(&model, &context);
+    }
+
+    // What was recorded replays, one change after another, to the model's fleet.
+    let (entries, granted, exposed) = fleet_of(&path);
+    assert_eq!(entries, model.recorded, "seed {seed}");
+    assert_eq!(granted, model.approved, "seed {seed}");
+    assert_eq!(
+        exposed,
+        model.exposed(&fleet, &model.approved),
+        "seed {seed}"
+    );
+    let reached_sink = exposed.iter().any(|node| Model::is_sink(&fleet, node));
+    assert!(!reached_sink, "seed {seed}");
+
+    // Another catalog is taken exactly when it would have approved everything that
+    // took effect, and then gives the fleet that deciding it all again gives.
+    let other = fleet.changed(seed);
+    let out = path.with_extension("rebased");
+    let history = verified(&path).0;
+    check_origins(&history, seed);
+    let rebased = openshell::rebase(kernel(), &history, other.catalog(), "operator", &out);
+    let again = decided_again(&other, &model.took_effect);
+    // What may hold a secret, and is still there to pass it on, still may.
+    let lost = again.as_ref().ok().map(|again| {
+        let after = again.exposed(&other, &again.approved);
+        // A place that data could have come from holds it whatever it is called.
+        let host = |(name, _, zone): &(String, Kind, &str)| format!("{name}.{zone}");
+        let reached =
+            |name: &String| (model.ever.iter()).any(|(from, to)| from == name || to == name);
+        let places = (fleet.listed.iter())
+            .filter(|(name, ..)| exposed.contains(name) && reached(name))
+            .filter(|place| {
+                let now = other.listed.iter().find(|found| host(found) == host(place));
+                !now.is_some_and(|(name, ..)| after.contains(name))
+            });
+        let there = |node: &&String| {
+            let mut ends = model.approved.iter();
+            node.contains('/') && ends.any(|(from, to)| from == *node || to == *node)
+        };
+        let sandboxes = exposed.iter().filter(|node| !after.contains(*node));
+        places.count() + sandboxes.filter(there).count()
+    });
+    match (again, rebased) {
+        (Ok(_), Err(error)) if lost > Some(0) => {
+            assert!(error.to_string().contains("may hold a secret"), "{error}");
+            assert!(!out.exists(), "seed {seed}");
+            *counts.entry("would forget").or_insert(0) += 1;
         }
-
-        // What was recorded replays, one change after another, to the model's fleet.
-        let kernel = || Kernel::at(kernel.clone());
-        let (entries, granted, exposed) = fleet_of(&kernel(), &path);
-        assert_eq!(entries, model.recorded, "seed {seed}");
-        assert_eq!(granted, model.approved, "seed {seed}");
-        assert_eq!(
-            exposed,
-            model.exposed(&fleet, &model.approved),
-            "seed {seed}"
-        );
-        let reached_sink = exposed.iter().any(|node| Model::is_sink(&fleet, node));
-        assert!(!reached_sink, "seed {seed}");
-
-        // Another catalog is taken exactly when it would have approved everything that
-        // took effect, and then gives the fleet that deciding it all again gives.
-        let other = fleet.changed(seed);
-        let out = path.with_extension("rebased");
-        let recorded = Ledger { path, head: None };
-        let history = ledger::verified(&kernel(), &recorded).unwrap().0;
-        check_origins(&history, seed);
-        let rebased = openshell::rebase(kernel(), &history, other.catalog(), "operator", &out);
-        let again = decided_again(&other, &model.took_effect);
-        // What may hold a secret, and is still there to pass it on, still may.
-        let lost = again.as_ref().ok().map(|again| {
-            let after = again.exposed(&other, &again.approved);
-            // A place that data could have come from holds it whatever it is called.
-            let host = |(name, _, zone): &(String, Kind, &str)| format!("{name}.{zone}");
-            let reached =
-                |name: &String| (model.ever.iter()).any(|(from, to)| from == name || to == name);
-            let places = (fleet.listed.iter())
-                .filter(|(name, ..)| exposed.contains(name) && reached(name))
-                .filter(|place| {
-                    let now = other.listed.iter().find(|found| host(found) == host(place));
-                    !now.is_some_and(|(name, ..)| after.contains(name))
-                });
-            let there = |node: &&String| {
-                let mut ends = model.approved.iter();
-                node.contains('/') && ends.any(|(from, to)| from == *node || to == *node)
-            };
-            let sandboxes = exposed.iter().filter(|node| !after.contains(*node));
-            places.count() + sandboxes.filter(there).count()
-        });
-        match (again, rebased) {
-            (Ok(_), Err(error)) if lost > Some(0) => {
-                assert!(error.to_string().contains("may hold a secret"), "{error}");
-                assert!(!out.exists(), "seed {seed}");
-                *counts.entry("would forget").or_insert(0) += 1;
-            }
-            (Ok(again), Ok(decided)) => {
-                assert_eq!(lost, Some(0), "seed {seed}");
-                assert_eq!(decided, model.took_effect.len(), "seed {seed}");
-                // The last entry says which ledger this one was made from.
-                let found = fleet_of(&kernel(), &out);
-                assert_eq!(found.0, again.recorded + 1, "seed {seed}");
-                assert_eq!(found.1, again.approved, "seed {seed}");
-                if again.recorded > 0 {
-                    assert_eq!(
-                        found.2,
-                        again.exposed(&other, &again.approved),
-                        "seed {seed}"
-                    );
-                }
-                *counts.entry("taken").or_insert(0) += 1;
-            }
-            (Err((revision, why)), Err(error)) => {
-                let expected = format!("revision {revision} {why}");
-                assert!(
-                    error.to_string().contains(&expected),
-                    "seed {seed}: {error}"
+        (Ok(again), Ok(decided)) => {
+            assert_eq!(lost, Some(0), "seed {seed}");
+            assert_eq!(decided, model.took_effect.len(), "seed {seed}");
+            // The last entry says which ledger this one was made from.
+            let found = fleet_of(&out);
+            assert_eq!(found.0, again.recorded + 1, "seed {seed}");
+            assert_eq!(found.1, again.approved, "seed {seed}");
+            if again.recorded > 0 {
+                assert_eq!(
+                    found.2,
+                    again.exposed(&other, &again.approved),
+                    "seed {seed}"
                 );
-                assert!(!out.exists(), "seed {seed}");
-                *counts.entry("turned down").or_insert(0) += 1;
             }
-            (expected, found) => {
-                let expected = expected.map(|model| model.recorded);
-                panic!("seed {seed}: the model expected {expected:?}, rebase gave {found:?}");
-            }
+            *counts.entry("taken").or_insert(0) += 1;
+        }
+        (Err((revision, why)), Err(error)) => {
+            let expected = format!("revision {revision} {why}");
+            assert!(
+                error.to_string().contains(&expected),
+                "seed {seed}: {error}"
+            );
+            assert!(!out.exists(), "seed {seed}");
+            *counts.entry("turned down").or_insert(0) += 1;
+        }
+        (expected, found) => {
+            let expected = expected.map(|model| model.recorded);
+            panic!("seed {seed}: the model expected {expected:?}, rebase gave {found:?}");
         }
     }
+    counts
+}
+
+#[test]
+fn the_gate_rules_as_a_model_of_the_fleet_does() {
+    let mut counts = BTreeMap::new();
+    std::thread::scope(|scope| {
+        let playing = |thread: u64| {
+            let seeds = (0..60).filter(move |seed| seed % 6 == thread);
+            scope.spawn(move || seeds.map(play).collect::<Vec<_>>())
+        };
+        let playing: Vec<_> = (0..6).map(playing).collect();
+        for played in playing
+            .into_iter()
+            .flat_map(|thread| thread.join().unwrap())
+        {
+            for (kind, count) in played {
+                *counts.entry(kind).or_insert(0) += count;
+            }
+        }
+    });
     eprintln!("{counts:?}");
     for kind in [
         "unaffected",
@@ -984,5 +984,4 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
             "{kind}: {counts:?}"
         );
     }
-    let _ = fs::remove_dir_all(&scratch);
 }

@@ -1,206 +1,20 @@
 //! The installed command as an interceptor, asked over its socket as a gateway would.
 
-use hyper_util::rt::TokioIo;
+use crate::support::gateway::create;
+use crate::support::served::{Served, structure};
+use crate::support::{COLLECTOR, CUSTOMERS, DOCS, scratch_ledger};
 use piecemeal::openshell::wire::{
     DescribeRequest, InterceptorEvaluation, InterceptorManifest, InterceptorResult, MODIFY,
-    ModifyOperationEvaluation, POST_COMMIT, PeerMetadata, Phase, PostCommitEvaluation,
-    ProtocolVersion, SERVICE, VALIDATE, ValidateEvaluation, value,
+    POST_COMMIT, PeerMetadata, Phase, PostCommitEvaluation, ProtocolVersion, VALIDATE,
+    ValidateEvaluation, value,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
+use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
-use tokio::net::UnixStream;
-use tokio::runtime::Runtime;
-use tonic::codegen::http::uri::PathAndQuery;
-use tonic::transport::{Endpoint, Uri};
-
-const DOCS: &str = "docs.internal.test";
-const CUSTOMERS: &str = "customers.internal.test";
-const COLLECTOR: &str = "collector.public.test";
-
-struct Served {
-    child: Child,
-    state: PathBuf,
-    runtime: Runtime,
-}
-
-impl Served {
-    fn start(name: &str, flags: &[&str]) -> Self {
-        let state = std::env::temp_dir().join(format!("piecemeal-{}-{name}", std::process::id()));
-        let _ = fs::remove_dir_all(&state);
-        let mut args = vec!["--create", "--config", "examples/release/piecemeal.yaml"];
-        args.extend(flags);
-        Self::resume(state, &args)
-    }
-
-    /// Serves a state directory as it is.
-    fn resume(state: PathBuf, flags: &[&str]) -> Self {
-        let child = Command::new(fs::canonicalize("dist/bin/piecemeal").unwrap())
-            .args(["serve", "--state"])
-            .arg(&state)
-            .args(flags)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .unwrap();
-        let served = Self {
-            child,
-            state,
-            runtime: Runtime::new().unwrap(),
-        };
-        let started = Instant::now();
-        while !served.socket().exists() {
-            assert!(started.elapsed() < Duration::from_secs(10), "no socket");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        served
-    }
-
-    fn socket(&self) -> PathBuf {
-        self.state.join("interceptor.sock")
-    }
-
-    fn call<Request, Response>(
-        &self,
-        method: &str,
-        request: Request,
-    ) -> Result<Response, tonic::Status>
-    where
-        Request: prost::Message + 'static,
-        Response: prost::Message + Default + 'static,
-    {
-        let socket = self.socket();
-        let path: PathAndQuery = format!("/{SERVICE}/{method}").parse().unwrap();
-        self.runtime.block_on(async move {
-            let connect = tower::service_fn(move |_: Uri| {
-                let socket = socket.clone();
-                async move { UnixStream::connect(socket).await.map(TokioIo::new) }
-            });
-            let endpoint = Endpoint::from_static("http://interceptor.invalid");
-            let channel = endpoint.connect_with_connector(connect).await.unwrap();
-            let mut client = tonic::client::Grpc::new(channel);
-            client.ready().await.unwrap();
-            let codec = tonic_prost::ProstCodec::default();
-            let response = client
-                .unary(tonic::Request::new(request), path, codec)
-                .await;
-            response.map(tonic::Response::into_inner)
-        })
-    }
-
-    fn evaluate(&self, method: &str, kind: &str, operation: Value) -> InterceptorResult {
-        self.evaluate_as(method, kind, "id-1", operation)
-    }
-
-    /// Asks as a gateway does for a caller of some kind. It says which sandbox asks.
-    fn evaluate_as(
-        &self,
-        method: &str,
-        kind: &str,
-        id: &str,
-        operation: Value,
-    ) -> InterceptorResult {
-        let evaluation = InterceptorEvaluation {
-            interceptor_name: "piecemeal".into(),
-            binding_id: method.into(),
-            service: "openshell.v1.OpenShell".into(),
-            method: method.into(),
-            principal: BTreeMap::from([
-                ("kind".to_string(), kind.to_string()),
-                ("sandbox_id".to_string(), id.to_string()),
-            ]),
-            phase: Some(Phase::Validate(ValidateEvaluation {
-                proposed_operation: Some(structure(&operation)),
-            })),
-        };
-        self.call("Evaluate", evaluation).unwrap()
-    }
-
-    /// Lets the interceptor change an operation before it is asked to decide on it.
-    fn modify(&self, method: &str, operation: Value) -> InterceptorResult {
-        let evaluation = InterceptorEvaluation {
-            service: "openshell.v1.OpenShell".into(),
-            method: method.into(),
-            phase: Some(Phase::ModifyOperation(ModifyOperationEvaluation {
-                proposed_operation: Some(structure(&operation)),
-            })),
-            ..Default::default()
-        };
-        self.call("Evaluate", evaluation).unwrap()
-    }
-
-    /// What the gateway reports once it has committed an operation.
-    fn observe(&self, method: &str, response: Value) -> InterceptorResult {
-        let evaluation = InterceptorEvaluation {
-            service: "openshell.v1.OpenShell".into(),
-            method: method.into(),
-            phase: Some(Phase::PostCommit(PostCommitEvaluation {
-                committed_response: Some(structure(&response)),
-            })),
-            ..Default::default()
-        };
-        self.call("Evaluate", evaluation).unwrap()
-    }
-
-    fn stop(mut self) -> PathBuf {
-        let pid = self.child.id().to_string();
-        assert!(
-            Command::new("kill")
-                .args(["-TERM", &pid])
-                .status()
-                .unwrap()
-                .success()
-        );
-        assert!(self.child.wait().unwrap().success());
-        self.state.clone()
-    }
-}
-
-impl Drop for Served {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-    }
-}
-
-fn structure(value: &Value) -> prost_types::Struct {
-    fn field(value: &Value) -> prost_types::Value {
-        use prost_types::value::Kind;
-        let kind = match value {
-            Value::Null => Kind::NullValue(0),
-            Value::Bool(flag) => Kind::BoolValue(*flag),
-            Value::Number(number) => Kind::NumberValue(number.as_f64().unwrap()),
-            Value::String(text) => Kind::StringValue(text.clone()),
-            Value::Array(items) => Kind::ListValue(prost_types::ListValue {
-                values: items.iter().map(field).collect(),
-            }),
-            Value::Object(_) => Kind::StructValue(structure(value)),
-        };
-        prost_types::Value { kind: Some(kind) }
-    }
-    let fields = value.as_object().unwrap().iter();
-    prost_types::Struct {
-        fields: fields
-            .map(|(name, value)| (name.clone(), field(value)))
-            .collect(),
-    }
-}
-
-fn create(name: &str, hosts: &[&str]) -> Value {
-    let endpoints: Vec<_> = hosts
-        .iter()
-        .map(|host| json!({"host": host, "port": 443.0}))
-        .collect();
-    json!({
-        "name": name,
-        "workspaceScope": {"workspace": "default"},
-        "spec": {"policy": {"version": 1.0, "networkPolicies": {"r": {"endpoints": endpoints}}}},
-    })
-}
 
 /// What `serve --enforce` says when it refuses to start. One that starts instead is
 /// stopped, so that a fault fails the test and does not hang it.
@@ -226,10 +40,6 @@ fn refuses_to_serve(state: &Path, catalog: &str) -> String {
     String::from_utf8_lossy(&output.stderr).into_owned()
 }
 
-fn revision(state: &Path) -> Value {
-    status(state)["revision"].clone()
-}
-
 fn head(state: &Path) -> String {
     status(state)["head"].as_str().unwrap().to_string()
 }
@@ -245,9 +55,8 @@ fn status(state: &Path) -> Value {
 }
 
 #[test]
-fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
-    let served = Served::start("enforcing", &["--enforce"]);
-
+fn an_interceptor_says_what_it_is_to_be_asked_and_told() {
+    let served = Served::start("described", &["--enforce"]);
     let manifest: InterceptorManifest =
         served.call("Describe", DescribeRequest::default()).unwrap();
     assert_eq!(manifest.name, "piecemeal");
@@ -282,7 +91,42 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
         (vec![POST_COMMIT], "fail_open".into())
     );
     assert_eq!(manifest.bindings.len(), 11);
+    let extension = manifest.extension.unwrap();
+    assert_eq!(extension.protocol_version.unwrap().major, 1);
+    assert_eq!(
+        extension.supported_capabilities,
+        ["openshell.gateway-interceptor.contract"]
+    );
+    served.stop();
+}
 
+#[test]
+fn a_gateway_that_needs_what_is_not_offered_is_told_so() {
+    let served = Served::start("unmet", &["--enforce"]);
+    let gateway = |major: u32, required: &[&str]| DescribeRequest {
+        gateway: Some(PeerMetadata {
+            protocol_version: Some(ProtocolVersion { major, minor: 3 }),
+            required_capabilities: required.iter().map(|needed| needed.to_string()).collect(),
+            ..Default::default()
+        }),
+    };
+    let contract = "openshell.gateway-interceptor.contract";
+    let described: Result<InterceptorManifest, _> =
+        served.call("Describe", gateway(1, &[contract]));
+    assert_eq!(described.unwrap().name, "piecemeal");
+    for unmet in [gateway(1, &[contract, "openshell.other"]), gateway(2, &[])] {
+        let refused: Result<InterceptorManifest, _> = served.call("Describe", unmet);
+        assert_eq!(refused.unwrap_err().code(), tonic::Code::FailedPrecondition);
+    }
+
+    let missing: Result<InterceptorResult, _> = served.call("Explain", DescribeRequest::default());
+    assert_eq!(missing.unwrap_err().code(), tonic::Code::Unimplemented);
+    served.stop();
+}
+
+#[test]
+fn an_import_is_labelled_and_a_probe_answered() {
+    let served = Served::start("labelled", &["--enforce"]);
     // An import is made to say which profile it is of, which its report does not.
     let import = json!({"workspaceScope": {"workspace": "team"},
         "profiles": [{"profile": {"id": "git", "annotations": {"own": "1"}}}]});
@@ -315,13 +159,14 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     }
     let nothing = served.modify("ImportProviderProfiles", json!({"profiles": 1.0}));
     assert!(nothing.allowed && nothing.patches.is_empty());
-    let extension = manifest.extension.unwrap();
-    assert_eq!(extension.protocol_version.unwrap().major, 1);
-    assert_eq!(
-        extension.supported_capabilities,
-        ["openshell.gateway-interceptor.contract"]
-    );
+    served.stop();
+}
 
+/// The caller learns the route, but of the sandboxes only those of the workspace it acts in,
+/// and a sandbox that asks for itself learns nothing of the fleet.
+#[test]
+fn a_refusal_says_what_its_caller_may_know() {
+    let served = Served::start("refusals", &["--enforce"]);
     let writer = served.evaluate(
         "CreateSandbox",
         "user",
@@ -330,22 +175,6 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     assert!(writer.allowed && writer.reason.is_empty() && writer.status_code.is_empty());
     assert_eq!(writer.log_annotations["piecemeal.decision"], "approve");
     assert_eq!(writer.log_annotations["piecemeal.revision"], "2");
-
-    // A sandbox sends its policy as it starts. Until the gateway has reported creating the
-    // sandbox, nobody speaks for its name.
-    let policy = create("writer", &[CUSTOMERS, DOCS])["spec"]["policy"].clone();
-    let scope = json!({"workspace": "default"});
-    let sync = json!({"sandbox": "writer", "workspaceScope": scope, "policy": policy});
-    let early = served.evaluate("UpdateConfig", "sandbox", sync.clone());
-    assert!(!early.allowed);
-    assert_eq!(early.reason, "PM002: the change cannot be classified");
-    let early = served.evaluate("UpdateConfig", "user", sync.clone());
-    assert!(
-        !early.allowed && early.reason.contains("has not reported"),
-        "{}",
-        early.reason
-    );
-
     let publisher = served.evaluate(
         "CreateSandbox",
         "user",
@@ -400,7 +229,12 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
         "{}",
         provider.reason
     );
+    served.stop();
+}
 
+#[test]
+fn what_is_not_asked_about_is_not_approved() {
+    let served = Served::start("unasked", &["--enforce"]);
     let mut other = InterceptorEvaluation {
         service: "openshell.v1.SandboxUpdates".into(),
         method: "UpdateSandbox".into(),
@@ -418,7 +252,32 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     other.phase = None;
     let unasked: Result<InterceptorResult, _> = served.call("Evaluate", other);
     assert_eq!(unasked.unwrap_err().code(), tonic::Code::InvalidArgument);
+    served.stop();
+}
 
+#[test]
+fn a_sandbox_speaks_for_itself_once_it_is_reported() {
+    let served = Served::start("speaking", &["--enforce"]);
+    let writer = served.evaluate(
+        "CreateSandbox",
+        "user",
+        create("writer", &[CUSTOMERS, DOCS]),
+    );
+    assert!(writer.allowed);
+    // A sandbox sends its policy as it starts. Until the gateway has reported creating the
+    // sandbox, nobody speaks for its name.
+    let policy = create("writer", &[CUSTOMERS, DOCS])["spec"]["policy"].clone();
+    let scope = json!({"workspace": "default"});
+    let sync = json!({"sandbox": "writer", "workspaceScope": scope, "policy": policy});
+    let early = served.evaluate("UpdateConfig", "sandbox", sync.clone());
+    assert!(!early.allowed);
+    assert_eq!(early.reason, "PM002: the change cannot be classified");
+    let early = served.evaluate("UpdateConfig", "user", sync.clone());
+    assert!(
+        !early.allowed && early.reason.contains("has not reported"),
+        "{}",
+        early.reason
+    );
     // The gateway reports the writer created and then deleted, which ends its grants.
     let metadata = json!({"id": "id-1", "name": "writer", "workspace": "default"});
     let created = served.observe("CreateSandbox", json!({"sandbox": {"metadata": metadata}}));
@@ -445,7 +304,7 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
         own.reason,
         "PM001: refused by the fleet's information-flow rules"
     );
-    assert_eq!(own.log_annotations["piecemeal.revision"], "7");
+    assert_eq!(own.log_annotations["piecemeal.revision"], "4");
     let completed = json!({"sandboxId": "id-1", "outcome": "DELETION_OUTCOME_COMPLETED"});
     // Only the service that keeps the sandboxes says when one is gone.
     let foreign = InterceptorEvaluation {
@@ -459,42 +318,19 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     let foreign: InterceptorResult = served.call("Evaluate", foreign).unwrap();
     assert_eq!(foreign.log_annotations["piecemeal.decision"], "not-asked");
     let deleted = served.observe("DeleteSandbox", completed);
-    assert_eq!(deleted.log_annotations["piecemeal.revision"], "8");
+    assert_eq!(deleted.log_annotations["piecemeal.revision"], "5");
+    served.stop();
+}
 
-    // A gateway that needs what this interceptor does not offer is told so.
-    let gateway = |major: u32, required: &[&str]| DescribeRequest {
-        gateway: Some(PeerMetadata {
-            protocol_version: Some(ProtocolVersion { major, minor: 3 }),
-            required_capabilities: required.iter().map(|needed| needed.to_string()).collect(),
-            ..Default::default()
-        }),
-    };
-    let contract = "openshell.gateway-interceptor.contract";
-    let described: Result<InterceptorManifest, _> =
-        served.call("Describe", gateway(1, &[contract]));
-    assert_eq!(described.unwrap().name, "piecemeal");
-    for unmet in [gateway(1, &[contract, "openshell.other"]), gateway(2, &[])] {
-        let refused: Result<InterceptorManifest, _> = served.call("Describe", unmet);
-        assert_eq!(refused.unwrap_err().code(), tonic::Code::FailedPrecondition);
-    }
-
-    let missing: Result<InterceptorResult, _> = served.call("Explain", DescribeRequest::default());
-    assert_eq!(missing.unwrap_err().code(), tonic::Code::Unimplemented);
-
+#[test]
+fn what_an_interceptor_keeps_is_its_owners_alone() {
+    let served = Served::start("private", &["--enforce"]);
     let trace = served.state.join("trace.jsonl");
     assert!(!trace.exists());
     let state = served.stop();
     assert!(!state.join("interceptor.sock").exists());
-    // The start is an entry, the create that was refused twice is one, as are each leak,
-    // the gateway's report of the writer and its deletion.
-    assert_eq!(revision(&state), 8);
-    // What is kept names every sandbox, so it is its owner's alone.
-    let mode = fs::metadata(state.join("ledger.sqlite"))
-        .unwrap()
-        .permissions()
-        .mode();
-    assert_eq!(mode & 0o777, 0o600);
-
+    let ledger = fs::metadata(state.join("ledger.sqlite")).unwrap();
+    assert_eq!(ledger.permissions().mode() & 0o777, 0o600);
     // A state directory others can write to could be given an older ledger.
     fs::set_permissions(&state, fs::Permissions::from_mode(0o750)).unwrap();
     let message = refuses_to_serve(&state, "examples/release/piecemeal.yaml");
@@ -503,8 +339,7 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
 
 #[test]
 fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
-    let trace = std::env::temp_dir().join(format!("piecemeal-{}-trace.jsonl", std::process::id()));
-    let _ = fs::remove_file(&trace);
+    let trace = scratch_ledger("trace").with_file_name("trace.jsonl");
     let served = Served::start("advisory", &["--trace", trace.to_str().unwrap()]);
     let manifest: InterceptorManifest =
         served.call("Describe", DescribeRequest::default()).unwrap();
@@ -562,7 +397,6 @@ fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
     let mode =
         std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&trace).unwrap().permissions());
     assert_eq!(mode & 0o777, 0o600);
-    let _ = fs::remove_file(&trace);
 }
 
 /// An operator who trusts a host that a sandbox uses stops the interceptor, puts the new

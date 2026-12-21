@@ -1,6 +1,4 @@
-mod common;
-
-use common::run;
+use crate::support::command::run;
 use serde_json::{Value, json};
 use std::process::{Command, Output};
 
@@ -14,7 +12,7 @@ fn check(plan: &str) -> Output {
 #[test]
 fn release_histories_match_every_decision_and_witness() {
     let fixtures: Value =
-        serde_yaml_ng::from_str(include_str!("../examples/release/traces.yaml")).unwrap();
+        serde_yaml_ng::from_str(include_str!("../../../examples/release/traces.yaml")).unwrap();
     for case in fixtures["cases"].as_array().unwrap() {
         let steps = case["steps"].as_array().unwrap();
         let mut changes = steps.clone();
@@ -111,11 +109,11 @@ fn kernel(request: &str) -> Output {
 
 #[test]
 fn the_kernel_answers_the_fixture_request_with_the_fixture_response() {
-    let result = kernel(include_str!("fixtures/request.txt"));
+    let result = kernel(include_str!("../../fixtures/request.txt"));
     assert!(result.status.success());
     assert_eq!(
         String::from_utf8(result.stdout).unwrap(),
-        include_str!("fixtures/response.txt")
+        include_str!("../../fixtures/response.txt")
     );
 }
 

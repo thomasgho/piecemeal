@@ -1,6 +1,6 @@
-mod common;
+//! The command itself, and plans written by hand.
 
-use common::run;
+use crate::support::command::run;
 use std::process::Command;
 
 const ALIKE: &str = "differ only in case or punctuation";
