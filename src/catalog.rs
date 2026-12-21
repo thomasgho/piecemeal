@@ -201,7 +201,7 @@ fn reserve_name(names: &mut BTreeMap<String, String>, name: &str) -> Result<()> 
     }
 }
 
-fn parse_endpoint(url: &str) -> Result<(String, u16)> {
+pub(crate) fn parse_endpoint(url: &str) -> Result<(String, u16)> {
     let (rest, default) = if let Some(rest) = url.strip_prefix("https://") {
         (rest, 443)
     } else if let Some(rest) = url.strip_prefix("http://") {

@@ -13,6 +13,7 @@ use clap::Parser;
 use piecemeal::catalog::Catalog;
 use piecemeal::error::{self, Error, Result};
 use piecemeal::ledger::{self, LedgerFile, Verified};
+use piecemeal::openclaw::Installation;
 use piecemeal::openshell::Mode;
 use piecemeal::{Kernel, PROTOCOL};
 use std::fs::File;
@@ -82,6 +83,7 @@ pub fn run() -> Result<ExitCode> {
         }
         Command::GatewayConfig { state, enforce } => serve::gateway_config(&state, mode(enforce)),
         Command::Prune { served, gateway } => prune::prune(&served, &gateway),
+        Command::OpenclawCheck { catalog } => openclaw_check(&catalog),
         Command::Release {
             file,
             digest,
@@ -136,6 +138,17 @@ fn doctor() -> Result<ExitCode> {
             Ok(ExitCode::FAILURE)
         }
     }
+}
+
+fn openclaw_check(catalog: &Path) -> Result<ExitCode> {
+    let catalog = read_catalog(catalog)?;
+    eprintln!("Asking openclaw how its agents are set up. This takes some seconds.");
+    let warnings = Installation::read(Path::new("openclaw"))?.warnings(&catalog);
+    if warnings.is_empty() {
+        return print("Nothing was found that goes past the gateway.");
+    }
+    print(warnings.join("\n\n"))?;
+    Ok(ExitCode::FAILURE)
 }
 
 fn init() -> Result<ExitCode> {

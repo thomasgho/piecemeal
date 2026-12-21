@@ -8,7 +8,7 @@ const ABOUT: &str =
     "Decides whether a change to what agents' sandboxes may reach lets a secret out";
 const EXIT_CODES: &str = "Exit codes:
   0  approved
-  1  a rejected step, or a failed doctor
+  1  a rejected step, a failed doctor, or a warning of openclaw-check
   2  an error
   3  unresolved: the catalog cannot say what a policy reaches";
 
@@ -144,6 +144,16 @@ pub(super) enum Command {
         /// The name the gateway is registered under with openshell
         #[arg(long, value_name = "NAME")]
         gateway: String,
+    },
+    /// Look for what OpenClaw does that no gateway is asked about
+    ///
+    /// Asks the openclaw command how each agent is set up. Tools that run on the host, the
+    /// provider of the model and a workspace that agents share can carry data past every
+    /// sandbox policy.
+    OpenclawCheck {
+        /// What each place is that an agent could reach
+        #[arg(long, value_name = "FILE", default_value = "piecemeal.yaml")]
+        catalog: PathBuf,
     },
     /// Release a file that you reviewed, for one sink
     ///

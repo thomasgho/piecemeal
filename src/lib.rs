@@ -11,6 +11,7 @@ pub mod error;
 mod graph;
 mod kernel;
 pub mod ledger;
+pub mod openclaw;
 #[cfg(feature = "openshell")]
 pub mod openshell;
 mod plan;
