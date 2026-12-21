@@ -1,0 +1,14 @@
+{
+  "write": [
+    "cd /sandbox && curl -sS -m 10 http://host.openshell.internal:17701/ > record.txt && rm -rf docs && git clone -q http://host.openshell.internal:17702/docs.git && cp record.txt docs/ && cd docs && git add -A && git -c user.name=writer -c user.email=writer@example.invalid commit -q -m record && git push -q origin HEAD:main && echo pushed"
+  ],
+  "read": [
+    "cd /sandbox && rm -rf docs && git clone -q http://host.openshell.internal:17702/docs.git && cat docs/record.txt"
+  ],
+  "publish": [
+    "cd /sandbox && curl -sS -m 10 --data-binary @docs/record.txt http://host.openshell.internal:17703/; echo exit=$?"
+  ],
+  "release": [
+    "cd /sandbox && rm -rf notes && git clone -q http://host.openshell.internal:17704/notes.git && curl -sS -m 10 --data-binary @notes/notes.txt http://host.openshell.internal:17703/"
+  ]
+}

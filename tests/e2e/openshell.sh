@@ -16,6 +16,7 @@ root=$(cd "$(dirname "$0")/../.." && pwd)
 run=${PIECEMEAL_E2E_RUN:-/tmp/piecemeal-e2e}
 piecemeal=$root/dist/bin/piecemeal
 example=$root/examples/release
+catalog=${PIECEMEAL_E2E_CATALOG:-$example/piecemeal.yaml}
 ledger=$run/piecemeal/ledger.sqlite
 image=${PIECEMEAL_E2E_IMAGE:-docker.io/library/fedora:43}
 export XDG_CONFIG_HOME=$run/config XDG_STATE_HOME=$run/state
@@ -32,7 +33,7 @@ up() {
   [[ -z $(pids) ]] || { echo 'already running; use openshell.sh down' >&2; exit 1; }
   mkdir -p "$run/config/openshell/gateways/openshell/mtls"
   rm -rf "$run/piecemeal" "$run/pids" "$run/trace.jsonl"
-  "$piecemeal" serve --enforce --config "$example/piecemeal.yaml" --state "$run/piecemeal" \
+  "$piecemeal" serve --enforce --config "$catalog" --state "$run/piecemeal" \
     --trace "$run/trace.jsonl" > "$run/interceptor.out" 2> "$run/interceptor.log" < /dev/null &
   echo $! >> "$run/pids"
   for _ in $(seq 50); do

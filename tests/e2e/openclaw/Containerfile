@@ -1,0 +1,4 @@
+# What a worker's sandbox needs: the tools OpenClaw's OpenShell backend calls, and git and
+# curl for the demonstration.
+FROM docker.io/library/fedora:43
+RUN dnf -y install python3 git-core findutils coreutils && dnf clean all
