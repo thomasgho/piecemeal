@@ -66,15 +66,10 @@ pub enum Event {
     /// A provider profile was let through, to be imported or to replace the one there is.
     Profile {
         profile: String,
-        importing: bool,
         endpoints: Vec<Reached>,
     },
-    /// The gateway reported what became of an import.
-    ProfileReported {
-        profile: String,
-        imported: bool,
-        endpoints: Vec<Reached>,
-    },
+    /// The gateway reported the profile imported.
+    ProfileImported { profile: String },
     /// The creation of a provider of a type was let through.
     Provider { provider: String, kind: String },
     /// The gateway reported the provider created.
@@ -83,11 +78,11 @@ pub enum Event {
     /// refused here and with what it could not ask, so the ledger holds less than the
     /// fleet does.
     Unenforced,
-    /// An operator released a reviewed export for the sink the node serves releases for,
-    /// which was at a host and port.
+    /// An operator released a reviewed export for the sink the node serves releases for.
     Released {
-        host: String,
-        port: u16,
+        /// Where the sink was, and where releases for it were served from.
+        to: String,
+        served: String,
         export: String,
         digest: String,
         by: String,
@@ -191,19 +186,14 @@ impl fmt::Display for Record {
                     false => write!(formatter, ", with the provider {}", providers.join(", ")),
                 }
             }
-            Event::Profile {
-                profile, endpoints, ..
-            } => write!(
+            Event::Profile { profile, endpoints } => write!(
                 formatter,
                 "the provider profile {profile}: {}",
                 listed(endpoints)
             ),
-            Event::ProfileReported {
-                profile, imported, ..
-            } => write!(
+            Event::ProfileImported { profile } => write!(
                 formatter,
-                "the gateway's report that the provider profile {profile} was {}imported",
-                if *imported { "" } else { "not " }
+                "the gateway's report that the provider profile {profile} was imported"
             ),
             Event::Provider { provider, kind } => {
                 write!(formatter, "the provider {provider} of the type {kind}")
@@ -226,11 +216,11 @@ impl fmt::Display for Record {
                 digest,
                 by,
                 reason,
-                host,
-                port,
+                to,
+                ..
             } => write!(
                 formatter,
-                "the release of {export} ({digest}) to {host}:{port} by {by}: {reason}"
+                "the release of {export} ({digest}) to {to} by {by}: {reason}"
             ),
         }
     }

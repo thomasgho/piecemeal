@@ -1,4 +1,4 @@
-use super::{Outcome, Providers};
+use super::Providers;
 use crate::openshell::record::{Event, Reached};
 
 fn at(hosts: &[&str]) -> Vec<Reached> {
@@ -9,19 +9,16 @@ fn at(hosts: &[&str]) -> Vec<Reached> {
     hosts.iter().map(reached).collect()
 }
 
-fn asked(profile: &str, importing: bool, hosts: &[&str]) -> Event {
+fn asked(profile: &str, hosts: &[&str]) -> Event {
     Event::Profile {
         profile: profile.into(),
-        importing,
         endpoints: at(hosts),
     }
 }
 
-fn imported(profile: &str, hosts: &[&str]) -> Event {
-    Event::ProfileReported {
+fn imported(profile: &str) -> Event {
+    Event::ProfileImported {
         profile: profile.into(),
-        imported: true,
-        endpoints: at(hosts),
     }
 }
 
@@ -52,7 +49,7 @@ fn hosts(providers: &Providers, provider: &str) -> Vec<String> {
 /// an older one under the name.
 #[test]
 fn a_provider_reaches_what_its_profile_names_once_both_are_reported() {
-    let mut providers = of([asked("team/git", true, &["git.test"])]);
+    let mut providers = of([asked("team/git", &["git.test"])]);
     let missing = |found: Result<(), String>, what: &str| {
         let reason = found.unwrap_err();
         assert!(reason.contains(what), "{reason}");
@@ -60,7 +57,7 @@ fn a_provider_reaches_what_its_profile_names_once_both_are_reported() {
     let kind = providers.may_be("team/mine", "team/git");
     missing(kind, "profile git for the workspace team");
     missing(providers.may_be("team/mine", "git"), "for the platform");
-    providers.take(&imported("team/git", &["git.test"]));
+    providers.take(&imported("team/git"));
     assert_eq!(providers.may_be("team/mine", "team/git"), Ok(()));
 
     let reach = |providers: &Providers| providers.reach("team/mine").map(drop);
@@ -79,11 +76,11 @@ fn a_provider_reaches_what_its_profile_names_once_both_are_reported() {
 #[test]
 fn a_provider_counts_for_all_it_could_ever_reach() {
     let events = [
-        asked("team/git", true, &["a.test"]),
-        imported("team/git", &["a.test"]),
-        asked("team/git", false, &["b.test"]),
-        asked("git", true, &["c.test"]),
-        asked("other/git", true, &["d.test"]),
+        asked("team/git", &["a.test"]),
+        imported("team/git"),
+        asked("team/git", &["b.test"]),
+        asked("git", &["c.test"]),
+        asked("other/git", &["d.test"]),
     ];
     let providers = of(events.into_iter().chain(provider("team/mine", "team/git")));
     assert_eq!(
@@ -96,9 +93,9 @@ fn a_provider_counts_for_all_it_could_ever_reach() {
     assert_eq!(hosts(&providers, "team/mine").len(), 4);
     // One of the platform's own scope never means a workspace's.
     let events = [
-        asked("team/git", true, &["a.test"]),
-        asked("git", true, &["c.test"]),
-        imported("git", &["c.test"]),
+        asked("team/git", &["a.test"]),
+        asked("git", &["c.test"]),
+        imported("git"),
     ];
     let providers = of(events.into_iter().chain(provider("team/mine", "git")));
     assert_eq!(hosts(&providers, "team/mine"), ["c.test"]);
@@ -109,10 +106,10 @@ fn a_provider_counts_for_all_it_could_ever_reach() {
 #[test]
 fn a_profile_or_provider_in_use_is_not_widened() {
     let events = [
-        asked("team/git", true, &["a.test"]),
-        imported("team/git", &["a.test"]),
-        asked("team/other", true, &["o.test"]),
-        imported("team/other", &["o.test"]),
+        asked("team/git", &["a.test"]),
+        imported("team/git"),
+        asked("team/other", &["o.test"]),
+        imported("team/other"),
     ];
     let mut providers = of(events.into_iter().chain(provider("team/mine", "team/git")));
     let wider = at(&["a.test", "b.test"]);
@@ -123,7 +120,10 @@ fn a_profile_or_provider_in_use_is_not_widened() {
     assert!(providers.has("team/box", "team/mine") && !providers.has("team/box", "team/other"));
     for profile in ["team/git", "git"] {
         let reason = providers.may_reach(profile, &wider).unwrap_err();
-        assert!(reason.contains("has the provider team/mine"), "{reason}");
+        assert!(
+            reason.contains("has or had the provider team/mine"),
+            "{reason}"
+        );
     }
     assert_eq!(providers.may_reach("team/git", &at(&["a.test"])), Ok(()));
     assert_eq!(providers.may_reach("other/git", &wider), Ok(()));
@@ -136,66 +136,20 @@ fn a_profile_or_provider_in_use_is_not_widened() {
     assert_eq!(providers.may_be("team/mine", "team/other"), Ok(()));
 }
 
-/// The gateway reports an import without its workspace, so a report that could be about two
-/// is taken for neither.
+/// A report counts once, for a profile that was let through. An import that covers one of the
+/// platform's nobody saw could give way to it later.
 #[test]
-fn a_report_of_an_import_is_taken_only_for_the_one_it_must_be_about() {
-    let mut providers = of([
-        asked("a/git", true, &["x.test"]),
-        asked("b/git", true, &["y.test"]),
-        asked("c/git", false, &["z.test"]),
-    ]);
-    let told = |providers: &Providers, id: &str, outcome| {
-        let event = providers.reported(id, &outcome)?;
-        let Event::ProfileReported { profile, .. } = event else {
-            panic!("{event:?}");
-        };
-        Some(profile)
-    };
-    let found = |providers: &Providers, hosts: &[&str], covers| {
-        let endpoints = at(hosts);
-        told(providers, "git", Outcome::Imported { endpoints, covers })
-    };
-    assert_eq!(found(&providers, &["x.test"], false), Some("a/git".into()));
-    assert_eq!(found(&providers, &["y.test"], false), Some("b/git".into()));
-    // A replacement is not reported as an import, and neither is what nobody asked for.
-    assert_eq!(found(&providers, &["z.test"], false), None);
-    assert_eq!(told(&providers, "other", Outcome::Refused), None);
-    // Either of the two could have been refused.
-    assert_eq!(told(&providers, "git", Outcome::Refused), None);
+fn an_import_is_known_once_and_not_over_an_unknown_one() {
+    let mut providers = of([asked("a/git", &["x.test"])]);
+    assert!(providers.awaits_import("a/git", false) && !providers.awaits_import("b/git", false));
+    assert!(!providers.awaits_import("a/git", true));
+    providers.take(&asked("git", &[]));
+    assert!(!providers.awaits_import("a/git", true));
+    providers.take(&imported("git"));
+    assert!(providers.awaits_import("a/git", true));
+    providers.take(&imported("a/git"));
+    assert!(!providers.awaits_import("a/git", false) && !providers.awaits_import("git", false));
 
-    // Each report answers one import. The second under `a` is still awaited.
-    providers.take(&asked("a/git", true, &["x.test"]));
-    providers.take(&imported("a/git", &["x.test"]));
-    assert_eq!(found(&providers, &["x.test"], false), Some("a/git".into()));
-    providers.take(&asked("b/git", true, &["x.test"]));
-    assert_eq!(found(&providers, &["x.test"], false), None);
-    providers.take(&imported("a/git", &["x.test"]));
-    assert_eq!(found(&providers, &["x.test"], false), Some("b/git".into()));
-
-    // An import that covers a platform profile nobody saw could give way to it later.
-    assert_eq!(found(&providers, &["y.test"], true), None);
-    providers.take(&asked("git", true, &["p.test"]));
-    assert_eq!(found(&providers, &["y.test"], true), None);
-    providers.take(&imported("git", &["p.test"]));
-    assert_eq!(found(&providers, &["y.test"], true), Some("b/git".into()));
-}
-
-/// An import that is refused, as one sent twice is, is no longer awaited. It does not count
-/// as the one there is.
-#[test]
-fn an_import_that_was_refused_does_not_stand_in_the_way() {
-    let mut providers = of([asked("a/git", true, &["x.test"])]);
-    let refused = providers.reported("git", &Outcome::Refused).unwrap();
-    providers.take(&refused);
-    assert_eq!(providers.reported("git", &Outcome::Refused), None);
-    assert!(providers.may_be("a/mine", "a/git").is_err());
-
-    providers.take(&asked("b/git", true, &["x.test"]));
-    let outcome = Outcome::Imported {
-        endpoints: at(&["x.test"]),
-        covers: false,
-    };
-    let report = providers.reported("git", &outcome);
-    assert_eq!(report, Some(imported("b/git", &["x.test"])));
+    assert!(!providers.is_wider("a/git", &at(&["x.test"])) && !providers.is_wider("git", &[]));
+    assert!(providers.is_wider("a/git", &at(&["y.test"])) && providers.is_wider("b/git", &[]));
 }

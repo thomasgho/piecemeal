@@ -2,9 +2,9 @@
 
 use hyper_util::rt::TokioIo;
 use piecemeal::openshell::wire::{
-    DescribeRequest, InterceptorEvaluation, InterceptorManifest, InterceptorResult, POST_COMMIT,
-    PeerMetadata, Phase, PostCommitEvaluation, ProtocolVersion, SERVICE, VALIDATE,
-    ValidateEvaluation,
+    DescribeRequest, InterceptorEvaluation, InterceptorManifest, InterceptorResult, MODIFY,
+    ModifyOperationEvaluation, POST_COMMIT, PeerMetadata, Phase, PostCommitEvaluation,
+    ProtocolVersion, SERVICE, VALIDATE, ValidateEvaluation, value,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -116,6 +116,19 @@ impl Served {
             phase: Some(Phase::Validate(ValidateEvaluation {
                 proposed_operation: Some(structure(&operation)),
             })),
+        };
+        self.call("Evaluate", evaluation).unwrap()
+    }
+
+    /// Lets the interceptor change an operation before it is asked to decide on it.
+    fn modify(&self, method: &str, operation: Value) -> InterceptorResult {
+        let evaluation = InterceptorEvaluation {
+            service: "openshell.v1.OpenShell".into(),
+            method: method.into(),
+            phase: Some(Phase::ModifyOperation(ModifyOperationEvaluation {
+                proposed_operation: Some(structure(&operation)),
+            })),
+            ..Default::default()
         };
         self.call("Evaluate", evaluation).unwrap()
     }
@@ -254,10 +267,35 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
         (vec![VALIDATE], "fail_closed".into())
     );
     assert_eq!(
+        phases("ImportProviderProfiles"),
+        (vec![MODIFY, VALIDATE, POST_COMMIT], "fail_closed".into())
+    );
+    assert_eq!(
         phases("DeleteSandbox"),
         (vec![POST_COMMIT], "fail_open".into())
     );
     assert_eq!(manifest.bindings.len(), 11);
+
+    // An import is made to say which profile it is of, which its report does not.
+    let import = json!({"workspaceScope": {"workspace": "team"},
+        "profiles": [{"profile": {"id": "git", "annotations": {"own": "1"}}}]});
+    let refused = served.evaluate("ImportProviderProfiles", "user", import.clone());
+    assert!(
+        !refused.allowed && refused.reason.contains("is not labelled"),
+        "{refused:?}"
+    );
+    let modified = served.modify("ImportProviderProfiles", import.clone());
+    let [patch] = modified.patches.as_slice() else {
+        panic!("{modified:?}");
+    };
+    assert_eq!(
+        (patch.op.as_str(), patch.path.as_str()),
+        ("add", "/profiles/0/profile/annotations")
+    );
+    let labelled = json!({"own": "1", "piecemeal/profile": "team/git"});
+    assert_eq!(patch.value, Some(value(&labelled)));
+    let nothing = served.modify("ImportProviderProfiles", json!({"profiles": 1.0}));
+    assert!(nothing.allowed && nothing.patches.is_empty());
     let extension = manifest.extension.unwrap();
     assert_eq!(extension.protocol_version.unwrap().major, 1);
     assert_eq!(

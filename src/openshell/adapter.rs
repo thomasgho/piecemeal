@@ -5,6 +5,7 @@ use super::record::{Event, Reached, Record};
 use super::request::{self, Committed, Proposal};
 use super::{Failure, Policy, edges, unlisted};
 use crate::admission::{Gate, Grant, Ruling};
+use crate::catalog::Catalog;
 use crate::error::{self, Result};
 use crate::ledger::History;
 use crate::plan::Presence;
@@ -139,10 +140,7 @@ impl Adapter {
         };
         let (sandbox, creating, policy) = match request::read(method, operation) {
             Ok(Proposal::Unaffected) => return Ok(Ruling::Unaffected),
-            Ok(Proposal::Profiles {
-                importing,
-                profiles,
-            }) => return self.profiles(importing, profiles),
+            Ok(Proposal::Profiles(profiles)) => return self.profiles(profiles),
             Ok(Proposal::Provider { provider, kind }) => return self.provider(provider, kind),
             Ok(Proposal::Grant {
                 sandbox,
@@ -158,7 +156,7 @@ impl Adapter {
         }
         let names = self.names()?;
         let subject = names.node(&sandbox);
-        let policy = match provided(&names, policy) {
+        let policy = match provided(self.gate.catalog(), &names, &subject, policy) {
             Ok(policy) => policy,
             Err(reason) => return Ok(Ruling::Unresolved(reason)),
         };
@@ -201,14 +199,14 @@ impl Adapter {
             return None;
         };
         let names = self.names().ok()?;
-        let policy = provided(&names, policy).ok()?;
         let node = names.node(&sandbox);
+        let policy = provided(self.gate.catalog(), &names, &node, policy).ok()?;
         Some((node, unlisted(self.gate.catalog(), &policy)))
     }
 
     /// Takes in what provider profiles would reach. No sandbox has a provider that would
     /// bring it more by this, so there is nothing to decide yet.
-    fn profiles(&self, importing: bool, profiles: Vec<(String, Vec<Reached>)>) -> Result<Ruling> {
+    fn profiles(&self, profiles: Vec<(String, Vec<Reached>)>) -> Result<Ruling> {
         let names = self.names()?;
         let known = &names.providers;
         let refused = |(name, endpoints): &(String, Vec<Reached>)| {
@@ -218,14 +216,10 @@ impl Adapter {
         if let Some(reason) = profiles.iter().find_map(refused) {
             return Ok(Ruling::Unresolved(reason));
         }
-        let notes = profiles.into_iter().map(|(profile, endpoints)| {
-            let event = Event::Profile {
-                profile,
-                importing,
-                endpoints,
-            };
-            self.note(event)
-        });
+        let notes = profiles
+            .into_iter()
+            .filter(|(name, endpoints)| known.is_wider(name, endpoints))
+            .map(|(profile, endpoints)| self.note(Event::Profile { profile, endpoints }));
         let revisions: Vec<usize> = notes.collect::<Result<_>>()?;
         Ok(match revisions.last() {
             Some(revision) => Ruling::Approved {
@@ -294,10 +288,10 @@ impl Adapter {
                     None
                 }
             }
-            Committed::Imports(outcomes) => {
-                for (id, outcome) in &outcomes {
-                    if let Some(event) = names.providers.reported(id, outcome) {
-                        self.note(event)?;
+            Committed::Imported(profiles) => {
+                for (profile, covers) in profiles {
+                    if names.providers.awaits_import(&profile, covers) {
+                        self.note(Event::ProfileImported { profile })?;
                     }
                 }
                 None
@@ -314,12 +308,24 @@ impl Adapter {
 }
 
 /// A policy with what the sandbox's providers add to it.
-fn provided(names: &Names, mut policy: Policy) -> std::result::Result<Policy, String> {
+fn provided(
+    catalog: &Catalog,
+    names: &Names,
+    node: &str,
+    mut policy: Policy,
+) -> std::result::Result<Policy, String> {
     for provider in &policy.providers {
         let reached = names.providers.reach(provider)?;
-        policy
-            .endpoints
-            .extend(reached.iter().map(Reached::endpoint));
+        let added = Policy::of(reached.iter().map(Reached::endpoint).collect());
+        // Said here, where it is known that it is not the policy that names the endpoint.
+        if let Err(Failure::Unresolved(reason) | Failure::Invalid(reason)) =
+            edges(catalog, node, &added)
+        {
+            return Err(format!(
+                "its provider {provider} may add what its profile was once allowed: {reason}"
+            ));
+        }
+        policy.endpoints.extend(added.endpoints);
     }
     Ok(policy)
 }

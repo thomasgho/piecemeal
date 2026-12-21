@@ -20,7 +20,7 @@ pub struct Release {
 }
 
 /// The releases a history holds, as they were recorded.
-pub(super) fn releases(history: &History) -> impl Iterator<Item = Record> {
+fn releases(history: &History) -> impl Iterator<Item = Record> {
     let approved = |entry: &&Entry| matches!(entry.decision, Decision::Approve(_));
     let bases = (history.entries.iter())
         .filter(approved)
@@ -54,9 +54,11 @@ pub fn release(gate: &Gate, release: &Release) -> Result<Option<usize>> {
         ));
     };
     let node = served.node;
-    let (host, port) = (gate.catalog().place(&release.sink))
-        .cloned()
-        .ok_or_else(|| Error::invalid(format!("{} is not a sink", release.sink)))?;
+    let place = |node: &str| {
+        let place = gate.catalog().place(node);
+        place.ok_or_else(|| Error::invalid(format!("{node} is not in the catalog")))
+    };
+    let (to, from) = (place(&release.sink)?, place(&node)?);
     if release.reason.trim().is_empty() || release.reason.contains(char::is_control) {
         return error::invalid("a release needs a reason, in one line of text");
     }
@@ -68,8 +70,8 @@ pub fn release(gate: &Gate, release: &Release) -> Result<Option<usize>> {
             digest: release.digest.clone(),
             by: release.by.clone(),
             reason: release.reason.clone(),
-            host,
-            port,
+            to,
+            served: from,
         },
     };
     let told = |history: &History| released_before(history, &record.node, release);

@@ -9,7 +9,6 @@
 //! whatever was there before the interceptor is gone by then.
 
 use super::record::{Event, Reached, places};
-use super::request::Outcome;
 use std::collections::{BTreeSet, HashMap, HashSet};
 
 type Place = (String, u16);
@@ -17,8 +16,6 @@ type Place = (String, u16);
 #[derive(Debug, Default)]
 struct Profile {
     endpoints: BTreeSet<Place>,
-    /// What each import that was let through and not reported yet would bring.
-    awaited: Vec<Vec<Reached>>,
     imported: bool,
 }
 
@@ -48,27 +45,12 @@ fn meant(kind: &str) -> impl Iterator<Item = &str> {
 impl Providers {
     pub fn take(&mut self, event: &Event) {
         match event {
-            Event::Profile {
-                profile,
-                importing,
-                endpoints,
-            } => {
+            Event::Profile { profile, endpoints } => {
                 let known = self.profiles.entry(profile.clone()).or_default();
                 known.endpoints.extend(places(endpoints));
-                if *importing {
-                    known.awaited.push(endpoints.clone());
-                }
             }
-            Event::ProfileReported {
-                profile,
-                imported,
-                endpoints,
-            } => {
-                let known = self.profiles.entry(profile.clone()).or_default();
-                known.imported |= imported;
-                if let Some(index) = known.awaited.iter().position(|one| one == endpoints) {
-                    known.awaited.swap_remove(index);
-                }
+            Event::ProfileImported { profile } => {
+                self.profiles.entry(profile.clone()).or_default().imported = true;
             }
             Event::Provider { provider, kind } => {
                 let known = self.providers.entry(provider.clone()).or_default();
@@ -137,8 +119,8 @@ impl Providers {
         };
         match self.holders.keys().find(of_type) {
             Some(provider) => Err(format!(
-                "this would add {host}:{port} to every sandbox that has the provider {provider}. \
-                 Import the profile under another id and create a provider of that type"
+                "a sandbox has or had the provider {provider}, and this would add {host}:{port} to \
+                 what it reaches. Import the profile under another id and create a provider of that type"
             )),
             None => Ok(()),
         }
@@ -171,36 +153,18 @@ impl Providers {
             .is_some_and(|known| !known.created)
     }
 
-    /// What the report of an import tells: which was answered, and whether it was made.
-    ///
-    /// The gateway reports the id, with what the profile holds if it was imported, and not
-    /// for which workspace. So it must be the only one awaited that the report fits. If
-    /// the import covers a profile of the platform, that one must be known as well.
-    pub fn reported(&self, id: &str, outcome: &Outcome) -> Option<Event> {
-        let of_id = self
-            .profiles
-            .iter()
-            .filter(|(name, _)| meant(name).last() == Some(id));
-        let awaited =
-            of_id.flat_map(|(name, known)| known.awaited.iter().map(move |one| (name, one)));
-        let fits = |(_, one): &(&String, &Vec<Reached>)| match outcome {
-            Outcome::Imported { endpoints, .. } => *one == endpoints,
-            Outcome::Refused => true,
-        };
-        let mut fitting: Vec<_> = awaited.filter(fits).collect();
-        fitting.dedup();
-        let [(profile, endpoints)] = fitting[..] else {
-            return None;
-        };
-        let platform = || self.profiles.get(id).is_some_and(|known| known.imported);
-        match outcome {
-            Outcome::Imported { covers: true, .. } if !platform() => None,
-            _ => Some(Event::ProfileReported {
-                profile: profile.clone(),
-                imported: *outcome != Outcome::Refused,
-                endpoints: endpoints.clone(),
-            }),
-        }
+    /// Whether allowing a profile these endpoints tells something.
+    pub fn is_wider(&self, profile: &str, endpoints: &[Reached]) -> bool {
+        let known = self.profiles.get(profile);
+        known.is_none_or(|known| places(endpoints).any(|place| !known.endpoints.contains(&place)))
+    }
+
+    /// Whether the report of an import tells something. If the import covers a profile of the
+    /// platform, that one must be known as well: a provider can fall back on it.
+    pub fn awaits_import(&self, profile: &str, covers: bool) -> bool {
+        let imported = |name: &str| self.profiles.get(name).map(|known| known.imported);
+        let platform = meant(profile).last().and_then(imported);
+        imported(profile) == Some(false) && (!covers || platform == Some(true))
     }
 }
 
@@ -215,8 +179,8 @@ fn unknown_profile(kind: &str) -> String {
     };
     format!(
         "the gateway has not reported importing the provider profile {id} {place} through this \
-         interceptor, so what it adds is not known. Import it, under another id if it is there \
-         already{or}"
+         interceptor, or it covers one of the platform's that was not, so what it adds is not \
+         known. Import it, under another id if it is there already{or}"
     )
 }
 

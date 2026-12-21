@@ -1,12 +1,12 @@
 //! The service an OpenShell gateway asks before it commits an operation.
 
-use super::routes;
 use super::wire::{
     DescribeRequest, InterceptorBinding, InterceptorEvaluation, InterceptorManifest,
-    InterceptorResult, InterceptorSelector, POST_COMMIT, PeerMetadata, Phase, ProtocolVersion,
-    SERVICE, VALIDATE, json,
+    InterceptorResult, InterceptorSelector, JsonPatch, MODIFY, POST_COMMIT, PeerMetadata, Phase,
+    ProtocolVersion, SERVICE, VALIDATE, json, value,
 };
 use super::{Adapter, Mode};
+use super::{request, routes};
 use crate::admission::Ruling;
 use crate::catalog::PUBLIC;
 use crate::error;
@@ -26,6 +26,8 @@ use tonic::server::{NamedService, UnaryService};
 /// The service whose operations are decided.
 const DECIDED: &str = "openshell.v1.OpenShell";
 const CONTRACT: &str = "openshell.gateway-interceptor.contract";
+/// How many profiles one import may bring: each is labelled by a patch.
+const MAX_PATCHES: usize = 256;
 const UNSAFE_FLOW: &str = "PM001";
 const UNRESOLVED: &str = "PM002";
 
@@ -135,6 +137,7 @@ impl Interceptor {
             }
         }
         let binding = |route: &&str| {
+            let labelled = (*route == routes::LABELLED).then_some(MODIFY);
             let asked = bound.contains(route).then_some(VALIDATE);
             let told = routes::OBSERVED.contains(route).then_some(POST_COMMIT);
             InterceptorBinding {
@@ -142,7 +145,7 @@ impl Interceptor {
                 selector: Some(InterceptorSelector {
                     rpc: route.to_string(),
                 }),
-                phases: asked.into_iter().chain(told).collect(),
+                phases: labelled.into_iter().chain(asked).chain(told).collect(),
                 // An observation alone cannot refuse what is already committed.
                 failure_policy: match asked {
                     Some(_) => failure_policy.clone(),
@@ -178,10 +181,16 @@ impl Interceptor {
             }
             // A report of something else changes nothing here.
             Some(Phase::PostCommit(_)) => return Ok(self.answer("not-asked", None, None)),
+            Some(Phase::ModifyOperation(asked))
+                if routes::LABELLED == format!("{service}/{method}") =>
+            {
+                let operation = asked.proposed_operation.clone().unwrap_or_default();
+                return Ok(self.labelled(&json(&operation)));
+            }
             // No other phase is bound. A gateway that asks in one all the same is not
             // answered while enforcing, so that its failure policy applies.
             _ if self.adapter.mode() == Mode::Enforcing => {
-                return error::invalid("only the validate and post_commit phases are answered");
+                return error::invalid("this phase of the operation is not answered");
             }
             _ => return Ok(self.answer("not-asked", None, None)),
         };
@@ -241,6 +250,20 @@ impl Interceptor {
         })
     }
 
+    /// Has an import name the profiles it is of. The gateway reports it back.
+    fn labelled(&self, operation: &serde_json::Value) -> InterceptorResult {
+        let labels = request::labels(operation).unwrap_or_default();
+        let patch = |(index, annotations): (usize, serde_json::Value)| JsonPatch {
+            op: "add".into(),
+            path: format!("/profiles/{index}/profile/annotations"),
+            value: Some(value(&annotations)),
+        };
+        InterceptorResult {
+            patches: labels.into_iter().enumerate().map(patch).collect(),
+            ..self.answer("labelled", None, None)
+        }
+    }
+
     fn answer(
         &self,
         decision: &str,
@@ -271,6 +294,7 @@ impl Interceptor {
             } else {
                 status_code.to_string()
             },
+            patches: Vec::new(),
             log_annotations,
         }
     }
@@ -388,22 +412,26 @@ pub fn registration(socket: &Path, mode: Mode) -> String {
              grpc_endpoint = \"unix://{}\"\n\
              failure_policy = \"{failure_policy}\"\n\
              binding_policy = \"allowlist\"\n\
+             max_patches = {MAX_PATCHES}\n\
              timeout = \"2s\"\n",
             socket.display()
         )
     };
-    let binding = |route: &str, phase: &str| {
+    let binding = |route: &str, phases: &str| {
         format!(
             "\n[[openshell.gateway.interceptors.bindings]]\n\
              rpc = \"{route}\"\n\
-             phases = [\"{phase}\"]\n"
+             phases = [{phases}]\n"
         )
     };
     let asked: String = routes::bound()
-        .map(|route| binding(route, "validate"))
+        .map(|route| match route == routes::LABELLED {
+            true => binding(route, "\"modify_operation\", \"validate\""),
+            false => binding(route, "\"validate\""),
+        })
         .collect();
     let told: String = routes::OBSERVED
-        .map(|route| binding(route, "post_commit"))
+        .map(|route| binding(route, "\"post_commit\""))
         .concat();
     let asking = service("piecemeal", mode.failure_policy());
     let observing = service("piecemeal-observer", "fail_open");

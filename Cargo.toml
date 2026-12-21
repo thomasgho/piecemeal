@@ -58,3 +58,8 @@ required-features = ["openshell"]
 name = "fleet"
 test = false
 required-features = ["openshell"]
+
+[[test]]
+name = "providers"
+test = false
+required-features = ["openshell"]

@@ -512,7 +512,7 @@ fn load(connection: &Connection) -> Result<Option<History>> {
 }
 
 /// Reads the entries a ledger holds after those of a history. Each must chain to the one
-/// before, so nothing the history holds was changed either.
+/// before, by the head the history has. What the file holds before that is not read again.
 fn extend(connection: &Connection, history: &mut History) -> Result<()> {
     let mut statement = connection
         .prepare(

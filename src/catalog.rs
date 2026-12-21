@@ -328,11 +328,11 @@ impl Catalog {
         nodes
     }
 
-    /// Where a sink is.
-    pub fn place(&self, sink: &str) -> Option<&(String, u16)> {
+    /// The host and port of a node the catalog names.
+    pub fn place(&self, node: &str) -> Option<String> {
         let mut places = self.places.iter();
-        let found = places.find(|(_, class)| matches!(class, Class::Sink(name) if name == sink));
-        found.map(|(place, _)| place)
+        let ((host, port), _) = places.find(|(_, class)| class.name() == Some(node))?;
+        Some(format!("{host}:{port}"))
     }
 
     /// The named sinks. `PUBLIC` is a sink besides.

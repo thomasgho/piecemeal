@@ -1,5 +1,5 @@
 use super::super::Failure;
-use super::{Committed, Outcome, Proposal, committed, read};
+use super::{Committed, LABEL, Proposal, committed, labels, read};
 use serde_json::{Value, json};
 
 /// Evaluations a v0.1.12 gateway sent, as its interceptor logged them.
@@ -383,19 +383,42 @@ fn a_provider_s_type_and_its_profile_are_read_by_workspace_or_platform() {
         let mut operation = json!({"profiles": [item.clone()]});
         let fields = fields.as_object().unwrap().clone();
         operation.as_object_mut().unwrap().extend(fields);
+        for (index, annotations) in labels(&operation).unwrap_or_default().iter().enumerate() {
+            operation["profiles"][index]["profile"]["annotations"] = annotations.clone();
+        }
         read("ImportProviderProfiles", &operation)
     };
-    let expected = |name: &str, importing| Proposal::Profiles {
-        importing,
-        profiles: vec![(name.to_string(), vec![reached("api.github.test")])],
-    };
-    assert_eq!(import(json!({})), Ok(expected("github", true)));
+    let expected =
+        |name: &str| Proposal::Profiles(vec![(name.into(), vec![reached("api.github.test")])]);
+    assert_eq!(import(json!({})), Ok(expected("github")));
     let scoped = import(json!({"workspaceScope": team}));
-    assert_eq!(scoped, Ok(expected("team/github", true)));
+    assert_eq!(scoped, Ok(expected("team/github")));
     let replaced = json!({"workspaceScope": team, "id": "github", "profile": item,
         "expectedResourceVersion": "3"});
     let replaced = read("UpdateProviderProfiles", &replaced);
-    assert_eq!(replaced, Ok(expected("team/github", false)));
+    assert_eq!(replaced, Ok(expected("team/github")));
+
+    // The gateway does not report the workspace, so an import has to say it, and says no other.
+    for label in [
+        json!({}),
+        json!({LABEL: "github"}),
+        json!({LABEL: "other/github"}),
+    ] {
+        let item = json!({"profile": github(json!({"annotations": label}))});
+        let operation = json!({"profiles": [item], "workspaceScope": team});
+        let found = reason(read("ImportProviderProfiles", &operation));
+        assert!(
+            found.contains("import of team/github is not labelled"),
+            "{found}"
+        );
+        let expected = json!([{LABEL: "team/github"}]);
+        assert_eq!(json!(labels(&operation).unwrap()), expected);
+    }
+    let kept = json!({"profiles": [{"profile": github(json!({"annotations": {"own": "1"}}))}]});
+    assert_eq!(
+        json!(labels(&kept).unwrap()),
+        json!([{"own": "1", LABEL: "github"}])
+    );
 
     let provider = |fields: Value| {
         let mut provider = json!({"metadata": {"name": "Mine_1"}, "type": "GitHub"});
@@ -464,30 +487,21 @@ fn a_provider_s_type_and_its_profile_are_read_by_workspace_or_platform() {
 }
 
 #[test]
-fn what_became_of_an_import_is_read_from_its_response() {
-    let covered = json!([{"field": "id", "severity": "warning", "profileId": "github"}]);
-    let imported = |covers| {
-        let endpoints = vec![reached("api.github.test")];
-        let outcome = Outcome::Imported { endpoints, covers };
-        Committed::Imports(vec![("github".into(), outcome)])
-    };
+fn an_import_is_known_by_its_label_when_it_is_reported() {
+    let labelled = github(json!({"annotations": {LABEL: "team/github"}}));
     let response = |fields: Value| {
-        let mut response = json!({"imported": true, "profiles": [github(json!({}))]});
+        let mut response = json!({"imported": true, "profiles": [labelled]});
         let fields = fields.as_object().unwrap().clone();
         response.as_object_mut().unwrap().extend(fields);
         committed("ImportProviderProfiles", &response)
     };
+    let imported = |covers| Committed::Imported(vec![("team/github".into(), covers)]);
     assert_eq!(response(json!({})), imported(false));
-    assert_eq!(response(json!({"diagnostics": covered})), imported(true));
-
-    let refused = json!({"diagnostics": [
-        {"field": "id", "severity": "error", "profileId": "github"},
-        {"field": "endpoints", "severity": "error", "profileId": "github"},
-    ]});
-    assert_eq!(
-        committed("ImportProviderProfiles", &refused),
-        Committed::Imports(vec![("github".into(), Outcome::Refused)])
-    );
+    let noted = json!([{"field": "id", "severity": "warning", "profileId": "github"}]);
+    assert_eq!(response(json!({"diagnostics": noted})), imported(true));
+    let unlabelled = response(json!({"profiles": [github(json!({}))]}));
+    assert_eq!(unlabelled, Committed::Imported(vec![]));
+    assert_eq!(response(json!({"imported": false})), Committed::Other);
 
     let created = json!({"provider": {"metadata": {"name": "mine", "workspace": "team"}}});
     let provider = "team/mine".into();

@@ -8,6 +8,8 @@ use prost_types::value::Kind;
 use std::collections::BTreeMap;
 
 pub const SERVICE: &str = "openshell.gateway_interceptor.v1.GatewayInterceptor";
+/// `GATEWAY_INTERCEPTOR_PHASE_MODIFY_OPERATION`.
+pub const MODIFY: i32 = 2;
 /// `GATEWAY_INTERCEPTOR_PHASE_VALIDATE`.
 pub const VALIDATE: i32 = 3;
 /// `GATEWAY_INTERCEPTOR_PHASE_POST_COMMIT`.
@@ -93,8 +95,20 @@ pub struct InterceptorResult {
     pub reason: String,
     #[prost(string, tag = "3")]
     pub status_code: String,
+    #[prost(message, repeated, tag = "4")]
+    pub patches: Vec<JsonPatch>,
     #[prost(btree_map = "string, string", tag = "5")]
     pub log_annotations: BTreeMap<String, String>,
+}
+
+#[derive(Clone, PartialEq, prost::Message)]
+pub struct JsonPatch {
+    #[prost(string, tag = "1")]
+    pub op: String,
+    #[prost(string, tag = "2")]
+    pub path: String,
+    #[prost(message, optional, tag = "3")]
+    pub value: Option<prost_types::Value>,
 }
 
 #[derive(Clone, PartialEq, prost::Message)]
@@ -148,6 +162,27 @@ pub fn json(operation: &prost_types::Struct) -> serde_json::Value {
             .map(|(name, field)| (name.clone(), value(field)))
             .collect(),
     )
+}
+
+/// A JSON value as protobuf carries one.
+pub fn value(json: &serde_json::Value) -> prost_types::Value {
+    use serde_json::Value as Json;
+    let kind = match json {
+        Json::Null => Kind::NullValue(0),
+        Json::Bool(flag) => Kind::BoolValue(*flag),
+        Json::Number(number) => Kind::NumberValue(number.as_f64().unwrap_or_default()),
+        Json::String(text) => Kind::StringValue(text.clone()),
+        Json::Array(items) => Kind::ListValue(prost_types::ListValue {
+            values: items.iter().map(value).collect(),
+        }),
+        Json::Object(fields) => Kind::StructValue(prost_types::Struct {
+            fields: fields
+                .iter()
+                .map(|(name, field)| (name.clone(), value(field)))
+                .collect(),
+        }),
+    };
+    prost_types::Value { kind: Some(kind) }
 }
 
 #[cfg(test)]
@@ -228,6 +263,10 @@ mod tests {
             assert_eq!(pinned.get(&field), Some(&number), "{field}");
         }
         let phase = |name: &str| pinned[&format!("GatewayInterceptorPhase.{name}")] as i32;
+        assert_eq!(
+            phase("GATEWAY_INTERCEPTOR_PHASE_MODIFY_OPERATION"),
+            super::MODIFY
+        );
         assert_eq!(phase("GATEWAY_INTERCEPTOR_PHASE_VALIDATE"), super::VALIDATE);
         assert_eq!(
             phase("GATEWAY_INTERCEPTOR_PHASE_POST_COMMIT"),

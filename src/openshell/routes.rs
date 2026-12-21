@@ -1,6 +1,6 @@
 //! Every operation an OpenShell v0.1.12 gateway lets an interceptor see, and what this
-//! adapter makes of it. What is pinned from upstream is in `integrations/openshell`. A route upstream adds is in none of these lists, which a test
-//! against upstream's own list catches.
+//! adapter makes of it. What is pinned from upstream is in `integrations/openshell`. A route
+//! upstream adds is in none of these lists, which a test against upstream's own catches.
 
 /// What an operation can do to what a sandbox reaches, as far as this adapter reads it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +95,9 @@ pub const OBSERVED: [&str; 4] = [
     "openshell.v1.OpenShell/CreateProvider",
     "openshell.v1.OpenShell/DeleteSandbox",
 ];
+
+/// The operation that is given a label, by which the gateway's report of it is known.
+pub const LABELLED: &str = "openshell.v1.OpenShell/ImportProviderProfiles";
 
 /// The operations the gateway must ask about: those decided and those never approved.
 pub fn bound() -> impl Iterator<Item = &'static str> {

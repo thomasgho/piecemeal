@@ -6,7 +6,6 @@
 
 use super::adapter::retire;
 use super::record::{Event, Record};
-use super::release::releases;
 use super::{Failure, edges};
 use crate::admission::{Gate, Grant, Ruling};
 use crate::catalog::Catalog;
@@ -14,43 +13,23 @@ use crate::error::{self, Result};
 use crate::kernel::{Decision, Kernel};
 use crate::ledger::{Entry, History};
 use crate::plan::Presence;
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
 /// Why a release does not stand under a catalog, if it does not. It was made for the place
-/// its sink was, and the name alone does not say that this is still meant.
-fn unserved(catalog: &Catalog, node: &str, host: &str, port: u16) -> Option<String> {
-    let released = catalog.released();
-    let Some(served) = released.iter().find(|released| released.node == node) else {
-        return Some(format!("{node} is not where it serves releases"));
-    };
-    let place = catalog.place(&served.sink);
-    if place.is_some_and(|(at, on)| (at.as_str(), *on) == (host, port)) {
-        return None;
-    }
-    let now = place.map_or_else(String::new, |(host, port)| format!("{host}:{port}"));
-    Some(format!(
-        "it released an export for {host}:{port}, and {} is now {now}. Give the new place \
-         another name",
-        served.sink
-    ))
-}
-
-/// Who still reads what was released and would no longer be held to its sink. A sandbox
-/// keeps what it read, wherever the releases are served from now on.
-fn let_go(history: &History, after: &Gate) -> Result<Option<[String; 2]>> {
-    let nodes: BTreeSet<String> = releases(history).map(|record| record.node).collect();
-    let read = nodes.iter().flat_map(|node| {
-        let edges = history.grants(node).into_iter();
-        edges.filter(move |[from, _]| from == node)
-    });
-    let read: Vec<[String; 2]> = read.collect();
-    let gone = after.history(|after| {
-        let held = |edge: &&[String; 2]| after.grants(&edge[0]).contains(*edge);
-        read.iter().find(|edge| !held(edge)).cloned()
-    })?;
-    Ok(gone.unwrap_or_else(|| read.first().cloned()))
+/// its sink was. Its bytes may still be served where they were, and whoever reads them there
+/// must be held to the sink.
+fn unserved(catalog: &Catalog, node: &str, to: &str, served: &str) -> Option<String> {
+    let sink = catalog.released().into_iter().find(|one| one.node == node);
+    let now = |node: &str| catalog.place(node).unwrap_or_else(|| "gone".to_string());
+    let sink = sink.map_or_else(|| "gone".to_string(), |released| now(&released.sink));
+    let origin = now(node);
+    (sink != to || origin != served).then(|| {
+        format!(
+            "it released an export for {to}, served from {served}, and the catalog now has them \
+             at {sink} and {origin}. Keep both as they were, and name a new place as another sink"
+        )
+    })
 }
 
 /// Decides one approved entry again, at the gate of the new ledger.
@@ -67,8 +46,8 @@ fn again(gate: &Gate, revision: usize, entry: &Entry) -> Result<()> {
     };
     match &record.event {
         Event::Granted { .. } => {}
-        Event::Released { host, port, .. } => {
-            return match unserved(gate.catalog(), &record.node, host, *port) {
+        Event::Released { to, served, .. } => {
+            return match unserved(gate.catalog(), &record.node, to, served) {
                 Some(reason) => unresolved(reason),
                 None => gate.note(&record.node, record.basis()).map(drop),
             };
@@ -140,14 +119,7 @@ pub fn rebase(kernel: Kernel, history: &History, catalog: Catalog, out: &Path) -
             again(&gate, index + 1, entry)?;
             decided += 1;
         }
-        match let_go(history, &gate)? {
-            None => Ok(decided),
-            Some([node, sandbox]) => error::invalid(format!(
-                "{sandbox} read what was released from {node}, and under this catalog it would \
-                 no longer be held to its sink. Keep where releases are served, or delete the \
-                 sandbox first"
-            )),
-        }
+        Ok(decided)
     };
     decide().inspect_err(|_| _ = fs::remove_file(out))
 }

@@ -3,6 +3,7 @@ name = "piecemeal"
 grpc_endpoint = "unix:///var/lib/piecemeal/interceptor.sock"
 failure_policy = "fail_closed"
 binding_policy = "allowlist"
+max_patches = 256
 timeout = "2s"
 
 [[openshell.gateway.interceptors.bindings]]
@@ -39,7 +40,7 @@ phases = ["validate"]
 
 [[openshell.gateway.interceptors.bindings]]
 rpc = "openshell.v1.OpenShell/ImportProviderProfiles"
-phases = ["validate"]
+phases = ["modify_operation", "validate"]
 
 [[openshell.gateway.interceptors.bindings]]
 rpc = "openshell.v1.OpenShell/UpdateProviderProfiles"
@@ -50,6 +51,7 @@ name = "piecemeal-observer"
 grpc_endpoint = "unix:///var/lib/piecemeal/interceptor.sock"
 failure_policy = "fail_open"
 binding_policy = "allowlist"
+max_patches = 256
 timeout = "2s"
 
 [[openshell.gateway.interceptors.bindings]]

@@ -5,7 +5,6 @@
 use super::record::Reached;
 use super::{Endpoint, Failure, Policy};
 use serde_json::{Map, Value};
-use std::collections::BTreeSet;
 
 /// What an operation asks for, as far as it bears on what a sandbox can reach.
 #[derive(Debug, PartialEq, Eq)]
@@ -19,10 +18,7 @@ pub enum Proposal {
     },
     /// Provider profiles to import, or one to replace: the name of each and where its
     /// endpoints lead.
-    Profiles {
-        importing: bool,
-        profiles: Vec<(String, Vec<Reached>)>,
-    },
+    Profiles(Vec<(String, Vec<Reached>)>),
     /// A provider to create, and the profile its type names.
     Provider { provider: String, kind: String },
     /// Nothing that widens what any sandbox can reach.
@@ -152,6 +148,8 @@ const PROFILE_CREDENTIAL: [&str; 10] = [
     "pathTemplate",
     "stablePlaceholder",
 ];
+/// The annotation an import is given to say which profile it is of.
+const LABEL: &str = "piecemeal/profile";
 const PROVIDER: [&str; 6] = [
     "metadata",
     "type",
@@ -337,23 +335,29 @@ fn profile(value: &Value) -> Result<(&str, Vec<Reached>), Failure> {
 
 fn import(value: &Value) -> Result<Proposal, Failure> {
     let operation = fields(value, "ImportProviderProfiles", &IMPORT)?;
-    profiles(
-        operation,
-        list(operation, "profiles", "the operation")?,
-        true,
-    )
+    let items = list(operation, "profiles", "the operation")?;
+    let profiles = profiles(operation, items)?;
+    // The gateway reports an import by its label, and one without it would never be known.
+    for ((name, _), item) in profiles.iter().zip(items) {
+        if item["profile"]["annotations"][LABEL] != name.as_str() {
+            return unresolved(format!(
+                "the import of {name} is not labelled. The gateway has to ask this interceptor \
+                 in the modify_operation phase too, as the registration it prints says"
+            ));
+        }
+    }
+    Ok(Proposal::Profiles(profiles))
 }
 
 fn replace(value: &Value) -> Result<Proposal, Failure> {
     let operation = fields(value, "UpdateProviderProfiles", &REPLACE)?;
-    profiles(operation, operation.get("profile"), false)
+    profiles(operation, operation.get("profile")).map(Proposal::Profiles)
 }
 
 fn profiles<'a>(
     operation: &Fields,
     items: impl IntoIterator<Item = &'a Value>,
-    importing: bool,
-) -> Result<Proposal, Failure> {
+) -> Result<Vec<(String, Vec<Reached>)>, Failure> {
     // No workspace means the platform.
     let workspace = match set(operation, "workspaceScope") {
         Some(_) => workspace(operation)?,
@@ -364,10 +368,22 @@ fn profiles<'a>(
         let (id, endpoints) = profile(item.get("profile").unwrap_or(&Value::Null))?;
         Ok((profile_name(workspace, id)?, endpoints))
     };
-    Ok(Proposal::Profiles {
-        importing,
-        profiles: items.into_iter().map(read).collect::<Result<_, _>>()?,
-    })
+    items.into_iter().map(read).collect()
+}
+
+/// The annotations each profile of an import is to have, with its name for a label. The
+/// gateway keeps them and reports them, and does not report the workspace otherwise. None
+/// for an import that cannot be read, which is refused when it is decided.
+pub fn labels(operation: &Value) -> Option<Vec<Value>> {
+    let items = operation["profiles"].as_array()?;
+    let named = profiles(operation.as_object()?, items).ok()?;
+    let labelled = named.into_iter().zip(items).map(|((name, _), item)| {
+        let given = item["profile"]["annotations"].as_object();
+        let mut annotations = given.cloned().unwrap_or_default();
+        annotations.insert(LABEL.to_string(), name.into());
+        Value::Object(annotations)
+    });
+    Some(labelled.collect())
 }
 
 fn create_provider(value: &Value) -> Result<Proposal, Failure> {
@@ -494,25 +510,14 @@ pub enum Committed {
     Created { sandbox: String, id: String },
     /// The sandbox with this id is gone.
     Deleted { id: String },
-    /// What became of an import of provider profiles, by the id of each.
-    Imports(Vec<(String, Outcome)>),
+    /// Provider profiles were imported: the name of each, and whether the gateway had
+    /// something to say about it. The one warning there is means that it covers a profile
+    /// of the platform.
+    Imported(Vec<(String, bool)>),
     /// A provider was created, by workspace and name.
     Provided { provider: String },
     /// Nothing that changes what a name stands for.
     Other,
-}
-
-/// What became of a profile that was to be imported. The gateway does not report the
-/// workspace.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Outcome {
-    Imported {
-        endpoints: Vec<Reached>,
-        /// Whether the gateway had something to say about it. The one warning there is
-        /// means that it covers a profile of the platform.
-        covers: bool,
-    },
-    Refused,
 }
 
 /// Reads the response to an operation. A deletion counts only once the gateway says it is
@@ -540,25 +545,14 @@ pub fn committed(method: &str, response: &Value) -> Committed {
                 None => Committed::Other,
             }
         }
-        "ImportProviderProfiles" => {
+        "ImportProviderProfiles" if response["imported"] == true => {
             let listed = |name: &str| response[name].as_array().into_iter().flatten();
-            let named = |id: &str| profile_name("", id).ok();
-            let noted = listed("diagnostics");
-            let noted: BTreeSet<String> = noted
-                .filter_map(|noted| named(noted["profileId"].as_str()?))
-                .collect();
-            // Nothing is imported if one of the profiles is refused.
-            if response["imported"] != true {
-                let refused = |id| (id, Outcome::Refused);
-                return Committed::Imports(noted.into_iter().map(refused).collect());
-            }
-            let read = |value| {
-                let (id, endpoints) = profile(value).ok()?;
-                let id = named(id)?;
-                let covers = noted.contains(&id);
-                Some((id, Outcome::Imported { endpoints, covers }))
+            let read = |profile: &Value| {
+                let name = profile["annotations"][LABEL].as_str()?;
+                let covers = listed("diagnostics").any(|noted| noted["profileId"] == profile["id"]);
+                Some((name.to_string(), covers))
             };
-            Committed::Imports(listed("profiles").filter_map(read).collect())
+            Committed::Imported(listed("profiles").filter_map(read).collect())
         }
         "CreateProvider" => {
             let metadata = &response["provider"]["metadata"];

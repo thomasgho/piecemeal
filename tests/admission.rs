@@ -4,6 +4,7 @@ use piecemeal::ledger::{self, Ledger};
 use piecemeal::openshell::{self, Adapter, Mode};
 use piecemeal::{Kernel, Presence};
 use serde_json::{Value, json};
+use std::cell::RefCell;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -15,10 +16,24 @@ fn kernel() -> Kernel {
     Kernel::at(fs::canonicalize("dist/libexec/piecemeal/kernel").unwrap())
 }
 
+/// A directory that goes with the test's thread, whether or not the test passes.
+struct Scratch(PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+thread_local! {
+    static USED: RefCell<Vec<Scratch>> = const { RefCell::new(Vec::new()) };
+}
+
 fn scratch(name: &str) -> PathBuf {
     let path = std::env::temp_dir().join(format!("piecemeal-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&path);
     fs::create_dir_all(&path).unwrap();
+    USED.with_borrow_mut(|used| used.push(Scratch(path.clone())));
     path.join("fleet.sqlite")
 }
 
@@ -1479,14 +1494,17 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
         gate.decide(method, &operation, None).unwrap()
     };
     let import = |id: &str, hosts: &[&str]| {
-        let profile = profile(id, hosts);
+        let mut profile = profile(id, hosts);
+        profile["annotations"] = json!({"piecemeal/profile": format!("default/{id}")});
         ask(
             "ImportProviderProfiles",
             json!({"profiles": [{"profile": profile}]}),
         )
     };
-    let imported = |id: &str, hosts: &[&str]| {
-        let response = json!({"imported": true, "profiles": [profile(id, hosts)]});
+    let imported = |id: &str| {
+        let labelled =
+            json!({"id": id, "annotations": {"piecemeal/profile": format!("default/{id}")}});
+        let response = json!({"imported": true, "profiles": [labelled]});
         gate.observe("ImportProviderProfiles", &response).unwrap();
     };
     let provide = |name: &str, kind: &str| {
@@ -1520,15 +1538,16 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
 
     approved(import("records", &[CUSTOMERS]));
     unresolved(provide("mine", "records"), "importing the provider profile");
-    imported("records", &[CUSTOMERS]);
+    imported("records");
     approved(provide("mine", "records"));
     unresolved(create("early", &[], "mine"), "creating the provider");
     provided("mine");
     // Its reports told all there is to tell.
     let before = revision(&gate);
     provided("mine");
-    imported("records", &[CUSTOMERS]);
+    imported("records");
     assert_eq!(provide("mine", "records"), Ruling::Unaffected);
+    assert_eq!(import("records", &[CUSTOMERS]), Ruling::Unaffected);
     assert_eq!(revision(&gate), before);
 
     let route = names(&["customer-data", "default/agent", "release-collector"]);
@@ -1545,12 +1564,12 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
         other => panic!("{other:?}"),
     }
     let wider = import("records", &[CUSTOMERS, DOCS, COLLECTOR]);
-    unresolved(wider, "to every sandbox that has the provider default/mine");
-    approved(import("records", &[DOCS]));
+    unresolved(wider, "has or had the provider default/mine");
+    assert_eq!(import("records", &[DOCS]), Ruling::Unaffected);
 
     // A provider is attached to a sandbox the gateway reported, and is a change like another.
     approved(import("out", &[COLLECTOR]));
-    imported("out", &[COLLECTOR]);
+    imported("out");
     approved(provide("out", "out"));
     provided("out");
     unresolved(attach("agent", "out"), "has not reported creating");
@@ -1562,9 +1581,19 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
     }
     assert_eq!(attach("agent", "mine"), Ruling::Unaffected);
 
+    // What a profile names that nobody can classify is said to come from it.
+    approved(import("odd", &["10.0.5.20"]));
+    imported("odd");
+    approved(provide("odd", "odd"));
+    provided("odd");
+    unresolved(
+        create("plain", &[], "odd"),
+        "its provider default/odd may add what its profile was once allowed: 10.0.5.20",
+    );
+
     // A profile that names no endpoint adds none, and is held to that while it is in use.
     approved(import("bare", &[]));
-    imported("bare", &[]);
+    imported("bare");
     approved(provide("bare", "bare"));
     provided("bare");
     approved(attach("agent", "bare"));
@@ -1587,7 +1616,9 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
     openshell::rebase(kernel(), &history, read(), &out).unwrap();
     for gate in [self::gate(&ledger), with_catalog(&out, read())] {
         let import = |hosts: &[&str]| {
-            let profiles = json!([{"profile": profile("bare", hosts)}]);
+            let mut bare = profile("bare", hosts);
+            bare["annotations"] = json!({"piecemeal/profile": "default/bare"});
+            let profiles = json!([{"profile": bare}]);
             let operation = json!({"profiles": profiles, "workspaceScope": scope});
             gate.decide("ImportProviderProfiles", &operation, None)
                 .unwrap()
@@ -1660,25 +1691,22 @@ fn another_catalog_does_not_loosen_what_was_released() {
     ] {
         let error = rebase(name, moved).unwrap_err();
         assert!(
-            error.contains("default/p read what was released from release-collector.releases"),
+            error.contains("served from rel.test:443, and the catalog now has them at"),
             "{name}: {error}"
         );
     }
     let old = format!("\n  old:\n    endpoint: https://{COLLECTOR}");
     let error = rebase("elsewhere", catalog("attacker.test", "rel.test", &old)).unwrap_err();
     assert!(
-        error.contains(
-            "it released an export for collector.public.test:443, and release-collector is now \
-             attacker.test:443"
-        ),
+        error.contains("now has them at attacker.test:443 and rel.test:443"),
         "{error}"
     );
     rebase("same", catalog(COLLECTOR, "rel.test", "")).unwrap();
 
-    // Once the reader is gone the releases can be served from somewhere else.
+    // The bytes may still be served where they were, so a reader that is gone changes nothing.
     let gone = deleted("id-1", "DELETION_OUTCOME_COMPLETED");
     assert!(gate.observe("DeleteSandbox", &gone).unwrap().is_some());
-    rebase("moved", catalog(COLLECTOR, "rel2.test", "")).unwrap();
+    rebase("moved", catalog(COLLECTOR, "rel2.test", "")).unwrap_err();
 }
 
 /// A gate goes on from what others wrote. Releases that race are recorded once, and each

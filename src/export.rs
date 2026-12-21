@@ -274,35 +274,58 @@ fn is_plain_name(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|c| c.is_ascii_alphanumeric())
 }
 
+/// Whether a directory holds the files of an export and nothing else.
+fn holds(directory: &Path, manifest: &Manifest) -> bool {
+    fn count(directory: &Path) -> std::io::Result<usize> {
+        fs::read_dir(directory)?.try_fold(0, |files, entry| {
+            let entry = entry?;
+            Ok(files
+                + match entry.file_type()?.is_dir() {
+                    true => count(&entry.path())?,
+                    false => 1,
+                })
+        })
+    }
+    let same = |listed: &File| {
+        let there = fs::read(directory.join(&listed.path));
+        there.is_ok_and(|bytes| sha256(&bytes) == listed.sha256)
+    };
+    manifest.files.iter().all(same)
+        && count(directory).is_ok_and(|files| files == manifest.files.len())
+}
+
 /// Puts the files of the export with a digest where what was released is served from,
 /// under its name. What is served is the bytes that were checked and nothing else: they are
-/// laid out beside the exports first, and take the place of whatever was there.
+/// laid out beside it first, and take the place of whatever was there.
 pub fn publish(exports: &Path, id: &str, digest: &str, released: &Path) -> Result<()> {
     let manifest = inspect(exports, id)?;
     if manifest.digest() != digest {
         return error::invalid(format!("{digest} is not the digest of {id}"));
     }
-    let aside = |what: &str| exports.join(format!(".{what}-{}", std::process::id()));
+    let home = released.join(id);
+    if holds(&home, &manifest) {
+        return Ok(());
+    }
+    let aside = |what: &str| released.join(format!(".{what}-{id}-{}", std::process::id()));
     let (ready, replaced) = (aside("ready"), aside("replaced"));
-    let clear = || {
-        let _ = fs::remove_dir_all(&ready);
-        let _ = fs::remove_dir_all(&replaced);
-    };
-    clear();
     for listed in &manifest.files {
         let content = content(exports, id, listed)?;
         place(&ready.join(&listed.path), &content)?;
     }
-    let home = released.join(id);
-    let swapped = fs::create_dir_all(released).and_then(|()| {
-        match fs::rename(&home, &replaced) {
-            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
-            _ => fs::rename(&ready, &home)?,
+    let _ = fs::rename(&home, &replaced);
+    let swapped = fs::rename(&ready, &home).and_then(|()| fs::File::open(released)?.sync_all());
+    let _ = fs::remove_dir_all(&ready);
+    // Another process may have published the same export first.
+    if swapped.is_err() && !holds(&home, &manifest) {
+        let _ = fs::rename(&replaced, &home);
+    }
+    let _ = fs::remove_dir_all(&replaced);
+    match swapped {
+        Err(error) if !holds(&home, &manifest) => {
+            error::ledger(format!("{}: {error}", home.display()))
         }
-        fs::File::open(released)?.sync_all()
-    });
-    clear();
-    swapped.map_err(|error| Error::ledger(format!("{}: {error}", home.display())))
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]
@@ -387,6 +410,11 @@ mod tests {
         for place in [served.parent().unwrap(), &released.join(&id), &released] {
             assert_eq!(fs::read_dir(place).unwrap().count(), 1);
         }
+        // What is served rightly is left alone.
+        let inode = |path: &Path| std::os::unix::fs::MetadataExt::ino(&fs::metadata(path).unwrap());
+        let before = inode(&served);
+        publish(&exports, &id, &digest, &released).unwrap();
+        assert_eq!(inode(&served), before);
         // Nothing is left beside the exports, and the manifest of one is not another's.
         assert_eq!(fs::read_dir(&exports).unwrap().count(), 2);
         let kept_manifest = exports.join(&id).join("manifest.json");
