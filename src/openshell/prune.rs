@@ -9,13 +9,14 @@
 //! an id that is not valid. Its interceptor sees the request first and refuses it with the
 //! head of its own ledger, which no other interceptor knows.
 
-use super::adapter::Adapter;
+use super::adapter::{Adapter, Snapshot};
 use crate::error::{self, Error, Result};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
+use std::time::Duration;
 
 /// A profile id with a colon is not valid, so no real import starts with this.
 const PROBE_PREFIX: &str = "piecemeal:";
@@ -77,10 +78,19 @@ impl OpenshellCommand<'_> {
         ))
     }
 
-    /// The ids of all sandboxes in all workspaces. The gateway lists those for a platform
-    /// administrator only.
-    fn sandbox_ids(&self) -> Result<BTreeSet<String>> {
-        let mut ids = BTreeSet::new();
+    /// The sandboxes of the gateway that asks the interceptor of this ledger.
+    fn list_checked(&self, ledger: &Snapshot, scratch: &Path) -> Result<Existing> {
+        self.check_interceptor(ledger.revision, &ledger.head, scratch)?;
+        let existing = self.list()?;
+        // Once more, since the name may have been registered for another gateway meanwhile.
+        self.check_interceptor(ledger.revision, &ledger.head, scratch)?;
+        Ok(existing)
+    }
+
+    /// All sandboxes in all workspaces. The gateway lists those for a platform administrator
+    /// only.
+    fn list(&self) -> Result<Existing> {
+        let mut existing = Existing::default();
         let mut seen_tokens = BTreeSet::from([String::new()]);
         let mut token = String::new();
         loop {
@@ -101,12 +111,17 @@ impl OpenshellCommand<'_> {
             let unknown = || Error::invalid("the list of sandboxes is not one this version reads");
             let page: Value = serde_json::from_slice(&output.stdout).map_err(|_| unknown())?;
             for sandbox in page["sandboxes"].as_array().ok_or_else(unknown)? {
-                let id = sandbox["id"].as_str().filter(|id| is_id(id));
-                ids.insert(id.ok_or_else(unknown)?.to_string());
+                let field = |name: &str| {
+                    let text = sandbox[name].as_str().filter(|text| is_plain(text));
+                    text.ok_or_else(unknown)
+                };
+                existing.ids.insert(field("id")?.to_string());
+                let name = format!("{}/{}", field("workspace")?, field("name")?);
+                existing.names.insert(name);
             }
             token = page["next_page_token"].as_str().ok_or_else(unknown)?.into();
             if token.is_empty() {
-                return Ok(ids);
+                return Ok(existing);
             }
             if !seen_tokens.insert(token.clone()) {
                 return error::invalid("the gateway repeats a page of its list of sandboxes");
@@ -115,8 +130,16 @@ impl OpenshellCommand<'_> {
     }
 }
 
-fn is_id(id: &str) -> bool {
-    !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
+/// The sandboxes a gateway has.
+#[derive(Default)]
+struct Existing {
+    ids: BTreeSet<String>,
+    /// By `WORKSPACE/NAME`.
+    names: BTreeSet<String>,
+}
+
+fn is_plain(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -125,6 +148,9 @@ pub struct PruneReport {
     pub known: usize,
     /// Those of them that no longer exist.
     pub deleted: Vec<DeletedSandbox>,
+    /// Names that several creations were allowed for, or one that was never reported, and
+    /// that no sandbox has. Each with the revision that ended the grants under it.
+    pub freed_names: Vec<(String, usize)>,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -136,36 +162,55 @@ pub struct DeletedSandbox {
     pub grants_ended_at: Option<usize>,
 }
 
-/// Records the deletion of every sandbox the ledger holds and the gateway does not have.
+/// Ends the grants of every sandbox the ledger holds and the gateway does not have.
+///
+/// If a creation is retried, or its report is lost, no single deletion ends the grants under
+/// that name. They end once the gateway has no sandbox of that name, and has had time to
+/// carry out every creation it was allowed. Only then `wait` is called, with that time.
+///
 /// `scratch` is a directory only the caller can write to.
 pub fn prune(
     adapter: &Adapter,
     openshell: &OpenshellCommand,
     scratch: &Path,
+    wait: impl FnOnce(Duration),
 ) -> Result<PruneReport> {
     // Read before the gateway is asked: a sandbox created in between is not looked for. The
     // gateway never uses an id twice, so one that is missing stays missing.
-    let snapshot = adapter.snapshot()?;
-    let known = snapshot.sandboxes.len();
-    let mut deleted = Vec::new();
-    if known > 0 {
-        let check = || openshell.check_interceptor(snapshot.revision, &snapshot.head, scratch);
-        check()?;
-        let existing = openshell.sandbox_ids()?;
-        // Once more, since the name may have been registered for another gateway meanwhile.
-        check()?;
-        for (id, name) in snapshot.sandboxes {
-            if !existing.contains(&id) {
-                let grants_ended_at = adapter.sandbox_deleted(&id)?;
-                deleted.push(DeletedSandbox {
-                    id,
-                    name,
-                    grants_ended_at,
-                });
+    let ledger = adapter.snapshot()?;
+    let mut report = PruneReport {
+        known: ledger.sandboxes.len(),
+        deleted: Vec::new(),
+        freed_names: Vec::new(),
+    };
+    if ledger.sandboxes.is_empty() && ledger.uncertain_names.is_empty() {
+        return Ok(report);
+    }
+    let existing = openshell.list_checked(&ledger, scratch)?;
+    for (id, name) in &ledger.sandboxes {
+        if !existing.ids.contains(id) {
+            report.deleted.push(DeletedSandbox {
+                id: id.clone(),
+                name: name.clone(),
+                grants_ended_at: adapter.sandbox_deleted(id)?,
+            });
+        }
+    }
+    let is_missing = |existing: &Existing, name: &String| !existing.names.contains(name);
+    let mut names = ledger.uncertain_names.keys();
+    if names.any(|name| is_missing(&existing, name)) {
+        wait(adapter.time_to_carry_out());
+        let existing = openshell.list_checked(&ledger, scratch)?;
+        for (name, creations) in &ledger.uncertain_names {
+            if is_missing(&existing, name) {
+                let freed = adapter.free_name(name, *creations)?;
+                report
+                    .freed_names
+                    .extend(freed.map(|revision| (name.clone(), revision)));
             }
         }
     }
-    Ok(PruneReport { known, deleted })
+    Ok(report)
 }
 
 #[cfg(test)]

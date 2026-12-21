@@ -6,6 +6,7 @@ use piecemeal::error::{self, Result};
 use piecemeal::openshell::{self, Adapter, DeletedSandbox, OpenshellCommand};
 use std::path::Path;
 use std::process::ExitCode;
+use std::time::Duration;
 
 pub(super) fn prune(served: &ServedArgs, gateway: &str) -> Result<ExitCode> {
     let ledger = StateDirectory::ledger_in(&served.state);
@@ -20,7 +21,7 @@ pub(super) fn prune(served: &ServedArgs, gateway: &str) -> Result<ExitCode> {
         path: Path::new("openshell"),
         gateway,
     };
-    let report = openshell::prune(&adapter, &openshell, state.path())?;
+    let report = openshell::prune(&adapter, &openshell, state.path(), wait)?;
     let mut lines = vec![match report.known {
         0 => "The ledger holds no sandbox the gateway reported.".to_string(),
         known => format!(
@@ -29,7 +30,18 @@ pub(super) fn prune(served: &ServedArgs, gateway: &str) -> Result<ExitCode> {
         ),
     }];
     lines.extend(report.deleted.iter().map(describe));
+    lines.extend(report.freed_names.iter().map(|(name, revision)| {
+        format!(
+            "no sandbox is named {name} · the grants under the name ended at revision {revision}"
+        )
+    }));
     print(lines.join("\n"))
+}
+
+fn wait(time: Duration) {
+    let seconds = time.as_secs();
+    eprintln!("Waiting {seconds} s, in case a sandbox is still being created");
+    std::thread::sleep(time);
 }
 
 fn describe(sandbox: &DeletedSandbox) -> String {

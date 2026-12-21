@@ -27,6 +27,16 @@ struct NameState {
     live_ids: HashSet<String>,
 }
 
+impl NameState {
+    /// Lets the name stand for a new node. The sandboxes that were live under the old one.
+    fn end_node(&mut self) -> HashSet<String> {
+        let ended_nodes = self.ended_nodes + 1;
+        let ended = std::mem::take(self);
+        self.ended_nodes = ended_nodes;
+        ended.live_ids
+    }
+}
+
 #[derive(Debug, Default)]
 pub struct GatewayState {
     names: HashMap<String, NameState>,
@@ -79,15 +89,17 @@ impl GatewayState {
             Event::SandboxCreated { id } => _ = name.live_ids.insert(id.clone()),
             Event::SandboxDeleted { id, name_shared } => {
                 self.deleted_ids.insert(id.clone());
-                if *name_shared {
-                    name.live_ids.remove(id);
-                } else {
-                    *name = NameState {
-                        ended_nodes: name.ended_nodes + 1,
-                        ..NameState::default()
-                    };
-                    self.providers.detach_all(&basis.node);
+                match name_shared {
+                    true => _ = name.live_ids.remove(id),
+                    false => {
+                        name.end_node();
+                        self.providers.detach_all(&basis.node);
+                    }
                 }
+            }
+            Event::NameFreed => {
+                self.deleted_ids.extend(name.end_node());
+                self.providers.detach_all(&basis.node);
             }
             Event::ExportReleased { .. } | Event::LedgerRebased { .. } => {}
             event => self.providers.apply(event),
@@ -123,13 +135,6 @@ impl GatewayState {
         state.is_some_and(|state| state.live_ids.contains(id))
     }
 
-    /// Whether recording an allowed creation makes a difference. From the second on, the name
-    /// is one that several sandboxes may have, and a third does not change that.
-    pub fn counts_another_creation(&self, name: &str) -> bool {
-        let state = self.names.get(name);
-        state.is_none_or(|state| state.allowed_creations < 2)
-    }
-
     /// Whether to record the gateway's report of a created sandbox. Not if no creation was
     /// allowed under the name, or the report comes late or twice.
     pub fn is_new_report(&self, name: &str, id: &str) -> bool {
@@ -160,6 +165,26 @@ impl GatewayState {
     pub fn is_shared(&self, name: &str) -> bool {
         let state = self.names.get(name);
         state.is_some_and(|state| state.allowed_creations > 1 || state.live_ids.len() > 1)
+    }
+}
+
+impl GatewayState {
+    /// The names whose nodes do not end with the deletion of one sandbox, each with how many
+    /// creations were allowed: the gateway may have carried out any of them, or none.
+    pub fn uncertain_names(&self) -> BTreeMap<String, usize> {
+        let is_certain =
+            |state: &NameState| state.allowed_creations == 1 && state.live_ids.len() == 1;
+        let uncertain = (self.names.iter())
+            .filter(|(_, state)| state.allowed_creations > 0 && !is_certain(state));
+        uncertain
+            .map(|(name, state)| (name.clone(), state.allowed_creations))
+            .collect()
+    }
+
+    pub fn allowed_creations(&self, name: &str) -> usize {
+        self.names
+            .get(name)
+            .map_or(0, |state| state.allowed_creations)
     }
 }
 
@@ -260,7 +285,7 @@ mod tests {
             (again.node("team/a"), again.revision),
             ("team/a:2".into(), 4)
         );
-        assert!(again.counts_another_creation("team/a"));
+        assert_eq!(again.allowed_creations("team/a"), 1);
     }
 
     #[test]
@@ -287,13 +312,26 @@ mod tests {
         ];
         let state = state_of(&entries);
         assert!(state.is_live("a", "id-1") && state.is_live("a", "id-2"));
-        assert!(state.is_shared("a") && !state.counts_another_creation("a"));
+        assert!(state.is_shared("a"));
 
         entries.push(entry("a", deleted("id-1", true), true));
         let state = state_of(&entries);
         assert_eq!(state.node("a"), "a");
         assert!(!state.is_live("a", "id-1") && state.is_live("a", "id-2"));
         assert!(state.is_shared("a") && !state.is_new_report("a", "id-1"));
+
+        // Once the gateway has neither, the name is free. A late report does not take it.
+        assert_eq!(state.uncertain_names(), [("a".to_string(), 2)].into());
+        entries.push(entry("a", Event::NameFreed, true));
+        entries.push(entry("a", requested(true, &[]), true));
+        let state = state_of(&entries);
+        assert_eq!(state.node("a"), "a:2");
+        assert!(!state.is_shared("a") && !state.is_live("a", "id-2"));
+        assert!(!state.is_new_report("a", "id-2") && state.is_new_report("a", "id-3"));
+        // A creation that nobody reported may not have been carried out.
+        assert_eq!(state.uncertain_names(), [("a".to_string(), 1)].into());
+        entries.push(entry("a", created("id-3"), true));
+        assert_eq!(state_of(&entries).uncertain_names(), [].into());
     }
 
     #[test]

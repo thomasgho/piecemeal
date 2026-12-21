@@ -136,7 +136,8 @@ fn decide_again(transaction: &mut Transaction, revision: usize, entry: &Entry) -
     };
     match &basis.event {
         Event::AccessRequested { .. } => {}
-        Event::SandboxDeleted {
+        Event::NameFreed
+        | Event::SandboxDeleted {
             name_shared: false, ..
         } => return end_node(transaction, &basis).map(drop),
         Event::ExportReleased {

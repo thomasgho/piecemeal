@@ -335,18 +335,35 @@ impl Model {
             self.took_effect.push(Effect::Noted);
             return None;
         }
-        let node = self.node(&name);
+        let (revision, had_grants) = self.end(&name);
+        had_grants.then_some(revision)
+    }
+
+    /// Ends the node a name stands for. The revision this has, and whether it had grants.
+    fn end(&mut self, name: &str) -> (usize, bool) {
+        let node = self.node(name);
         let held = |(from, to): &Edge| *from == node || *to == node;
-        let ended = self.approved.iter().any(held);
+        let had_grants = self.approved.iter().any(held);
         self.approved.retain(|edge| !held(edge));
         let revision = self.note();
         self.took_effect.push(Effect::Ended(node));
-        let name = self.names.get_mut(&name).unwrap();
+        let name = self.names.get_mut(name).unwrap();
+        self.gone.extend(std::mem::take(&mut name.reported));
         *name = Name {
             ended: name.ended + 1,
             ..Name::default()
         };
-        ended.then_some(revision)
+        (revision, had_grants)
+    }
+
+    /// The names that no deletion of one sandbox can end, with their allowed creations.
+    fn uncertain(&self) -> BTreeMap<String, usize> {
+        let uncertain = self.names.iter().filter(|(_, name)| {
+            name.creations > 1 || (name.creations == 1 && name.reported.is_empty())
+        });
+        uncertain
+            .map(|(name, state)| (format!("default/{name}"), state.creations))
+            .collect()
     }
 }
 
@@ -548,8 +565,6 @@ fn operation(
             Some(all)
         });
     let given = (sandbox.clone(), endpoints.clone());
-    // A creation counts each time, until the name may stand for two sandboxes.
-    let counts = model.names.get(&name).is_none_or(|name| name.creations < 2);
     let decided = |model: &mut Model, always: bool| match reached.clone() {
         Some(edges) => model.decide(fleet, edges, &given, always),
         None => Expected::Unresolved,
@@ -580,7 +595,7 @@ fn operation(
             // A sandbox may not create another.
             let expected = match by_sandbox {
                 true => Expected::Unresolved,
-                false => decided(model, counts),
+                false => decided(model, true),
             };
             ("CreateSandbox", create, expected, true, true)
         }
@@ -817,6 +832,27 @@ fn play(seed: u64) -> BTreeMap<&'static str, usize> {
             adapter = open();
             *counts.entry("restarted").or_insert(0) += 1;
         }
+        // Now and then the gateway is asked which sandboxes it has, once it has carried out what
+        // it was allowed and delivered every report. A name nobody has is then free.
+        if random.below(12) == 0 {
+            let uncertain = adapter.snapshot().unwrap().uncertain_names;
+            assert_eq!(uncertain, model.uncertain(), "seed {seed} step {step}");
+            for (name, creations) in uncertain {
+                let short = name.strip_prefix("default/").unwrap();
+                let coming = gateway.pending.iter().any(|(name, ..)| name == short);
+                let late =
+                    |report: &Report| matches!(report, Report::Created(name, _) if name == short);
+                if gateway.live.contains_key(short) || coming || gateway.late.iter().any(late) {
+                    continue;
+                }
+                assert_eq!(adapter.free_name(&name, creations + 1).unwrap(), None);
+                let (revision, _) = model.end(short);
+                let freed = adapter.free_name(&name, creations).unwrap();
+                assert_eq!(freed, Some(revision), "seed {seed} step {step}: {name}");
+                *counts.entry("freed").or_insert(0) += 1;
+            }
+            gateway.check(&model, "after freeing names");
+        }
         let report = match random.below(16) {
             0..=7 => {
                 let before: BTreeSet<Edge> = model.approved.clone();
@@ -976,6 +1012,7 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
         "rejected",
         "ended",
         "restarted",
+        "freed",
     ] {
         assert!(
             counts.get(kind).is_some_and(|count| *count > 100),

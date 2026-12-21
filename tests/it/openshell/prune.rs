@@ -7,6 +7,7 @@ use piecemeal::ledger::{self};
 use piecemeal::openshell::{self, Adapter};
 use piecemeal::openshell::{Caller, PruneReport};
 use serde_json::{Value, json};
+use std::cell::Cell;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -40,7 +41,11 @@ fn openshell_that_turns(
         .chain(pages.iter().enumerate().take(1))
     {
         let next = pages.get(index + 1).map_or("", |(next, _)| next);
-        let listed: Vec<Value> = ids.iter().map(|id| json!({"id": id})).collect();
+        let sandbox = |item: &&str| {
+            let (id, name) = item.split_once(' ').unwrap_or((item, "x"));
+            json!({"id": id, "name": name, "workspace": "default"})
+        };
+        let listed: Vec<Value> = ids.iter().map(sandbox).collect();
         let page = json!({"sandboxes": listed, "next_page_token": next});
         let asked = match token.is_empty() {
             true => "'sandbox list --all-workspaces'*".to_string(),
@@ -80,12 +85,13 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
     };
     let catalog = catalog(CATALOG);
     let pruning = Adapter::open(kernel(), catalog, ledger.clone()).unwrap();
+    let waited = Cell::new(false);
     let prune = |command: &Path| {
         let openshell = openshell::OpenshellCommand {
             path: command,
             gateway: "ours",
         };
-        openshell::prune(&pruning, &openshell, state)
+        openshell::prune(&pruning, &openshell, state, |_| waited.set(true))
     };
     // Nothing is asked where the ledger holds no sandbox.
     let missing = state.join("missing");
@@ -93,7 +99,8 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
         prune(&missing).unwrap(),
         PruneReport {
             known: 0,
-            deleted: vec![]
+            deleted: vec![],
+            freed_names: vec![],
         }
     );
 
@@ -158,11 +165,11 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
         "not one this version reads",
     );
     refuses(
-        &openshell_with(state, &answer, &[("", &["id-1", "id-2 "])]),
+        &openshell_with(state, &answer, &[("", &["id-1", "id-2_"])]),
         "not one this version reads",
     );
 
-    let pages: &[(&str, &[&str])] = &[("", &["id-9"]), ("next", &["id-1"])];
+    let pages: &[(&str, &[&str])] = &[("", &["id-9 twice"]), ("next", &["id-1 stays"])];
     let circle: &[(&str, &[&str])] = &[("", &["id-1"]), ("next", &["id-2"]), ("next", &[])];
     refuses(&openshell_with(state, &answer, circle), "repeats a page");
     // The name is given to another gateway while the sandboxes are listed.
@@ -183,6 +190,21 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
     };
     assert_eq!((grants("default/stays"), grants("default/leaves")), (2, 0));
     assert_eq!(grants("default/twice"), 2);
+
+    // The gateway has a sandbox named twice, which was not reported yet.
+    assert!(!waited.get() && report.freed_names.is_empty());
+
+    // Once it has none, both creations are over, and the grants of both end.
+    let pages: &[(&str, &[&str])] = &[("", &["id-1 stays"])];
+    let standing = pruning.snapshot().unwrap();
+    let answer = said(standing.revision, &standing.head);
+    let report = prune(&openshell_with(state, &answer, pages)).unwrap();
+    assert!(waited.get() && report.deleted.is_empty());
+    assert_eq!(
+        report.freed_names,
+        [("default/twice".to_string(), standing.revision + 1)]
+    );
+    assert_eq!(grants("default/twice"), 0);
 
     // The interceptor goes on from there: the name is of a new sandbox.
     make("leaves", "id-4");

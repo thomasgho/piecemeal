@@ -53,7 +53,7 @@ pub enum Caller<'a> {
     Sandbox(&'a str),
 }
 
-/// How long the gateway may take to carry out what it was allowed to do.
+/// Assumed for `Adapter::time_to_carry_out`.
 const TIME_TO_CARRY_OUT: Duration = Duration::from_secs(60);
 
 pub struct Adapter {
@@ -199,9 +199,9 @@ impl Adapter {
                 typed_by_person: false,
                 edges: edges.into_iter().collect(),
                 basis: Some(basis.to_value()),
-                // A sandbox sends its policy back while it runs, which is not worth an entry.
-                always_record: (creating && state.counts_another_creation(name))
-                    || !state.was_allowed(&basis),
+                // Every creation is counted. A sandbox that sends its policy back while it runs
+                // adds nothing.
+                always_record: creating || !state.was_allowed(&basis),
                 subject: node,
             })?;
             let allowed = matches!(ruling, Ruling::Approved { .. } | Ruling::Unaffected);
@@ -374,13 +374,45 @@ impl Adapter {
         self.transaction(|state, transaction| record_deletion(state, transaction, id.to_string()))
     }
 
+    /// Records that the gateway has no sandbox under a name, if no creation was allowed since
+    /// the given number of them. The revision this has.
+    ///
+    /// The caller has made sure that no earlier creation, or report of one, is still on its
+    /// way: see `time_to_carry_out`.
+    pub fn free_name(&self, name: &str, allowed_creations: usize) -> Result<Option<usize>> {
+        self.transaction(|state, transaction| {
+            if state.allowed_creations(name) != allowed_creations {
+                return Ok(None);
+            }
+            let basis = Basis {
+                node: state.node(name),
+                sandbox_name: name.to_string(),
+                event: Event::NameFreed,
+            };
+            end_node(transaction, &basis)?;
+            Ok(Some(transaction.history().entries.len()))
+        })
+    }
+
+    /// How long the gateway may take to carry out what it was allowed to do, and to report it.
+    pub fn time_to_carry_out(&self) -> Duration {
+        self.time_to_carry_out
+    }
+
     pub fn snapshot(&self) -> Result<Snapshot> {
         self.transaction(|state, transaction| {
             let history = transaction.history();
+            // In advisory mode a creation that is rejected again is carried out and not
+            // recorded again, so no name can be known to be free.
+            let uncertain_names = match self.mode {
+                Mode::Enforcing => state.uncertain_names(),
+                Mode::Advisory => BTreeMap::new(),
+            };
             Ok(Snapshot {
                 revision: history.entries.len(),
                 head: history.head.clone(),
                 sandboxes: state.live_sandboxes(),
+                uncertain_names,
             })
         })
     }
@@ -392,6 +424,9 @@ pub struct Snapshot {
     pub head: String,
     /// The name of each sandbox that is not known to be deleted, by its id.
     pub sandboxes: BTreeMap<String, String>,
+    /// The names that may be of any number of sandboxes, or none, each with how many
+    /// creations were allowed under it.
+    pub uncertain_names: BTreeMap<String, usize>,
 }
 
 /// Records an event that is not about one sandbox. The revision it has.

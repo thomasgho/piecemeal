@@ -62,6 +62,9 @@ pub enum Event {
         /// node then keeps its grants, since they may be the other sandbox's.
         name_shared: bool,
     },
+    /// The gateway has no sandbox under the name, and none can still be created from an earlier
+    /// request. This frees a name that several creations were allowed for.
+    NameFreed,
     /// A provider profile was allowed to be imported, or to replace the one of that name.
     ProfileAllowed {
         profile: String,
@@ -207,6 +210,12 @@ impl fmt::Display for Basis {
             Event::SandboxDeleted { id, .. } => format!(
                 "the deletion of sandbox {id}. Another may have its name, so no grant was ended"
             ),
+            Event::NameFreed => {
+                format!(
+                    "that the gateway has no sandbox named {}",
+                    self.sandbox_name
+                )
+            }
             Event::ProfileAllowed { profile, endpoints } => {
                 format!("the provider profile {profile}: {}", list(endpoints))
             }

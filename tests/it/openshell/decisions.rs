@@ -126,11 +126,9 @@ fn a_gateway_s_operations_are_decided_against_those_before_them() {
     );
 
     // A create that is sent again, as after a timeout, is the same grant and is allowed.
-    // It is recorded: the name may now stand for two sandboxes. A third changes nothing.
+    // It is recorded, since the name may now be of two sandboxes.
     let again = decide("CreateSandbox", create("writer", &[CUSTOMERS, DOCS]));
     assert_eq!(again, recorded(10));
-    let third = decide("CreateSandbox", create("writer", &[CUSTOMERS, DOCS]));
-    assert_eq!(third, Ruling::Unaffected);
 
     let added = |host: &str| {
         json!({"mergeOperations": [{"addRule": {"ruleName": "more", "rule":
