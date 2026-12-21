@@ -69,7 +69,8 @@ impl Openshell<'_> {
         ]);
         let _ = fs::remove_file(&file);
         let ran = ran?;
-        // The command breaks long lines and draws a border before each.
+        // The command breaks long lines and draws a border before each. A head has one length,
+        // so no longer one can begin with it.
         let plain =
             |text: &str| -> String { text.chars().filter(char::is_ascii_alphanumeric).collect() };
         let said = plain(&String::from_utf8_lossy(&ran.stderr));
@@ -124,9 +125,10 @@ fn is_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
-/// What the interceptor of a ledger says to a probe.
+/// What the interceptor of a ledger says to a probe. The code is part of it, so that no
+/// other message about the ledger passes for the answer.
 pub fn answer(revision: usize, head: &str) -> String {
-    format!("revision {revision} has the head {head}")
+    format!("PM003: revision {revision} has the head {head}")
 }
 
 /// Ends the grants of the sandboxes the gateway no longer has. How many the ledger held, and

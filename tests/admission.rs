@@ -1,4 +1,4 @@
-use piecemeal::admission::{Gate, Grant, Ruling};
+use piecemeal::admission::{Gate, Grant, Ruling, Turn};
 use piecemeal::catalog::Catalog;
 use piecemeal::ledger::{self, Ledger};
 use piecemeal::openshell::{self, Adapter, Mode};
@@ -44,10 +44,10 @@ fn gate(ledger: &Path) -> Adapter {
 }
 
 fn with_catalog(ledger: &Path, catalog: Catalog) -> Adapter {
-    let gate = Gate::new(kernel(), catalog, ledger.to_path_buf());
+    let path = ledger.to_path_buf();
     let adapter = match ledger.exists() {
-        true => Adapter::open(gate),
-        false => Adapter::start(gate, Mode::Enforcing),
+        true => Adapter::open(kernel(), catalog, path),
+        false => Adapter::start(kernel(), catalog, path, Mode::Enforcing),
     };
     adapter.unwrap().settling_in(Duration::ZERO)
 }
@@ -246,8 +246,7 @@ fn a_gateway_s_operations_are_decided_against_those_before_them() {
     // Another catalog would give the recorded names another meaning.
     let other = CATALOG.replace("  docs:", "  wiki:");
     let other = Catalog::read(other.as_bytes()).unwrap();
-    let gate = Gate::new(kernel(), other, ledger.clone());
-    let stale = Adapter::open(gate);
+    let stale = Adapter::open(kernel(), other, ledger.clone());
     let stale = stale.err().unwrap().to_string();
     assert!(stale.contains("started with another catalog"), "{stale}");
 }
@@ -332,11 +331,11 @@ fn a_decision_stays_quick_as_the_ledger_grows() {
 
     // Opening it again decides the whole history once.
     let started = std::time::Instant::now();
-    let reopened = self::gate(&ledger).gate().open().unwrap();
+    let reopened = revision(&self::gate(&ledger));
     let opening = started.elapsed();
     eprintln!("opening 2,000 entries took {opening:?}");
     assert!(opening < std::time::Duration::from_secs(10), "{opening:?}");
-    assert_eq!(reopened, Some(2001));
+    assert_eq!(reopened, 2001);
 }
 
 /// A ledger that goes missing or is put back as it once was has forgotten grants. The gate
@@ -419,8 +418,7 @@ fn two_gates_on_one_ledger_follow_each_other() {
         let ledger = scratch(&format!("shared-{round}"));
         let start = || {
             let catalog = Catalog::read(CATALOG.as_bytes()).unwrap();
-            let gate = Gate::new(kernel(), catalog, ledger.clone());
-            Adapter::start(gate, Mode::Enforcing).is_ok()
+            Adapter::start(kernel(), catalog, ledger.clone(), Mode::Enforcing).is_ok()
         };
         let started = thread::scope(|scope| {
             let other = scope.spawn(start);
@@ -721,8 +719,7 @@ fn a_sandbox_is_changed_once_the_gateway_reports_it() {
 fn an_advisory_adapter_counts_the_creations_it_would_have_denied() {
     let ledger = scratch("advisory");
     let catalog = Catalog::read(CATALOG.as_bytes()).unwrap();
-    let gate = Gate::new(kernel(), catalog, ledger.clone());
-    let gate = Adapter::start(gate, Mode::Advisory).unwrap();
+    let gate = Adapter::start(kernel(), catalog, ledger.clone(), Mode::Advisory).unwrap();
     let create = |hosts: &[&str]| {
         gate.decide("CreateSandbox", &create("a", hosts), None)
             .unwrap()
@@ -862,8 +859,8 @@ fn an_interceptor_that_starts_again_knows_the_names_from_the_ledger() {
 fn a_gate_does_not_answer_from_a_history_another_gate_moved_on() {
     let ledger = scratch("moved");
     let catalog = || Catalog::read(CATALOG.as_bytes()).unwrap();
-    let first = Gate::new(kernel(), catalog(), ledger.clone());
-    let second = Gate::new(kernel(), catalog(), ledger.clone());
+    let (first, ()) = Gate::create(kernel(), catalog(), ledger.clone(), |_| Ok(())).unwrap();
+    let second = Gate::open(kernel(), catalog(), ledger.clone()).unwrap();
     let grant = |subject: &str, edges: &[[&str; 2]]| Grant {
         subject: subject.into(),
         presence: Presence::Any,
@@ -989,7 +986,7 @@ fn a_history_is_decided_again_under_another_catalog() {
 
     let taken = openshell::rebase(kernel(), &history, trusting(), "operator", &out).unwrap_err();
     assert!(
-        taken.to_string().contains("there is a file here already"),
+        taken.to_string().contains("there is a ledger here already"),
         "{taken}"
     );
 }
@@ -1177,13 +1174,13 @@ fn a_reader_of_what_was_released_is_held_to_its_sink_for_good() {
         by: "operator".into(),
         reason: "reviewed release notes".into(),
     };
-    let recorded = openshell::release(gate.gate(), &release("release-collector")).unwrap();
+    let recorded = openshell::release(&gate, &release("release-collector")).unwrap();
     assert!(recorded.is_some());
     assert_eq!(
-        openshell::release(gate.gate(), &release("release-collector")).unwrap(),
+        openshell::release(&gate, &release("release-collector")).unwrap(),
         None
     );
-    let unserved = openshell::release(gate.gate(), &release("public")).unwrap_err();
+    let unserved = openshell::release(&gate, &release("public")).unwrap_err();
     assert!(
         unserved
             .to_string()
@@ -1228,27 +1225,28 @@ fn a_reader_of_what_was_released_is_held_to_its_sink_for_good() {
 /// than the fleet, whether or not anything was refused.
 #[test]
 fn a_ledger_keeps_to_the_mode_it_was_started_in() {
-    let gate = |ledger: &Path| {
-        let catalog = Catalog::read(CATALOG.as_bytes()).unwrap();
-        Gate::new(kernel(), catalog, ledger.to_path_buf())
-    };
+    let catalog = || Catalog::read(CATALOG.as_bytes()).unwrap();
+    let open = |ledger: &Path| Adapter::open(kernel(), catalog(), ledger.to_path_buf());
+    let start =
+        |ledger: &Path, mode| Adapter::start(kernel(), catalog(), ledger.to_path_buf(), mode);
+    let refused = |opened: piecemeal::error::Result<Adapter>| opened.err().unwrap().to_string();
     for (name, mode) in [("advised", Mode::Advisory), ("enforced", Mode::Enforcing)] {
         let ledger = scratch(name);
-        let refused = |opened: piecemeal::error::Result<Adapter>| opened.err().unwrap().to_string();
         // A ledger that is missing is not a new one, before anything was decided too.
-        let lost = refused(Adapter::open(gate(&ledger)));
-        assert!(lost.contains("not started by serving"), "{lost}");
+        assert!(refused(open(&ledger)).contains("there is no ledger here"));
         assert!(!ledger.exists());
-        assert_eq!(revision(&Adapter::start(gate(&ledger), mode).unwrap()), 1);
-        assert_eq!(Adapter::open(gate(&ledger)).unwrap().mode(), mode);
-        let again = refused(Adapter::start(gate(&ledger), mode));
-        assert!(again.contains("started before"), "{again}");
+        // Nor is one that was cut to nothing.
+        fs::write(&ledger, "").unwrap();
+        assert!(refused(open(&ledger)).contains("only an empty file"));
+        assert_eq!(revision(&start(&ledger, mode).unwrap()), 1);
+        assert_eq!(open(&ledger).unwrap().mode(), mode);
+        assert!(refused(start(&ledger, mode)).contains("a ledger here already"));
     }
 
     // What an advisory ledger refused went ahead, so it is not decided again as if it had
     // not.
-    let ledger = scratch("refused");
-    let advised = Adapter::start(gate(&ledger), Mode::Advisory).unwrap();
+    let ledger = scratch("advisory-refused");
+    let advised = start(&ledger, Mode::Advisory).unwrap();
     let leaky = create("a", &[CUSTOMERS, COLLECTOR]);
     let ruling = advised.decide("CreateSandbox", &leaky, None).unwrap();
     assert!(matches!(ruling, Ruling::Rejected { revision: 2, .. }));
@@ -1257,9 +1255,8 @@ fn a_ledger_keeps_to_the_mode_it_was_started_in() {
         head: None,
     };
     let history = ledger::verified(&kernel(), &recorded).unwrap().0;
-    let catalog = Catalog::read(CATALOG.as_bytes()).unwrap();
     let out = ledger.with_file_name("again.sqlite");
-    let error = openshell::rebase(kernel(), &history, catalog, "operator", &out).unwrap_err();
+    let error = openshell::rebase(kernel(), &history, catalog(), "operator", &out).unwrap_err();
     assert!(
         error.to_string().contains("started without enforcing"),
         "{error}"
@@ -1438,10 +1435,14 @@ fn a_secret_does_not_leave_by_way_of_what_is_released() {
     );
     let renamed = || Catalog::read(renamed.as_bytes()).unwrap();
     let out = ledger.with_file_name("renamed.sqlite");
-    let lost = openshell::rebase(kernel(), &history, renamed(), "operator", &out).unwrap_err();
-    let expected = "by this history docs may hold a secret, and under this catalog it would not";
-    assert!(lost.to_string().contains(expected), "{lost}");
-    assert!(!out.exists());
+    openshell::rebase(kernel(), &history, renamed(), "operator", &out).unwrap();
+    let gate = with_catalog(&out, renamed());
+    let publisher = create("publisher", &[DOCS, COLLECTOR]);
+    let by = "customer-data default/writer release-collector.releases default/publisher release-collector";
+    assert_eq!(
+        route(gate.decide("CreateSandbox", &publisher, None).unwrap()),
+        by
+    );
 }
 
 /// Nobody writes to a ledger while another file is put in its place, and what was written
@@ -1492,12 +1493,11 @@ fn a_ledger_that_was_written_to_is_not_replaced() {
 fn an_entry_that_says_more_than_is_read_stops_the_interceptor() {
     let catalog = || Catalog::read(CATALOG.as_bytes()).unwrap();
     let ledger = scratch("more");
-    let gate = Gate::new(kernel(), catalog(), ledger.clone());
     let more = json!({"node": "default/a", "sandbox": "default/a", "event": "granted",
         "creating": true, "endpoints": [], "advisory": true});
-    gate.note("default/a", &more).unwrap();
-    drop(gate);
-    let error = Adapter::open(Gate::new(kernel(), catalog(), ledger));
+    let first = |turn: &mut Turn| turn.note("default/a", &more);
+    drop(Gate::create(kernel(), catalog(), ledger.clone(), first).unwrap());
+    let error = Adapter::open(kernel(), catalog(), ledger);
     let error = error.err().unwrap().to_string();
     assert!(error.contains("revision 1 was not recorded by"), "{error}");
 }
@@ -1661,7 +1661,7 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
 
 fn revision(gate: &Adapter) -> usize {
     let entries = |history: &ledger::History| history.entries.len();
-    gate.gate().history(entries).unwrap().unwrap_or(0)
+    gate.gate().history(entries).unwrap()
 }
 
 /// A release is of bytes for a place, and whoever read them keeps them. Another catalog
@@ -1703,7 +1703,7 @@ fn another_catalog_does_not_loosen_what_was_released() {
         by: "operator".into(),
         reason: "reviewed".into(),
     };
-    openshell::release(gate.gate(), &release).unwrap();
+    openshell::release(&gate, &release).unwrap();
     for (name, moved) in [
         ("unlisted", catalog(COLLECTOR, "rel2.test", "")),
         (
@@ -1743,10 +1743,9 @@ fn releases_that_arrive_together_are_recorded_once() {
     let endpoint = "    endpoint: https://collector.public.test:443";
     let serving = format!("{endpoint}\n    releases: https://rel.test");
     let listed = CATALOG.replace(endpoint, &serving);
-    let open = || {
-        let catalog = Catalog::read(listed.as_bytes()).unwrap();
-        Gate::new(kernel(), catalog, ledger.clone())
-    };
+    let open = || with_catalog(&ledger, Catalog::read(listed.as_bytes()).unwrap());
+    // A release does not start a ledger: one that is missing was lost.
+    drop(open());
     let release = |export: usize| openshell::Release {
         export: format!("exp_{export:012}"),
         digest: "sha256:00".into(),
@@ -1777,22 +1776,31 @@ fn releases_that_arrive_together_are_recorded_once() {
         head: None,
     };
     let (history, _) = ledger::verified(&kernel(), &recorded).unwrap();
-    assert_eq!(history.entries.len(), 8);
-
-    // A catalog the ledger was not started with says nothing of what was released.
-    let other = Catalog::read(listed.replace("  docs:", "  wiki:").as_bytes()).unwrap();
-    let other = Gate::new(kernel(), other, ledger.clone());
-    let error = openshell::release(&other, &release(0)).unwrap_err();
-    assert!(error.to_string().contains("another catalog"), "{error}");
+    assert_eq!(history.entries.len(), 9);
 }
 
 /// An `openshell` that answers from files: what it says to a probe, and a page of sandboxes
 /// for each token.
 fn openshell_with(scratch: &Path, probe: &str, pages: &[(&str, &[&str])]) -> PathBuf {
+    openshell_that_turns(scratch, [probe, probe], pages)
+}
+
+/// One that says something else to the second probe than to the first.
+fn openshell_that_turns(
+    scratch: &Path,
+    [first, then]: [&str; 2],
+    pages: &[(&str, &[&str])],
+) -> PathBuf {
+    let asked = scratch.join("asked");
+    let _ = fs::remove_file(&asked);
+    let asked = asked.display();
     // It is held to one gateway in every call.
     let mut script = "#!/bin/sh\n[ \"$1 $2\" = '--gateway ours' ] || exit 3\nshift 2\n".to_string();
     script += "case \"$*\" in\n";
-    script += &format!("  'provider profile import'*) echo \"{probe}\" >&2; exit 1 ;;\n");
+    script += &format!(
+        "  'provider profile import'*) if [ -e '{asked}' ]; then echo \"{then}\"; else \
+         echo \"{first}\"; touch '{asked}'; fi >&2; exit 1 ;;\n"
+    );
     // The first page is asked for without a token, so what matches it comes last.
     for (index, (token, ids)) in pages
         .iter()
@@ -1840,7 +1848,7 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
         }
     };
     let catalog = Catalog::read(CATALOG.as_bytes()).unwrap();
-    let pruning = Adapter::open(Gate::new(kernel(), catalog, ledger.clone())).unwrap();
+    let pruning = Adapter::open(kernel(), catalog, ledger.clone()).unwrap();
     let prune = |command: &Path| {
         let openshell = openshell::Openshell {
             command,
@@ -1895,6 +1903,8 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
         said(standing.revision, &zeros),
         said(standing.revision + 1, &standing.head),
         format!("another matter: {}", standing.head),
+        // The ledger's own head, in a message that is not the interceptor's answer.
+        said(standing.revision, &standing.head).replace("PM003: ", "previous "),
     ] {
         refuses(&openshell_with(state, &other, empty), "did not answer");
     }
@@ -1918,6 +1928,9 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
     let pages: &[(&str, &[&str])] = &[("", &["id-9"]), ("next", &["id-1"])];
     let circle: &[(&str, &[&str])] = &[("", &["id-1"]), ("next", &["id-2"]), ("next", &[])];
     refuses(&openshell_with(state, &answer, circle), "in a circle");
+    // The name is given to another gateway while the sandboxes are listed.
+    let turned = openshell_that_turns(state, [&answer, "id is not valid"], pages);
+    refuses(&turned, "did not answer");
     let (held, gone) = prune(&openshell_with(state, &answer, pages)).unwrap();
     assert_eq!(held, 3);
     let told: Vec<_> = gone
@@ -1928,7 +1941,7 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
     assert_eq!(told, [("default/leaves", true), ("default/twice", false)]);
     let grants = |node: &str| {
         let read = |history: &ledger::History| history.grants(node).len();
-        serving.gate().history(read).unwrap().unwrap()
+        serving.gate().history(read).unwrap()
     };
     assert_eq!((grants("default/stays"), grants("default/leaves")), (2, 0));
     assert_eq!(grants("default/twice"), 2);
@@ -1948,34 +1961,26 @@ fn a_decision_is_for_the_sandbox_a_name_stands_for_when_it_is_recorded() {
         let made = serving.decide("CreateSandbox", &create(name, &[DOCS]), None);
         assert!(matches!(made.unwrap(), Ruling::Approved { .. }));
     };
-    let (telling, told) = std::sync::mpsc::channel::<String>();
-    let (done, ended) = std::sync::mpsc::channel::<()>();
-    thread::scope(|scope| {
-        scope.spawn(|| {
-            let ending = gate(&ledger);
-            for id in told {
-                ending.gone(&id).unwrap();
-                done.send(()).unwrap();
-            }
-        });
-        for round in 0..200 {
-            let (name, id) = (format!("n{round}"), format!("id-{round}"));
-            make(&name);
-            serving
-                .observe("CreateSandbox", &created(&name, &id))
-                .unwrap();
-            telling.send(id).unwrap();
-            // Every other time the end comes first for certain, and else they race.
-            if round % 2 == 0 {
-                ended.recv().unwrap();
+    // The end comes first in a third of the rounds, the creation in another, and in the rest
+    // they race.
+    let ending = gate(&ledger);
+    for round in 0..200 {
+        let (name, id) = (format!("n{round}"), format!("id-{round}"));
+        make(&name);
+        serving
+            .observe("CreateSandbox", &created(&name, &id))
+            .unwrap();
+        let end = || ending.gone(&id).map(drop).unwrap();
+        match round % 3 {
+            0 => (end(), make(&name)),
+            1 => (make(&name), end()),
+            _ => thread::scope(|scope| {
+                let ended = scope.spawn(end);
                 make(&name);
-            } else {
-                make(&name);
-                ended.recv().unwrap();
-            }
-        }
-        drop(telling);
-    });
+                (ended.join().unwrap(), ())
+            }),
+        };
+    }
     // Each grant is of the node the name stood for by the entries before it.
     let recorded = Ledger {
         path: ledger,
@@ -1997,7 +2002,7 @@ fn a_decision_is_for_the_sandbox_a_name_stands_for_when_it_is_recorded() {
             ended.insert(record.sandbox);
         }
     }
-    assert!(after >= 100, "{after} of 200 came after");
+    assert!((67..=133).contains(&after), "{after} of 200 came after");
 }
 
 /// The gateway looks a sandbox up by its name once a change was let through, and by then the
@@ -2090,10 +2095,12 @@ fn a_secret_that_moved_is_still_known_where_it_was_learned() {
     let old = "endpoint: https://customers.internal.test:443";
     let new = "endpoint: https://new.internal.test";
     let lost = rebase("lost", &CATALOG.replace(old, new)).unwrap_err();
+    let lost = lost.to_string();
     assert!(
-        lost.to_string().contains("docs may hold a secret"),
+        lost.contains("customer-data may hold a secret at customers.internal.test:443"),
         "{lost}"
     );
+    assert!(!ledger.with_file_name("lost").exists());
 
     let both = CATALOG.replace(old, &format!("{new}\n    also: [https://{CUSTOMERS}]"));
     let out = rebase("both", &both).unwrap();
@@ -2110,6 +2117,80 @@ fn a_secret_that_moved_is_still_known_where_it_was_learned() {
         let ruling = make(&both, "publisher", hosts);
         assert!(matches!(ruling, Ruling::Rejected { .. }), "{ruling:?}");
     }
+}
+
+/// What a place may hold stays with the place, through any number of catalogs and whatever
+/// they call it.
+#[test]
+fn no_catalog_makes_a_place_clean_that_may_hold_a_secret() {
+    let docs = "docs:\n    kind: git\n    endpoint: https://docs.internal.test:443";
+    let mirrored = CATALOG.replace(docs, &format!("{docs}\n    also: [https://mirror.test]"));
+    let ledger = scratch("places-kept");
+    let serving = with_catalog(&ledger, Catalog::read(mirrored.as_bytes()).unwrap());
+    let ruling = serving
+        .decide("CreateSandbox", &create("writer", &[CUSTOMERS, DOCS]), None)
+        .unwrap();
+    assert!(matches!(ruling, Ruling::Approved { .. }));
+    serving
+        .observe("CreateSandbox", &created("writer", "id-1"))
+        .unwrap();
+    let gone = deleted("id-1", "DELETION_OUTCOME_COMPLETED");
+    serving.observe("DeleteSandbox", &gone).unwrap().unwrap();
+    let history = |path: &Path| {
+        let ledger = Ledger {
+            path: path.to_path_buf(),
+            head: None,
+        };
+        ledger::verified(&kernel(), &ledger).unwrap().0
+    };
+    let rebase = |history: &ledger::History, name: &str, listed: &str| {
+        let out = ledger.with_file_name(name);
+        let catalog = Catalog::read(listed.as_bytes()).unwrap();
+        let rebased = openshell::rebase(kernel(), history, catalog, "operator", &out);
+        assert_eq!(rebased.is_ok(), out.exists());
+        rebased.map(|_| out).map_err(|error| error.to_string())
+    };
+    let recorded = history(&ledger);
+
+    // One store becomes two, and nothing was ever written to the second by its name.
+    let archive = "archive:\n    kind: git\n    endpoint: https://mirror.test";
+    let split = CATALOG.replace(docs, &format!("{docs}\n  {archive}"));
+    let error = rebase(&recorded, "split", &split).unwrap_err();
+    assert!(
+        error.contains("docs may hold a secret at mirror.test:443"),
+        "{error}"
+    );
+    // Nor does the place become one that nobody looks at.
+    let trusted = CATALOG.replace("trusted:", "trusted:\n  - https://mirror.test");
+    for listed in [CATALOG, &trusted] {
+        rebase(&recorded, "dropped", listed).unwrap_err();
+    }
+
+    // A store that is a secret for a while is still not clean as a store.
+    let secret = CATALOG
+        .replace(&format!("  {docs}\n"), "  wiki:\n    kind: git\n    endpoint: https://wiki.test\n")
+        .replace("secret:\n", "secret:\n  docs:\n    endpoint: https://docs.internal.test\n    also: [https://mirror.test]\n");
+    let between = rebase(&recorded, "between", &secret).unwrap();
+    let moved = mirrored.replace(CUSTOMERS, "new.internal.test");
+    let error = rebase(&history(&between), "back", &moved).unwrap_err();
+    assert!(error.contains("may hold a secret at"), "{error}");
+    // With the old place of the secret kept it goes back, and docs is as it was.
+    let kept = mirrored.replace(
+        "endpoint: https://customers.internal.test:443",
+        "endpoint: https://new.internal.test\n    also: [https://customers.internal.test]",
+    );
+    rebase(&history(&between), "kept", &kept).unwrap();
+
+    // A history that was exported is the same history.
+    let agent = with_catalog(&ledger, Catalog::read(mirrored.as_bytes()).unwrap());
+    let ruling = agent
+        .decide("CreateSandbox", &create("agent", &[CUSTOMERS]), None)
+        .unwrap();
+    assert!(matches!(ruling, Ruling::Approved { .. }));
+    let live = history(&ledger);
+    let read = ledger::History::read(serde_json::to_vec(&live).unwrap().as_slice()).unwrap();
+    assert_eq!(read.grants("default/agent"), live.grants("default/agent"));
+    assert!(!read.grants("default/agent").is_empty());
 }
 
 /// Two services before the same data are one store: what is written by one is read by the

@@ -1,6 +1,5 @@
-use super::{LEDGER, REBASED, SOCKET, claim, named, print, private_directory};
+use super::{LEDGER, SOCKET, claim, named, print, private_directory};
 use piecemeal::Kernel;
-use piecemeal::admission::Gate;
 use piecemeal::catalog::Catalog;
 use piecemeal::error::{self, Error, Result};
 use piecemeal::openshell::interceptor::{self, Interceptor};
@@ -53,22 +52,13 @@ pub(super) fn serve(
     let _claimed = claim(&state)?;
     let ledger = state.join(LEDGER);
     let socket = state.join(SOCKET);
-    let gate = Gate::new(kernel, catalog, ledger.clone());
     // The recorded history is decided again now, so that a ledger that no longer replays
     // stops the interceptor before a gateway relies on it.
-    if state.join(REBASED).exists() {
-        return named(
-            &state,
-            piecemeal::error::invalid(
-                "the ledger was being decided again under another catalog and that did not \
-             finish. Run rebase --state again",
-            ),
-        );
-    }
-    let adapter = match create {
-        true => named(&state, Adapter::start(gate, mode))?,
-        false => named(&state, Adapter::open(gate))?,
+    let opened = match create {
+        true => Adapter::start(kernel, catalog, ledger.clone(), mode),
+        false => Adapter::open(kernel, catalog, ledger.clone()),
     };
+    let adapter = named(&state, opened)?;
     match (adapter.mode(), mode) {
         (Mode::Advisory, Mode::Enforcing) => {
             return named(

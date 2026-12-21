@@ -21,7 +21,7 @@ pub struct Plan {
 /// Where a plan made from a grant came from. A ledger holds its history to it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Origin {
-    /// Identifies the catalog that gave the grant's destinations their names.
+    /// The text of the catalog that gave the grant's destinations their names.
     pub(crate) catalog: String,
     /// What the catalog says was released, which the ledger holds the node to over all it
     /// was ever given.

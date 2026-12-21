@@ -71,7 +71,7 @@ fn the_release_policies_become_the_edges_of_the_release_plan() {
     assert_eq!(built.sinks, ["release-collector", PUBLIC]);
     assert_eq!(built.origin(), Some(&origin));
     assert_eq!(origin.subject, "writer");
-    assert_eq!(origin.catalog, catalog().digest());
+    assert_eq!(origin.catalog, catalog().text());
     let (_, idle) = plan(&catalog(), "idle", Presence::Known, &read("version: 1")).unwrap();
     assert!(idle.is_none());
 }
@@ -554,9 +554,11 @@ fn every_connection_a_policy_admits_is_covered_by_an_edge() {
             for host in HOSTS.iter().filter(|host| admitted(pattern, host)) {
                 for port in ports {
                     let needed = match catalog.find(host, *port) {
-                        Some(Class::Source(name)) => vec![edge(name, "box")],
-                        Some(Class::Sink(name)) => vec![edge("box", name)],
-                        Some(Class::Store(name)) => vec![edge(name, "box"), edge("box", name)],
+                        Some(Class::Source { node: name }) => vec![edge(name, "box")],
+                        Some(Class::Sink { node: name }) => vec![edge("box", name)],
+                        Some(Class::Store { node: name }) => {
+                            vec![edge(name, "box"), edge("box", name)]
+                        }
                         Some(Class::Released { node, .. }) => {
                             vec![edge(node, "box"), edge("box", node)]
                         }

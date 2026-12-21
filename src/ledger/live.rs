@@ -29,11 +29,11 @@ pub struct Live {
 }
 
 impl Live {
-    /// Opens the ledger at a path, if there is one. The kernel decides every recorded change
-    /// again, and must decide each as it was recorded.
-    pub fn open(kernel: &Kernel, path: &Path) -> Result<Option<Self>> {
+    /// Opens the ledger at a path. The kernel decides every recorded change again, and must
+    /// decide each as it was recorded.
+    pub fn open(kernel: &Kernel, path: &Path) -> Result<Self> {
         if !path.exists() {
-            return Ok(None);
+            return error::ledger("there is no ledger here");
         }
         // Taken first: if another file takes the place of this one from here on, what is
         // opened is not taken for what the path names.
@@ -46,24 +46,31 @@ impl Live {
         let history = load(&snapshot)?;
         drop(snapshot);
         match history {
-            Some(history) => Self::follow(kernel, connection, file, history).map(Some),
-            None => Ok(None),
+            Some(history) => Self::follow(kernel, connection, file, history),
+            None => error::ledger("there is no ledger here, only an empty file"),
         }
     }
 
-    /// Starts a ledger for the fleet and the catalog of a plan, as `begin` would leave it: it
-    /// is there for others once `commit` was called. None if another process was first.
-    pub fn create(kernel: &Kernel, path: &Path, plan: &Plan) -> Result<Option<Self>> {
+    /// Makes the ledger of a fleet, as `begin` would leave it: it is there for others once
+    /// `commit` was called. The file may be there, if it is empty.
+    pub fn create(
+        kernel: &Kernel,
+        path: &Path,
+        sources: Vec<String>,
+        sinks: Vec<String>,
+        catalog: String,
+    ) -> Result<Self> {
         create_private(path)?;
         let file = identity(path)?;
         let connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         connection.busy_timeout(TURN_WAIT).map_err(Error::ledger)?;
         run(&connection, "BEGIN IMMEDIATE")?;
         if is_ledger(&connection)? || identity(path)? != file {
-            return Ok(None);
+            return error::ledger("there is a ledger here already");
         }
-        let history = initialize(&connection, plan)?;
-        Self::follow(kernel, connection, file, history).map(Some)
+        let history = History::start(sources, sinks, Some(catalog))?;
+        initialize(&connection, &history)?;
+        Self::follow(kernel, connection, file, history)
     }
 
     fn follow(
@@ -148,6 +155,11 @@ impl Live {
             )
             .optional()
             .map_err(Error::ledger)
+    }
+
+    /// The nodes that could hold a secret by now.
+    pub fn exposed(&mut self) -> Result<Vec<String>> {
+        Ok(self.session.state()?.1)
     }
 
     /// Whether every one of the edges is already in force.

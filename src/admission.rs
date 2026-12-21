@@ -4,6 +4,7 @@ use crate::kernel::{Decision, Kernel};
 use crate::ledger::{History, Live};
 use crate::plan::{Change, Edge, Origin, Plan, Presence, alike, validate_name};
 use serde_json::Value;
+use std::fs;
 use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 
@@ -29,9 +30,7 @@ impl Grant {
     /// nothing and was worked out from nothing that needs recording. The subject joins the
     /// nodes the catalog names and must not be mistaken for one.
     pub fn plan(&self, catalog: &Catalog) -> Result<(Origin, Option<Plan>)> {
-        let sources = catalog.sources();
-        let mut sinks = catalog.sinks();
-        sinks.push(PUBLIC.to_string());
+        let (sources, sinks) = (catalog.sources(), sinks(catalog));
         let mut nodes = catalog.nodes();
 
         let subject = &self.subject;
@@ -48,7 +47,7 @@ impl Grant {
         nodes.push(subject.clone());
 
         let origin = Origin {
-            catalog: catalog.digest().to_string(),
+            catalog: catalog.text().to_string(),
             released: catalog.released(),
             subject: subject.clone(),
             presence: self.presence,
@@ -82,21 +81,21 @@ pub enum Ruling {
 }
 
 /// The gate's hold on its ledger.
-#[derive(Default)]
 struct Held {
+    /// None after an error, when it may not match its file.
     live: Option<Live>,
     /// How many entries the ledger last held here, and their head. A file that no longer
     /// holds them has forgotten grants, so it is not recorded to.
-    seen: Option<(usize, String)>,
+    seen: (usize, String),
 }
 
 impl Held {
-    fn keep(&mut self, live: Option<Live>) {
-        if let Some(live) = &live {
-            let history = live.history();
-            self.seen = Some((history.entries.len(), history.head.clone()));
+    fn new(live: Live) -> Self {
+        let history = live.history();
+        Self {
+            seen: (history.entries.len(), history.head.clone()),
+            live: Some(live),
         }
-        self.live = live;
     }
 }
 
@@ -104,76 +103,89 @@ impl Held {
 pub struct Gate {
     kernel: Kernel,
     catalog: Catalog,
-    ledger: PathBuf,
+    path: PathBuf,
     /// Holding the ledger is what makes the gate its one writer in this process.
     held: Mutex<Held>,
 }
 
+fn sinks(catalog: &Catalog) -> Vec<String> {
+    let mut sinks = catalog.sinks();
+    sinks.push(PUBLIC.to_string());
+    sinks
+}
+
 impl Gate {
-    /// The ledger is started by the first grant that is recorded.
-    pub fn new(kernel: Kernel, catalog: Catalog, ledger: PathBuf) -> Self {
-        Self {
+    /// Makes a ledger with what a first turn records in it. There is none if the turn fails.
+    /// This is the only way a gate comes to a new ledger: one that is missing was lost.
+    pub fn create<T>(
+        kernel: Kernel,
+        catalog: Catalog,
+        path: PathBuf,
+        first: impl FnOnce(&mut Turn) -> Result<T>,
+    ) -> Result<(Self, T)> {
+        let made_here = !path.exists();
+        let text = catalog.text().to_string();
+        let mut live = Live::create(&kernel, &path, catalog.sources(), sinks(&catalog), text)?;
+        let mut turn = Turn {
+            catalog: &catalog,
+            live: &mut live,
+        };
+        let done = first(&mut turn);
+        if done.is_err() && made_here {
+            // Nobody can have started a ledger in it, as it is still held.
+            let _ = fs::remove_file(&path);
+        }
+        let done = done?;
+        live.commit()?;
+        let gate = Self {
             kernel,
             catalog,
-            ledger,
-            held: Mutex::default(),
+            path,
+            held: Mutex::new(Held::new(live)),
+        };
+        Ok((gate, done))
+    }
+
+    /// Opens the ledger and has the kernel decide its history again.
+    pub fn open(kernel: Kernel, catalog: Catalog, path: PathBuf) -> Result<Self> {
+        let live = Live::open(&kernel, &path)?;
+        // A ledger of another catalog would refuse every grant. Better to say so now.
+        if live.history().catalog() != Some(catalog.text()) {
+            return error::invalid("the ledger was started with another catalog");
         }
+        Ok(Self {
+            kernel,
+            catalog,
+            path,
+            held: Mutex::new(Held::new(live)),
+        })
     }
 
     pub fn catalog(&self) -> &Catalog {
         &self.catalog
     }
 
-    /// Opens the ledger and has the kernel decide its history again. The number of entries
-    /// it holds, or none if it has not been started.
-    pub fn open(&self) -> Result<Option<usize>> {
-        let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        let live = self.reopen(&held)?;
-        // A ledger of another catalog would refuse every grant. Better to say so now.
-        if let Some(live) = &live {
-            if live.history().catalog() != Some(self.catalog.digest()) {
-                return error::invalid("the ledger was started with another catalog");
-            }
+    /// Opens the ledger from its file again, which must still hold what it held here before.
+    fn reopen(&self, (entries, head): &(usize, String)) -> Result<Live> {
+        let forgotten = "the ledger no longer holds what was recorded to it";
+        if !self.path.exists() {
+            return error::ledger(forgotten);
         }
-        let entries = live.as_ref().map(|live| live.history().entries.len());
-        held.keep(live);
-        Ok(entries)
-    }
-
-    /// Opens the ledger from its file, which must still hold what it held here before.
-    fn reopen(&self, held: &Held) -> Result<Option<Live>> {
-        let live = Live::open(&self.kernel, &self.ledger)?;
-        let Some((entries, head)) = &held.seen else {
-            return Ok(live);
-        };
-        match &live {
-            Some(live) if live.holds(*entries, head)? => {}
-            _ => return error::ledger("the ledger no longer holds what was recorded to it"),
+        let live = Live::open(&self.kernel, &self.path)?;
+        match live.holds(*entries, head)? {
+            true => Ok(live),
+            false => error::ledger(forgotten),
         }
-        Ok(live)
-    }
-
-    /// Records something about a node, or the fleet, that changes no edge. The revision that
-    /// records it.
-    pub fn note(&self, node: &str, basis: &Value) -> Result<usize> {
-        self.turn(|turn| turn.note(node, basis))
     }
 
     /// The head the ledger had once it held this many entries.
     pub fn head_at(&self, revision: usize) -> Result<Option<String>> {
-        self.turn(|turn| {
-            Ok(turn
-                .live
-                .as_ref()
-                .map(|live| live.head_at(revision))
-                .transpose()?
-                .flatten())
-        })
+        self.turn(|turn| turn.live.head_at(revision))
     }
 
-    /// Reads the recorded history, if the ledger was started.
-    pub fn history<T>(&self, read: impl Fn(&History) -> T) -> Result<Option<T>> {
-        self.turn(|turn| Ok(turn.history().map(&read)))
+    /// Reads the recorded history.
+    pub fn history<T>(&self, read: impl FnOnce(&History) -> T) -> Result<T> {
+        self.turn(|turn| Ok(read(turn.history())))
     }
 
     /// Decides a grant and records the decision. Callers may ask about several at once, and
@@ -184,65 +196,58 @@ impl Gate {
 
     /// Takes a turn at the ledger, which nobody else writes to until it is over. It starts
     /// from all that is recorded by then, also by another process. What it records is kept
-    /// if it succeeds, all of it, and nothing if not. The action runs again if another
-    /// process started the ledger meanwhile, so it must do nothing else.
-    pub fn turn<T>(&self, action: impl Fn(&mut Turn) -> Result<T>) -> Result<T> {
+    /// if it succeeds, all of it, and nothing if not.
+    pub fn turn<T>(&self, action: impl FnOnce(&mut Turn) -> Result<T>) -> Result<T> {
         // A panic while the lock was held left the ledger as its last transaction did.
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        for _ in 0..3 {
-            // What is held is dropped on any error, since it may then not match the file.
-            let live = match held.live.take() {
-                Some(live) => Some(live),
-                None => self.reopen(&held)?,
-            };
-            let live = match live {
-                Some(mut live) => match live.begin(&self.ledger)? {
-                    true => Some(live),
-                    // Another file is in its place, or the file lost what it held.
-                    false => continue,
-                },
-                None => None,
-            };
-            let mut turn = Turn {
-                gate: self,
-                live,
-                overtaken: false,
-            };
-            let done = action(&mut turn);
-            if turn.overtaken {
-                continue;
+        // What is held is dropped on any error, since it may then not match the file.
+        let mut live = match held.live.take() {
+            Some(live) => live,
+            None => self.reopen(&held.seen)?,
+        };
+        if !live.begin(&self.path)? {
+            // Another file is in its place, or the file lost what it held.
+            live = self.reopen(&held.seen)?;
+            if !live.begin(&self.path)? {
+                return error::ledger("the ledger is being replaced by someone else");
             }
-            let done = done?;
-            if let Some(live) = &mut turn.live {
-                live.commit()?;
-            }
-            held.keep(turn.live);
-            return Ok(done);
         }
-        error::ledger("the ledger is being replaced by someone else")
-    }
-
-    fn plan(&self, nodes: Vec<String>, change: Change, origin: &Origin) -> Result<Plan> {
-        let mut sinks = self.catalog.sinks();
-        sinks.push(PUBLIC.to_string());
-        Plan::changing(self.catalog.sources(), sinks, nodes, change, origin.clone())
+        let mut turn = Turn {
+            catalog: &self.catalog,
+            live: &mut live,
+        };
+        let done = action(&mut turn)?;
+        live.commit()?;
+        *held = Held::new(live);
+        Ok(done)
     }
 }
 
 /// The ledger while one caller has it. What is recorded in a turn follows on all that the
 /// turn could read.
 pub struct Turn<'a> {
-    gate: &'a Gate,
-    live: Option<Live>,
-    /// Whether another process started the ledger since the turn began without one. The
-    /// turn is then taken again.
-    overtaken: bool,
+    catalog: &'a Catalog,
+    live: &'a mut Live,
 }
 
 impl Turn<'_> {
-    /// The recorded history, if the ledger was started.
-    pub fn history(&self) -> Option<&History> {
-        self.live.as_ref().map(Live::history)
+    pub fn catalog(&self) -> &Catalog {
+        self.catalog
+    }
+
+    pub fn history(&self) -> &History {
+        self.live.history()
+    }
+
+    /// The nodes that could hold a secret by now.
+    pub fn exposed(&mut self) -> Result<Vec<String>> {
+        self.live.exposed()
+    }
+
+    fn plan(&self, nodes: Vec<String>, change: Change, origin: &Origin) -> Result<Plan> {
+        let catalog = self.catalog;
+        let (sources, sinks) = (catalog.sources(), sinks(catalog));
+        Plan::changing(sources, sinks, nodes, change, origin.clone())
     }
 
     /// Decides a grant and records the decision.
@@ -251,7 +256,7 @@ impl Turn<'_> {
     /// to make it. The ledger then holds a grant that is not in force, which can only
     /// reject more.
     pub fn decide(&mut self, grant: &Grant) -> Result<Ruling> {
-        match grant.plan(&self.gate.catalog) {
+        match grant.plan(self.catalog) {
             Ok((origin, plan)) => self.put(&origin, plan.as_ref(), grant.news),
             Err(reason) => Ok(Ruling::Unresolved(reason.to_string())),
         }
@@ -261,8 +266,8 @@ impl Turn<'_> {
     /// records it.
     pub fn note(&mut self, node: &str, basis: &Value) -> Result<usize> {
         let origin = self.origin(node, Presence::Any, basis);
-        let nodes = self.gate.catalog.nodes();
-        let plan = self.gate.plan(nodes, Change::Add(Vec::new()), &origin)?;
+        let nodes = self.catalog.nodes();
+        let plan = self.plan(nodes, Change::Add(Vec::new()), &origin)?;
         match self.put(&origin, Some(&plan), true)? {
             Ruling::Approved { revision, .. } => Ok(revision),
             Ruling::Unresolved(reason) => error::invalid(reason),
@@ -276,24 +281,23 @@ impl Turn<'_> {
     ///
     /// What the subject could have learned, and passed on, stays as it was.
     pub fn retire(&mut self, subject: &str, basis: &Value) -> Result<Option<usize>> {
-        let edges = self.history().map(|history| history.grants(subject));
-        let edges: Vec<Edge> = edges.unwrap_or_default().into_iter().collect();
-        let origin = self.origin(subject, Presence::Known, basis);
-        let Some(live) = self.live.as_mut().filter(|_| !edges.is_empty()) else {
+        let edges: Vec<Edge> = self.history().grants(subject).into_iter().collect();
+        if edges.is_empty() {
             return Ok(None);
-        };
-        let mut nodes = self.gate.catalog.nodes();
+        }
+        let origin = self.origin(subject, Presence::Known, basis);
+        let mut nodes = self.catalog.nodes();
         nodes.push(subject.to_string());
-        let plan = self.gate.plan(nodes, Change::Remove(edges), &origin)?;
-        let admission = live.record(&plan)?;
+        let plan = self.plan(nodes, Change::Remove(edges), &origin)?;
+        let admission = self.live.record(&plan)?;
         Ok(Some(admission.baseline + 1))
     }
 
     /// Where a change of a subject that is made here comes from.
     fn origin(&self, subject: &str, presence: Presence, basis: &Value) -> Origin {
         Origin {
-            catalog: self.gate.catalog.digest().to_string(),
-            released: self.gate.catalog.released(),
+            catalog: self.catalog.text().to_string(),
+            released: self.catalog.released(),
             subject: subject.to_string(),
             presence,
             typed: false,
@@ -301,38 +305,19 @@ impl Turn<'_> {
         }
     }
 
-    /// Puts a planned grant to the ledger, starting it if there is none.
+    /// Puts a planned grant to the ledger.
     fn put(&mut self, origin: &Origin, plan: Option<&Plan>, news: bool) -> Result<Ruling> {
-        // A ledger that was not started holds nothing.
-        let accepted = match self.history() {
-            Some(history) => {
-                let added = plan.map(Plan::added).unwrap_or_default();
-                history.accepts(Some(origin), &added)
-            }
-            None if origin.presence == Presence::Known => error::ledger(format!(
-                "{} is not in the ledger, so it is new",
-                origin.subject
-            )),
-            None => Ok(()),
-        };
-        if let Err(reason) = accepted {
+        let added = plan.map(Plan::added).unwrap_or_default();
+        if let Err(reason) = self.history().accepts(Some(origin), &added) {
             return Ok(Ruling::Unresolved(reason.to_string()));
         }
         let Some(plan) = plan else {
             return Ok(Ruling::Unaffected);
         };
-        if self.live.is_none() {
-            let Some(started) = Live::create(&self.gate.kernel, &self.gate.ledger, plan)? else {
-                // What it holds was not read.
-                self.overtaken = true;
-                return error::ledger("the ledger was started by someone else");
-            };
-            self.live = Some(started);
-        }
-        let live = self.live.as_mut().expect("the ledger was started");
+        let live = &mut *self.live;
         // The same grant is often asked for again. What is already in force needs no
         // decision and no entry.
-        if !news && live.granted(&plan.added())? {
+        if !news && live.granted(&added)? {
             return Ok(Ruling::Unaffected);
         }
         // A caller that is refused tends to ask again. The refusal stands while nothing has

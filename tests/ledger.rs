@@ -1,6 +1,9 @@
 mod common;
 
 use common::run;
+use piecemeal::Kernel;
+use piecemeal::catalog::Catalog;
+use piecemeal::openshell::{Adapter, Mode};
 use rusqlite::Connection;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
@@ -786,11 +789,11 @@ fn a_policy_is_decided_against_what_earlier_policies_were_granted() {
     assert_eq!(status(&rebased)["revision"], 2);
     refused(
         &rebase(&ledger, &catalog, &rebased),
-        "there is a file here already",
+        "there is a ledger here already",
     );
     refused(
         &rebase(&plain, &catalog, &scratch.file("never.sqlite")),
-        "revision 1 was not decided from a policy",
+        "this ledger was not started with a catalog",
     );
     assert!(!scratch.file("never.sqlite").exists());
 
@@ -1029,6 +1032,16 @@ fn a_reviewed_export_is_released_for_one_sink() {
             config,
         ])
     };
+    // A release does not start a ledger: one that is missing was lost.
+    let ledger = state.join("ledger.sqlite");
+    refused(
+        &declassify(&digest, "release-collector"),
+        "there is no ledger here",
+    );
+    assert!(!ledger.exists());
+    let kernel = Kernel::at(fs::canonicalize("dist/libexec/piecemeal/kernel").unwrap());
+    let listed = Catalog::read(fs::File::open(&catalog).unwrap()).unwrap();
+    Adapter::start(kernel, listed, ledger.clone(), Mode::Enforcing).unwrap();
     refused(
         &declassify("sha256:00", "release-collector"),
         "is not the digest of",
@@ -1045,14 +1058,23 @@ fn a_reviewed_export_is_released_for_one_sink() {
     for unsaid in &unsaid {
         refused(unsaid, "a release needs a reason");
     }
-    let ledger = state.join("ledger.sqlite");
-    assert!(!ledger.exists());
+    // The directory of a sink is not another's, and nothing is recorded for one that is.
+    let released = state.join("released");
+    fs::create_dir_all(released.join("other")).unwrap();
+    let link = released.join("release-collector");
+    std::os::unix::fs::symlink(released.join("other"), &link).unwrap();
+    refused(
+        &declassify(&digest, "release-collector"),
+        "this is not a directory",
+    );
+    assert_eq!(status(&ledger)["revision"], 1);
+    fs::remove_file(&link).unwrap();
     let mode =
         std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&state).unwrap().permissions());
     assert_eq!(mode & 0o777, 0o700);
     let released = said(&declassify(&digest, "release-collector"));
     assert!(
-        released.contains(&format!("Released {id} for release-collector · revision 1")),
+        released.contains(&format!("Released {id} for release-collector · revision 2")),
         "{released}"
     );
     assert!(said(&declassify(&digest, "release-collector")).contains("it was released before"));
@@ -1064,8 +1086,8 @@ fn a_reviewed_export_is_released_for_one_sink() {
         "release notes\n"
     );
     assert!(!served.join("record.txt").exists());
-    assert_eq!(status(&ledger)["revision"], 1);
-    let explained = said(&cli(&["explain", "1"], &ledger, ""));
+    assert_eq!(status(&ledger)["revision"], 2);
+    let explained = said(&cli(&["explain", "2"], &ledger, ""));
     assert!(
         explained.contains(&format!("the release of {id} ({digest})")),
         "{explained}"

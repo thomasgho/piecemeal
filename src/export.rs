@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -323,6 +323,26 @@ fn clear(path: &Path) -> std::io::Result<()> {
         Err(error) => Err(error),
         Ok(there) if there.is_dir() => fs::remove_dir_all(path),
         Ok(_) => fs::remove_file(path),
+    }
+}
+
+/// Fails if files could not be put in the directory that serves a sink, before a release is
+/// recorded: one that is a link leads out of its sink's place, and one on another file system
+/// than the directory it is in cannot be changed in one step.
+pub fn check_served(directory: &Path) -> Result<()> {
+    let found = match fs::symlink_metadata(directory) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        found => found.map_err(Error::ledger)?,
+    };
+    if !found.is_dir() {
+        return error::invalid("this is not a directory. Remove it, and releases are put in one");
+    }
+    let beside = fs::metadata(directory.parent().unwrap_or(directory)).map_err(Error::ledger)?;
+    match beside.dev() == found.dev() {
+        true => Ok(()),
+        false => error::invalid(
+            "this is on another file system than the directory it is in. Mount that one instead",
+        ),
     }
 }
 

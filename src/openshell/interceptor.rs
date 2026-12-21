@@ -30,7 +30,6 @@ const CONTRACT: &str = "openshell.gateway-interceptor.contract";
 const MAX_PATCHES: usize = 256;
 const UNSAFE_FLOW: &str = "PM001";
 const UNRESOLVED: &str = "PM002";
-const PROBED: &str = "PM003";
 
 pub struct Interceptor {
     adapter: Adapter,
@@ -274,7 +273,7 @@ impl Interceptor {
         let head = head.unwrap_or_else(|| "of another ledger".to_string());
         Ok(Some(InterceptorResult {
             allowed: false,
-            reason: format!("{PROBED}: {}", prune::answer(revision, &head)),
+            reason: prune::answer(revision, &head),
             status_code: "ABORTED".into(),
             ..self.answer("probed", None, None)
         }))

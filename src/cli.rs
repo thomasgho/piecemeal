@@ -225,11 +225,14 @@ enum Loaded {
     Nothing(Origin, String),
 }
 
-fn load(input: &Input, ledger: Option<&Ledger>) -> Result<Loaded> {
+/// What was asked, and the ledger to decide it against. A policy is read with the ledger,
+/// which says what sandbox a name stands for, so the ledger is held to the head it had then.
+fn load(input: &Input, ledger: Option<&Ledger>) -> Result<(Loaded, Option<Ledger>)> {
+    let mut held = ledger.cloned();
     let (sandbox, presence, policy, catalog) = match input {
         Input::Plan(path) => {
             let name = path.display().to_string();
-            return Ok(Loaded::Plan(read(path)?, name, Vec::new()));
+            return Ok((Loaded::Plan(read(path)?, name, Vec::new()), held));
         }
         Input::Policy {
             sandbox,
@@ -245,7 +248,11 @@ fn load(input: &Input, ledger: Option<&Ledger>) -> Result<Loaded> {
     // A ledger kept for a gateway may say that the name stands for a new sandbox by now.
     let recorded = ledger.filter(|ledger| ledger.path.exists());
     let recorded = recorded.map(|ledger| named(&ledger.path, ledger::recorded(ledger)));
-    let sandbox = &match recorded.transpose()? {
+    let recorded = recorded.transpose()?;
+    if let (Some(held), Some(history)) = (&mut held, &recorded) {
+        held.head = Some(history.head.clone());
+    }
+    let sandbox = &match recorded {
         Some(history) if history.catalog().is_some() => openshell::node(&history, sandbox)?,
         _ => sandbox.clone(),
     };
@@ -262,13 +269,14 @@ fn load(input: &Input, ledger: Option<&Ledger>) -> Result<Loaded> {
         Err(Failure::Invalid(error)) => return named(policy, error::invalid(error)),
         Err(Failure::Unresolved(reason)) => return named(policy, error::unresolved(reason)),
     };
-    match named(policy, grant.plan(&classified))? {
+    let loaded = match named(policy, grant.plan(&classified))? {
         (_, Some(plan)) => {
             let unlisted = openshell::unlisted(&classified, &document);
-            Ok(Loaded::Plan(plan, title, unlisted))
+            Loaded::Plan(plan, title, unlisted)
         }
-        (origin, None) => Ok(Loaded::Nothing(origin, title)),
-    }
+        (origin, None) => Loaded::Nothing(origin, title),
+    };
+    Ok((loaded, held))
 }
 
 /// Without a ledger there is no sandbox whose policy could change.
@@ -324,7 +332,9 @@ fn verdict(decisions: &[Decision]) -> ExitCode {
 }
 
 fn check(input: &Input, ledger: Option<&Ledger>, format: Format) -> Result<ExitCode> {
-    let (plan, name, unlisted) = match load(input, ledger)? {
+    let (loaded, ledger) = load(input, ledger)?;
+    let ledger = ledger.as_ref();
+    let (plan, name, unlisted) = match loaded {
         Loaded::Plan(plan, name, unlisted) => (plan, name, unlisted),
         Loaded::Nothing(origin, title) => return nothing(&origin, &title, ledger, format),
     };
@@ -369,7 +379,9 @@ fn check(input: &Input, ledger: Option<&Ledger>, format: Format) -> Result<ExitC
 }
 
 fn record(input: &Input, ledger: &Ledger, create: bool, format: Format) -> Result<ExitCode> {
-    let (plan, name, unlisted) = match load(input, Some(ledger))? {
+    let (loaded, held) = load(input, Some(ledger))?;
+    let ledger = held.as_ref().unwrap_or(ledger);
+    let (plan, name, unlisted) = match loaded {
         Loaded::Plan(plan, name, unlisted) => (plan, name, unlisted),
         Loaded::Nothing(_, title) if create => {
             return error::invalid(format!("{title} reaches nothing, so no ledger is started"));
@@ -401,16 +413,20 @@ fn replace_ledger(ledger: &Ledger, history: &History, out: &Path) -> Result<Path
         .path
         .with_extension(format!("sqlite.{}", &history.head[..12]));
     let aside = || {
-        let linked = match kept.exists() {
-            true => Ok(()),
-            false => std::fs::hard_link(&ledger.path, &kept),
-        };
-        linked.and_then(|()| std::fs::rename(out, &ledger.path))
+        if let Err(error) = std::fs::hard_link(&ledger.path, &kept) {
+            // The same history may have been put aside before.
+            let same = Ledger {
+                path: kept.clone(),
+                head: Some(history.head.clone()),
+            };
+            if error.kind() != io::ErrorKind::AlreadyExists || ledger::recorded(&same).is_err() {
+                return Err(Error::ledger(error).within(kept.display()));
+            }
+        }
+        std::fs::rename(out, &ledger.path).map_err(Error::ledger)
     };
     // `declassify` may write while this runs. What it wrote is then not in the new ledger.
-    let replaced = ledger::while_at(&ledger.path, &history.head, || {
-        aside().map_err(Error::ledger)
-    });
+    let replaced = ledger::while_at(&ledger.path, &history.head, aside);
     named(&ledger.path, replaced)?;
     Ok(kept)
 }

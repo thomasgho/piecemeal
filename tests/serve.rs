@@ -227,14 +227,21 @@ fn refuses_to_serve(state: &Path, catalog: &str) -> String {
 }
 
 fn revision(state: &Path) -> Value {
+    status(state)["revision"].clone()
+}
+
+fn head(state: &Path) -> String {
+    status(state)["head"].as_str().unwrap().to_string()
+}
+
+fn status(state: &Path) -> Value {
     let ledger = state.join("ledger.sqlite");
     let output = Command::new("dist/bin/piecemeal")
         .args(["status", "--json", "--ledger"])
         .arg(ledger)
         .output()
         .unwrap();
-    let status: Value = serde_json::from_slice(&output.stdout).unwrap();
-    status["revision"].clone()
+    serde_json::from_slice(&output.stdout).unwrap()
 }
 
 #[test]
@@ -602,11 +609,18 @@ fn a_served_ledger_is_decided_again_under_another_catalog() {
     assert!(String::from_utf8_lossy(&serving.stderr).contains("Stop it first"));
 
     let state = served.stop();
-    // What a rebase that was cut short left behind stops the interceptor from starting,
-    // and the next rebase clears it away.
+    // What a rebase that was cut short left behind is cleared away by the next.
     fs::write(state.join("ledger.sqlite.rebased"), "").unwrap();
-    let unfinished = refuses_to_serve(&state, catalog);
-    assert!(unfinished.contains("did not finish"), "{unfinished}");
+    // A file that happens to have the name the ledger is kept under is not taken for it.
+    let ledger = state.join("ledger.sqlite");
+    let backup = format!("ledger.sqlite.{}", &head(&state)[..12]);
+    fs::write(state.join(&backup), "something else").unwrap();
+    let blocked = rebase(&state);
+    assert_eq!(blocked.status.code(), Some(2));
+    let blocked = String::from_utf8_lossy(&blocked.stderr).into_owned();
+    assert!(blocked.contains(&backup), "{blocked}");
+    let before = fs::read(&ledger).unwrap();
+    fs::remove_file(state.join(&backup)).unwrap();
     let decided = rebase(&state);
     let said = String::from_utf8_lossy(&decided.stdout);
     assert!(
@@ -615,15 +629,8 @@ fn a_served_ledger_is_decided_again_under_another_catalog() {
         String::from_utf8_lossy(&decided.stderr)
     );
     assert!(said.contains("Decided 4 entries again"), "{said}");
-    let kept = fs::read_dir(&state).unwrap().filter_map(|entry| entry.ok());
-    let kept: Vec<_> = kept
-        .map(|entry| entry.file_name().into_string().unwrap())
-        .collect();
-    assert!(
-        kept.iter()
-            .any(|name| name.starts_with("ledger.sqlite.") && name.len() == 26),
-        "{kept:?}"
-    );
+    assert_eq!(fs::read(state.join(&backup)).unwrap(), before);
+    assert_ne!(fs::read(&ledger).unwrap(), before);
 
     // Under the old catalog the new ledger is another fleet's, and is not served.
     let message = refuses_to_serve(&state, catalog);

@@ -14,7 +14,7 @@
 //! model decides the same operations under that catalog from nothing, and must agree on
 //! whether the catalog is taken and on the fleet that results.
 
-use piecemeal::admission::{Gate, Ruling};
+use piecemeal::admission::Ruling;
 use piecemeal::catalog::Catalog;
 use piecemeal::ledger::{self, Ledger};
 use piecemeal::openshell::{self, Adapter, Mode};
@@ -811,10 +811,10 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
         let fleet = Fleet::generate(&mut random);
         let path = scratch.join(format!("{seed}.sqlite"));
         let open = || {
-            let gate = Gate::new(Kernel::at(kernel.clone()), fleet.catalog(), path.clone());
+            let (kernel, catalog) = (Kernel::at(kernel.clone()), fleet.catalog());
             let adapter = match path.exists() {
-                true => Adapter::open(gate),
-                false => Adapter::start(gate, Mode::Enforcing),
+                true => Adapter::open(kernel, catalog, path.clone()),
+                false => Adapter::start(kernel, catalog, path.clone(), Mode::Enforcing),
             };
             adapter.unwrap().settling_in(Duration::ZERO)
         };
@@ -910,20 +910,22 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
         // What may hold a secret, and is still there to pass it on, still may.
         let lost = again.as_ref().ok().map(|again| {
             let after = again.exposed(&other, &again.approved);
-            let secrets = (fleet.listed.iter())
-                .filter(|(_, kind, _)| *kind == Kind::Secret)
-                .map(|(name, ..)| name);
-            let secrets: BTreeSet<&String> = secrets.collect();
-            let there = |node: &String| {
-                !node.contains('/')
-                    || model
-                        .approved
-                        .iter()
-                        .any(|(from, to)| from == node || to == node)
+            // A place that data could have come from holds it whatever it is called.
+            let host = |(name, _, zone): &(String, Kind, &str)| format!("{name}.{zone}");
+            let reached =
+                |name: &String| (model.ever.iter()).any(|(from, to)| from == name || to == name);
+            let places = (fleet.listed.iter())
+                .filter(|(name, ..)| exposed.contains(name) && reached(name))
+                .filter(|place| {
+                    let now = other.listed.iter().find(|found| host(found) == host(place));
+                    !now.is_some_and(|(name, ..)| after.contains(name))
+                });
+            let there = |node: &&String| {
+                let mut ends = model.approved.iter();
+                node.contains('/') && ends.any(|(from, to)| from == *node || to == *node)
             };
-            let lost = exposed.iter().filter(|node| !after.contains(*node));
-            lost.filter(|node| there(node) && !secrets.contains(*node))
-                .count()
+            let sandboxes = exposed.iter().filter(|node| !after.contains(*node));
+            places.count() + sandboxes.filter(there).count()
         });
         match (again, rebased) {
             (Ok(_), Err(error)) if lost > Some(0) => {

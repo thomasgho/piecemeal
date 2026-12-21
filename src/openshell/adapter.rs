@@ -7,10 +7,12 @@ use super::{Failure, Policy, edges, unlisted};
 use crate::admission::{Gate, Grant, Ruling, Turn};
 use crate::catalog::Catalog;
 use crate::error::{self, Result};
+use crate::kernel::Kernel;
 use crate::plan::Presence;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::path::PathBuf;
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -81,6 +83,19 @@ pub(super) fn retire(turn: &mut Turn, record: &Record) -> Result<Option<usize>> 
     Ok(ended)
 }
 
+/// Records what is not about one sandbox.
+pub(super) fn record_for_fleet(turn: &mut Turn, event: Event) -> Result<Ruling> {
+    let record = Record {
+        node: turn.catalog().fleet().to_string(),
+        sandbox: String::new(),
+        event,
+    };
+    Ok(Ruling::Approved {
+        revision: turn.note(&record.node, &record.basis())?,
+        newly_exposed: Vec::new(),
+    })
+}
+
 impl Adapter {
     /// Starts the ledger of a gateway, which is there from then on: a ledger that is missing
     /// later was lost, and does not pass for one that nothing was recorded to yet.
@@ -88,32 +103,28 @@ impl Adapter {
     /// A ledger is started for one mode and keeps to it. While nothing is enforced the
     /// gateway goes on with what is refused, with what could not be classified and with
     /// what it could not ask, so such a ledger holds less than the fleet does.
-    pub fn start(gate: Gate, mode: Mode) -> Result<Self> {
-        gate.open()?;
-        let adapter = Self::new(gate, mode);
-        adapter.turn(|_, turn| match turn.history() {
-            Some(_) => error::ledger("the ledger was started before"),
-            None => adapter.taken(turn, Event::Started { mode }).map(drop),
-        })?;
-        Ok(adapter)
+    pub fn start(kernel: Kernel, catalog: Catalog, path: PathBuf, mode: Mode) -> Result<Self> {
+        let first = |turn: &mut Turn| record_for_fleet(turn, Event::Started { mode });
+        let (gate, _) = Gate::create(kernel, catalog, path, first)?;
+        Ok(Self::new(gate, mode, Names::default()))
     }
 
     /// Opens a ledger that was started, in the mode it was started for.
-    pub fn open(gate: Gate) -> Result<Self> {
-        gate.open()?;
-        let adapter = Self::new(gate, Mode::Enforcing);
-        let mode = adapter.turn(|names, _| match names.mode {
-            Some(mode) => Ok(mode),
+    pub fn open(kernel: Kernel, catalog: Catalog, path: PathBuf) -> Result<Self> {
+        let gate = Gate::open(kernel, catalog, path)?;
+        let mut names = Names::default();
+        gate.turn(|turn| names.resume(0, &turn.history().entries))?;
+        match names.mode {
+            Some(mode) => Ok(Self::new(gate, mode, names)),
             None => error::ledger("the ledger was not started by serving a gateway"),
-        })?;
-        Ok(Self { mode, ..adapter })
+        }
     }
 
-    fn new(gate: Gate, mode: Mode) -> Self {
+    fn new(gate: Gate, mode: Mode, names: Names) -> Self {
         Self {
             gate,
             mode,
-            names: Mutex::default(),
+            names: Mutex::new(names),
             changed: Mutex::default(),
             opened: Instant::now(),
             settles: SETTLES,
@@ -152,30 +163,22 @@ impl Adapter {
     }
 
     /// Takes a turn at the ledger, with the names as its entries add up to.
-    fn turn<T>(&self, action: impl Fn(&Names, &mut Turn) -> Result<T>) -> Result<T> {
-        self.gate
-            .turn(|turn| {
-                let mut kept = self.names.lock().unwrap_or_else(PoisonError::into_inner);
-                // Taken out for as long as the turn may fail. What it read is then read again.
-                let mut names = std::mem::take(&mut *kept);
-                if let Some(history) = turn.history() {
-                    // Only what was recorded since is read, so a decision does not cost the
-                    // history.
-                    let from = match names.taken <= history.entries.len() {
-                        true => names.taken,
-                        false => 0,
-                    };
-                    names.resume(from, &history.entries[from..])?;
-                }
-                let done = action(&names, turn)?;
-                *kept = names;
-                Ok(done)
-            })
-            // The ledger may not hold what the names were taken from if it was not written.
-            .inspect_err(|_| {
-                let mut kept = self.names.lock().unwrap_or_else(PoisonError::into_inner);
-                *kept = Names::default();
-            })
+    fn turn<T>(&self, action: impl FnOnce(&Names, &mut Turn) -> Result<T>) -> Result<T> {
+        let mut kept = self.names.lock().unwrap_or_else(PoisonError::into_inner);
+        // Taken out for as long as the turn may fail. The ledger is then read again.
+        let mut names = std::mem::take(&mut *kept);
+        let done = self.gate.turn(|turn| {
+            let entries = &turn.history().entries;
+            // Only what was recorded since is read, so a decision does not cost the history.
+            let from = match names.taken <= entries.len() {
+                true => names.taken,
+                false => 0,
+            };
+            names.resume(from, &entries[from..])?;
+            action(&names, turn)
+        })?;
+        *kept = names;
+        Ok(done)
     }
 
     /// Decides one operation as a gateway hands it to an interceptor before committing it:
@@ -288,7 +291,7 @@ impl Adapter {
                 .filter(|(name, reached)| known.is_wider(name, reached));
             let mut ruling = Ruling::Unaffected;
             for (profile, endpoints) in wider.cloned() {
-                ruling = self.taken(turn, Event::Profile { profile, endpoints })?;
+                ruling = record_for_fleet(turn, Event::Profile { profile, endpoints })?;
             }
             Ok(ruling)
         })
@@ -304,20 +307,7 @@ impl Adapter {
                 return Ok(Ruling::Unaffected);
             }
             let (provider, kind) = (provider.to_string(), kind.to_string());
-            self.taken(turn, Event::Provider { provider, kind })
-        })
-    }
-
-    /// Records what is not about one sandbox, for the fleet.
-    fn taken(&self, turn: &mut Turn, event: Event) -> Result<Ruling> {
-        let record = Record {
-            node: self.gate.catalog().fleet().to_string(),
-            sandbox: String::new(),
-            event,
-        };
-        Ok(Ruling::Approved {
-            revision: turn.note(&record.node, &record.basis())?,
-            newly_exposed: Vec::new(),
+            record_for_fleet(turn, Event::Provider { provider, kind })
         })
     }
 
@@ -340,14 +330,14 @@ impl Adapter {
                 for (profile, covers) in profiles {
                     if names.providers.awaits_import(profile, *covers) {
                         let profile = profile.clone();
-                        self.taken(turn, Event::ProfileImported { profile })?;
+                        record_for_fleet(turn, Event::ProfileImported { profile })?;
                     }
                 }
                 Ok(None)
             }
             Committed::Provided { provider } if names.providers.awaits(provider) => {
                 let provider = provider.clone();
-                self.taken(turn, Event::ProviderCreated { provider })?;
+                record_for_fleet(turn, Event::ProviderCreated { provider })?;
                 Ok(None)
             }
             _ => Ok(None),
@@ -360,8 +350,8 @@ impl Adapter {
         self.turn(|names, turn| {
             let history = turn.history();
             Ok(Standing {
-                revision: history.map_or(0, |history| history.entries.len()),
-                head: history.map_or_else(String::new, |history| history.head.clone()),
+                revision: history.entries.len(),
+                head: history.head.clone(),
                 sandboxes: names.standing(),
             })
         })

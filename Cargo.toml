@@ -63,3 +63,7 @@ required-features = ["openshell"]
 name = "providers"
 test = false
 required-features = ["openshell"]
+
+# The model-based tests decide tens of thousands of operations.
+[profile.test]
+opt-level = 1

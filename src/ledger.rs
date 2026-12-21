@@ -66,14 +66,13 @@ pub struct History {
     protocol: String,
     pub sources: Vec<String>,
     pub sinks: Vec<String>,
-    /// Identifies the catalog the history's policies were read against, if any were.
+    /// The catalog the history was decided with, if it was decided from policies.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     catalog: Option<String>,
     pub entries: Vec<Entry>,
     /// Chains the fleet and every entry in order.
     pub head: String,
-    /// The edges in force that each node is an end of, by the entries that were pushed. A
-    /// history read from a bundle has none.
+    /// The edges in force that each node is an end of.
     #[serde(skip)]
     in_force: HashMap<String, BTreeSet<Edge>>,
 }
@@ -91,7 +90,7 @@ pub struct Admission {
 
 /// The ledger a command works on. With a head, the command stops unless the ledger still has
 /// it, which is the only protection against a file that was replaced or rewritten.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Ledger {
     pub path: PathBuf,
     pub head: Option<String>,
@@ -129,13 +128,13 @@ fn link(previous: &str, parts: [&str; 2]) -> String {
 }
 
 impl History {
-    fn start(plan: &Plan) -> Result<Self> {
+    fn start(sources: Vec<String>, sinks: Vec<String>, catalog: Option<String>) -> Result<Self> {
         let mut history = Self {
             version: FORMAT,
             protocol: PROTOCOL.into(),
-            sources: plan.sources.clone(),
-            sinks: plan.sinks.clone(),
-            catalog: plan.origin.as_ref().map(|origin| origin.catalog.clone()),
+            sources,
+            sinks,
+            catalog,
             entries: Vec::new(),
             head: String::new(),
             in_force: HashMap::new(),
@@ -151,9 +150,17 @@ impl History {
             .read_to_end(&mut data)
             .map_err(Error::ledger)?;
         if data.len() > MAX_BUNDLE as usize {
-            return error::invalid("bundle exceeds 64 MiB");
+            return error::invalid("the bundle exceeds 1 GiB");
         }
-        serde_json::from_slice(&data).map_err(Error::ledger)
+        let mut history: Self = serde_json::from_slice(&data).map_err(Error::ledger)?;
+        for index in 0..history.entries.len() {
+            let entry = &history.entries[index];
+            if matches!(entry.decision, Decision::Approve(_)) {
+                let change = entry.change.clone();
+                history.follow(&change);
+            }
+        }
+        Ok(history)
     }
 
     fn genesis(&self) -> Result<String> {
@@ -190,7 +197,7 @@ impl History {
         Ok(())
     }
 
-    /// What identifies the catalog the history was decided with, if it was decided with one.
+    /// The catalog the history was decided with, as its text, if it was decided with one.
     pub fn catalog(&self) -> Option<&str> {
         self.catalog.as_deref()
     }
@@ -578,8 +585,8 @@ pub fn preview(kernel: &Kernel, ledger: &Ledger, plan: &Plan) -> Result<Admissio
     })
 }
 
-fn initialize(transaction: &Connection, plan: &Plan) -> Result<History> {
-    let history = History::start(plan)?;
+/// Makes an empty database the ledger of a history that has no entries yet.
+fn initialize(transaction: &Connection, history: &History) -> Result<()> {
     transaction
         .execute_batch(&SCHEMA.join(";\n"))
         .map_err(Error::ledger)?;
@@ -600,7 +607,7 @@ fn initialize(transaction: &Connection, plan: &Plan) -> Result<History> {
             ),
         )
         .map_err(Error::ledger)?;
-    Ok(history)
+    Ok(())
 }
 
 /// Makes the file a new ledger is kept in, unless there is one. A ledger describes who can
@@ -679,7 +686,12 @@ fn append(kernel: &Kernel, ledger: &Ledger, plan: &Plan, create: bool) -> Result
         .map_err(Error::ledger)?;
     let mut history = match (load(&transaction)?, create) {
         (Some(history), false) => history,
-        (None, true) => initialize(&transaction, plan)?,
+        (None, true) => {
+            let catalog = plan.origin.as_ref().map(|origin| origin.catalog.clone());
+            let history = History::start(plan.sources.clone(), plan.sinks.clone(), catalog)?;
+            initialize(&transaction, &history)?;
+            history
+        }
         (Some(_), true) => return error::invalid("the ledger already exists"),
         (None, false) => return error::invalid("the ledger is empty; pass --create to start it"),
     };

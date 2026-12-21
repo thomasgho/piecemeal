@@ -1,8 +1,7 @@
 use crate::error::{self, Error, Result};
 use crate::plan::{Edge, alike, validate_name};
 use crate::yaml::{self, Text, counted, counted_map};
-use serde::Deserialize;
-use sha2::{Digest, Sha256};
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::net::Ipv4Addr;
@@ -13,11 +12,18 @@ const MAX_INPUT: u64 = 1024 * 1024;
 pub const PUBLIC: &str = "public";
 
 /// What a listed host and port is, and for a node its name.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "is", rename_all = "snake_case")]
 pub enum Class {
-    Source(String),
-    Store(String),
-    Sink(String),
+    Source {
+        node: String,
+    },
+    Store {
+        node: String,
+    },
+    Sink {
+        node: String,
+    },
     /// Where what was released for a sink is served. It is a node of its own, exposed like
     /// a store if someone who could have read a secret reaches it, since what a policy
     /// calls reading may write. Who reads it may send to `sink` only.
@@ -30,11 +36,13 @@ pub enum Class {
 }
 
 impl Class {
-    /// The node's name, where the place is a node.
-    pub fn name(&self) -> Option<&str> {
+    /// The node the place belongs to, if it is one.
+    pub fn node(&self) -> Option<&str> {
         match self {
-            Self::Source(name) | Self::Store(name) | Self::Sink(name) => Some(name),
-            Self::Released { node, .. } => Some(node),
+            Self::Source { node }
+            | Self::Store { node }
+            | Self::Sink { node }
+            | Self::Released { node, .. } => Some(node),
             Self::Trusted => None,
         }
     }
@@ -72,8 +80,27 @@ pub fn beyond_release(released: &[Released], node: &str, edges: &BTreeSet<Edge>)
 #[derive(Debug)]
 pub struct Catalog {
     fleet: String,
-    places: BTreeMap<(String, u16), Class>,
-    digest: String,
+    places: BTreeMap<Place, Class>,
+    text: String,
+}
+
+/// A host name and a port.
+pub type Place = (String, u16);
+
+/// A catalog as a ledger keeps it: the same text for the same content, however the file it
+/// was read from is laid out.
+#[derive(Serialize, Deserialize)]
+struct Recorded {
+    fleet: String,
+    places: Vec<RecordedPlace>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct RecordedPlace {
+    host: String,
+    port: u16,
+    #[serde(flatten)]
+    class: Class,
 }
 
 #[derive(Deserialize)]
@@ -192,12 +219,19 @@ impl Document {
                 let sink = name.clone();
                 (Class::Released { node, sink }, vec![url])
             });
-            [Some((Class::Sink(name), vec![at.endpoint.0])), released]
+            [
+                Some((Class::Sink { node: name }, vec![at.endpoint.0])),
+                released,
+            ]
         });
-        (secrets.map(move |(name, at)| (Class::Source(name), places(at.endpoint, at.also))))
-            .chain(stores.map(move |(name, at)| (Class::Store(name), places(at.endpoint, at.also))))
-            .chain(sinks.flatten())
-            .chain(trusted.map(|Text(url)| (Class::Trusted, vec![url])))
+        (secrets
+            .map(move |(name, at)| (Class::Source { node: name }, places(at.endpoint, at.also))))
+        .chain(
+            stores
+                .map(move |(name, at)| (Class::Store { node: name }, places(at.endpoint, at.also))),
+        )
+        .chain(sinks.flatten())
+        .chain(trusted.map(|Text(url)| (Class::Trusted, vec![url])))
     }
 }
 
@@ -211,16 +245,6 @@ fn claim(names: &mut BTreeMap<String, String>, name: &str) -> Result<()> {
         )),
         None => Ok(()),
     }
-}
-
-/// Maps keep their entries in order, so a catalog has one digest however it is laid out.
-fn digest(fleet: &str, places: &BTreeMap<(String, u16), Class>) -> String {
-    let mut digest = Sha256::new();
-    digest.update(format!("{fleet}\n"));
-    for ((host, port), class) in places {
-        digest.update(format!("{host}:{port} {class:?}\n"));
-    }
-    crate::hex(&digest.finalize())
 }
 
 fn origin(url: &str) -> Result<(String, u16)> {
@@ -261,7 +285,7 @@ impl Catalog {
         let mut names = BTreeMap::from([(alike(PUBLIC), PUBLIC.to_string())]);
         let mut places = BTreeMap::new();
         for (class, urls) in document.listed() {
-            if let Some(name) = class.name() {
+            if let Some(name) = class.node() {
                 claim(&mut names, name)?;
             }
             for url in urls {
@@ -271,21 +295,54 @@ impl Catalog {
                 }
             }
         }
-        let digest = digest(&fleet, &places);
-        Ok(Self {
+        Ok(Self::new(fleet, places))
+    }
+
+    fn new(fleet: String, places: BTreeMap<Place, Class>) -> Self {
+        let recorded = Recorded {
+            fleet: fleet.clone(),
+            // A map keeps its entries in order.
+            places: (places.iter())
+                .map(|((host, port), class)| RecordedPlace {
+                    host: host.clone(),
+                    port: *port,
+                    class: class.clone(),
+                })
+                .collect(),
+        };
+        let text = serde_json::to_string(&recorded).expect("a catalog is plain data");
+        Self {
             fleet,
             places,
-            digest,
-        })
+            text,
+        }
+    }
+
+    /// The catalog a ledger was decided with. Text this version would not write could mean
+    /// something else.
+    pub fn from_recorded(text: &str) -> Result<Self> {
+        let unknown = || Error::ledger("the ledger's catalog is not one this version reads");
+        let recorded: Recorded = serde_json::from_str(text).map_err(|_| unknown())?;
+        let places = recorded.places.into_iter();
+        let places = places.map(|place| ((place.host, place.port), place.class));
+        let catalog = Self::new(recorded.fleet, places.collect());
+        match catalog.text == text {
+            true => Ok(catalog),
+            false => Err(unknown()),
+        }
     }
 
     pub fn fleet(&self) -> &str {
         &self.fleet
     }
 
-    /// Identifies the fleet and what the catalog says each place is.
-    pub fn digest(&self) -> &str {
-        &self.digest
+    /// The fleet and what the catalog says each place is, as a ledger keeps it.
+    pub fn text(&self) -> &str {
+        &self.text
+    }
+
+    pub fn places(&self) -> impl Iterator<Item = (&Place, &Class)> {
+        self.places.iter()
     }
 
     pub fn find(&self, host: &str, port: u16) -> Option<&Class> {
@@ -309,16 +366,16 @@ impl Catalog {
     /// The names of the catalog's nodes of one kind.
     fn names(&self, kind: fn(&Class) -> bool) -> Vec<String> {
         let of_kind = self.places.values().filter(|class| kind(class));
-        let names: BTreeSet<&str> = of_kind.filter_map(Class::name).collect();
+        let names: BTreeSet<&str> = of_kind.filter_map(Class::node).collect();
         names.into_iter().map(String::from).collect()
     }
 
     pub fn sources(&self) -> Vec<String> {
-        self.names(|class| matches!(class, Class::Source(_)))
+        self.names(|class| matches!(class, Class::Source { .. }))
     }
 
     pub fn stores(&self) -> Vec<String> {
-        self.names(|class| matches!(class, Class::Store(_)))
+        self.names(|class| matches!(class, Class::Store { .. }))
     }
 
     /// The nodes that hold what was released, each with the sink it was released for.
@@ -343,13 +400,13 @@ impl Catalog {
     /// The host and port of a sink, or of where its releases are served. Each has one.
     pub fn place(&self, node: &str) -> Option<String> {
         let mut places = self.places.iter();
-        let ((host, port), _) = places.find(|(_, class)| class.name() == Some(node))?;
+        let ((host, port), _) = places.find(|(_, class)| class.node() == Some(node))?;
         Some(format!("{host}:{port}"))
     }
 
     /// The named sinks. `PUBLIC` is a sink besides.
     pub fn sinks(&self) -> Vec<String> {
-        self.names(|class| matches!(class, Class::Sink(_)))
+        self.names(|class| matches!(class, Class::Sink { .. }))
     }
 }
 
@@ -366,12 +423,21 @@ mod tests {
         for (host, class) in [
             (
                 "customers.internal.test",
-                Class::Source("customer-data".into()),
+                Class::Source {
+                    node: "customer-data".into(),
+                },
             ),
-            ("docs.internal.test", Class::Store("docs".into())),
+            (
+                "docs.internal.test",
+                Class::Store {
+                    node: "docs".into(),
+                },
+            ),
             (
                 "collector.public.test",
-                Class::Sink("release-collector".into()),
+                Class::Sink {
+                    node: "release-collector".into(),
+                },
             ),
             ("inference.internal.test", Class::Trusted),
         ] {
@@ -379,14 +445,19 @@ mod tests {
             assert_eq!(catalog.find(host, 80), None);
         }
 
-        // The digest follows what the catalog says, not how it is laid out.
+        // The text follows what the catalog says, not how the file is laid out.
         let moved = RELEASE.replace("default: public\n", "").replacen(
             "version: 1",
             "default: public\nversion: 1",
             1,
         );
         let same = Catalog::read(moved.as_bytes()).unwrap();
-        assert_eq!(same.digest(), catalog.digest());
+        let recorded = Catalog::from_recorded(catalog.text()).unwrap();
+        assert!(recorded.places().eq(catalog.places()) && recorded.fleet() == "release");
+        for other in [format!("{} ", catalog.text()), "{}".into(), "0".repeat(64)] {
+            assert!(Catalog::from_recorded(&other).is_err(), "{other}");
+        }
+        assert_eq!(same.text(), catalog.text());
         for (old, new) in [
             ("fleet: release", "fleet: other"),
             ("  docs:", "  wiki:"),
@@ -395,7 +466,7 @@ mod tests {
         ] {
             assert!(RELEASE.contains(old), "{old}");
             let changed = Catalog::read(RELEASE.replacen(old, new, 1).as_bytes()).unwrap();
-            assert_ne!(changed.digest(), catalog.digest(), "{new}");
+            assert_ne!(changed.text(), catalog.text(), "{new}");
         }
     }
 
@@ -424,7 +495,7 @@ mod tests {
         assert_eq!(catalog.released(), [served]);
         assert_eq!(catalog.nodes(), ["docs", "release-collector.releases"]);
         assert_eq!(catalog.sinks(), ["release-collector"]);
-        assert_ne!(catalog.digest(), plain.digest());
+        assert_ne!(catalog.text(), plain.text());
 
         // The node's name is taken like any other.
         let taken = serving.replace("  docs:", "  release-collector.releases:");
@@ -532,7 +603,9 @@ mod tests {
         let catalog = Catalog::read(address.as_bytes()).unwrap();
         assert_eq!(
             catalog.find("10.0.5.20", 443),
-            Some(&Class::Store("docs".into()))
+            Some(&Class::Store {
+                node: "docs".into()
+            })
         );
     }
 }

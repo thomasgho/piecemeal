@@ -3,7 +3,6 @@
 use super::release::catalog;
 use super::{LEDGER, named, print, private_directory};
 use piecemeal::Kernel;
-use piecemeal::admission::Gate;
 use piecemeal::error::{self, Result};
 use piecemeal::openshell::{self, Adapter, Gone, Openshell};
 use std::path::Path;
@@ -15,8 +14,8 @@ pub(super) fn prune(state: &Path, config: &Path, gateway: &str) -> Result<ExitCo
         return named(&ledger, error::invalid("there is no ledger here"));
     }
     let state = &private_directory(state)?;
-    let gate = Gate::new(Kernel::bundled()?, catalog(config)?, ledger);
-    let adapter = named(state, Adapter::open(gate))?;
+    let opened = Adapter::open(Kernel::bundled()?, catalog(config)?, ledger);
+    let adapter = named(state, opened)?;
     let openshell = Openshell {
         command: Path::new("openshell"),
         gateway,

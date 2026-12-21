@@ -3,8 +3,8 @@
 //! is then served where the catalog says releases for the sink are, and a sandbox whose
 //! policy reads it is decided like any other.
 
+use super::adapter::Adapter;
 use super::record::{Event, Record};
-use crate::admission::Gate;
 use crate::error::{self, Error, Result};
 use crate::kernel::Decision;
 use crate::ledger::{Entry, History};
@@ -42,7 +42,8 @@ fn released_before(history: &History, node: &str, release: &Release) -> bool {
 
 /// Records a release. The revision that records it, or none if these bytes were released
 /// for the sink before: that needs no second release.
-pub fn release(gate: &Gate, release: &Release) -> Result<Option<usize>> {
+pub fn release(adapter: &Adapter, release: &Release) -> Result<Option<usize>> {
+    let gate = adapter.gate();
     let served = gate.catalog().released();
     let Some(served) = served
         .into_iter()
@@ -74,15 +75,10 @@ pub fn release(gate: &Gate, release: &Release) -> Result<Option<usize>> {
             served: from,
         },
     };
-    // A ledger of another catalog says nothing of this one's sinks.
-    gate.open()?;
     gate.turn(|turn| {
-        let told = turn
-            .history()
-            .is_some_and(|history| released_before(history, &record.node, release));
-        match told {
-            true => Ok(None),
-            false => turn.note(&record.node, &record.basis()).map(Some),
+        if released_before(turn.history(), &record.node, release) {
+            return Ok(None);
         }
+        turn.note(&record.node, &record.basis()).map(Some)
     })
 }

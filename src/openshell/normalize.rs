@@ -91,14 +91,13 @@ impl Pattern {
 fn granted(class: &Class, sandbox: &str) -> Vec<Edge> {
     let sandbox = || sandbox.to_string();
     match class {
-        Class::Source(name) => vec![[name.clone(), sandbox()]],
-        Class::Sink(name) => vec![[sandbox(), name.clone()]],
+        Class::Source { node } => vec![[node.clone(), sandbox()]],
+        Class::Sink { node } => vec![[sandbox(), node.clone()]],
         // A store can be read back by anyone who reaches it, so what is sent to it counts
         // even where the policy allows reading only.
-        Class::Store(name) | Class::Released { node: name, .. } => {
-            vec![[name.clone(), sandbox()], [sandbox(), name.clone()]]
+        Class::Store { node } | Class::Released { node, .. } => {
+            vec![[node.clone(), sandbox()], [sandbox(), node.clone()]]
         }
-
         Class::Trusted => vec![],
     }
 }

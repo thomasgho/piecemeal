@@ -2,11 +2,10 @@
 
 use super::{LEDGER, exclusive, named, print, private_directory};
 use piecemeal::Kernel;
-use piecemeal::admission::Gate;
 use piecemeal::catalog::Catalog;
 use piecemeal::error::{self, Error, Result};
 use piecemeal::export::{self, Manifest};
-use piecemeal::openshell::{self, Release};
+use piecemeal::openshell::{self, Adapter, Release};
 use std::fs::File;
 use std::os::unix::fs::MetadataExt;
 use std::path::Path;
@@ -118,7 +117,10 @@ pub(super) fn declassify(
     if manifest.digest() != digest {
         return error::invalid(format!("{digest} is not the digest of {id}"));
     }
-    let gate = Gate::new(Kernel::bundled()?, catalog(config)?, state.join(LEDGER));
+    let opened = Adapter::open(Kernel::bundled()?, catalog(config)?, state.join(LEDGER));
+    let adapter = named(state, opened)?;
+    let served = state.join(RELEASED).join(sink);
+    named(&served, export::check_served(&served))?;
     let release = Release {
         export: id.to_string(),
         digest: digest.to_string(),
@@ -126,8 +128,7 @@ pub(super) fn declassify(
         by,
         reason: reason.to_string(),
     };
-    let recorded = named(state, openshell::release(&gate, &release))?;
-    let served = state.join(RELEASED).join(sink);
+    let recorded = named(state, openshell::release(&adapter, &release))?;
     export::publish(&exports, id, digest, &served).map_err(|error| {
         error.within("the release is recorded but not served yet. Run this again to serve it")
     })?;

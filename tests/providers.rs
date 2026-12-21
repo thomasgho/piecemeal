@@ -3,7 +3,7 @@
 //! let through, refused or not reported, no sandbox reaches a host by a provider that the
 //! ledger does not hold for it.
 
-use piecemeal::admission::{Gate, Ruling};
+use piecemeal::admission::Ruling;
 use piecemeal::catalog::Catalog;
 use piecemeal::openshell::{self, Adapter, Mode, Record, request};
 use piecemeal::{Decision, Kernel};
@@ -274,7 +274,7 @@ fn held(gate: &Adapter, sandbox: &str) -> (String, BTreeSet<Place>, BTreeSet<[St
         let grants = history.grants(&node);
         (node, places, grants)
     };
-    gate.gate().history(read).unwrap().unwrap()
+    gate.gate().history(read).unwrap()
 }
 
 /// Plays one gateway. How many sandboxes got a provider and how many were deleted.
@@ -288,11 +288,9 @@ fn play(seed: u64, steps: usize) -> [usize; 2] {
         let kernel = Kernel::at(fs::canonicalize("dist/libexec/piecemeal/kernel").unwrap());
         let catalog = Catalog::read(CATALOG.as_bytes()).unwrap();
         let ledger = scratch.join("fleet.sqlite");
-        let started = ledger.exists();
-        let gate = Gate::new(kernel, catalog, ledger);
-        let adapter = match started {
-            true => Adapter::open(gate),
-            false => Adapter::start(gate, Mode::Enforcing),
+        let adapter = match ledger.exists() {
+            true => Adapter::open(kernel, catalog, ledger),
+            false => Adapter::start(kernel, catalog, ledger, Mode::Enforcing),
         };
         adapter.unwrap().settling_in(Duration::ZERO)
     };
