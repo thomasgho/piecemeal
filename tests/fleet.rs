@@ -812,13 +812,17 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
         let path = scratch.join(format!("{seed}.sqlite"));
         let open = || {
             let gate = Gate::new(Kernel::at(kernel.clone()), fleet.catalog(), path.clone());
-            Adapter::open(gate, Mode::Enforcing)
-                .unwrap()
-                .0
-                .settling_in(Duration::ZERO)
+            let adapter = match path.exists() {
+                true => Adapter::open(gate),
+                false => Adapter::start(gate, Mode::Enforcing),
+            };
+            adapter.unwrap().settling_in(Duration::ZERO)
         };
         let mut gate = open();
         let mut model = Model::default();
+        // The ledger says how it was started before anything is decided.
+        model.note();
+        model.took_effect.push(Effect::Noted);
         let mut gateway = Gateway::default();
         if seed % 2 == 0 {
             let (id, granted) = ("before".to_string(), None);
@@ -882,9 +886,6 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
         }
 
         // What was recorded replays, one change after another, to the model's fleet.
-        if model.recorded == 0 {
-            continue;
-        }
         let kernel = || Kernel::at(kernel.clone());
         let (entries, granted, exposed) = fleet_of(&kernel(), &path);
         assert_eq!(entries, model.recorded, "seed {seed}");

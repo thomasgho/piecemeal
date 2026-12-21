@@ -322,7 +322,7 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     );
     assert!(writer.allowed && writer.reason.is_empty() && writer.status_code.is_empty());
     assert_eq!(writer.log_annotations["piecemeal.decision"], "approve");
-    assert_eq!(writer.log_annotations["piecemeal.revision"], "1");
+    assert_eq!(writer.log_annotations["piecemeal.revision"], "2");
 
     // A sandbox sends its policy as it starts. Until the gateway has reported creating the
     // sandbox, nobody speaks for its name.
@@ -438,7 +438,7 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
         own.reason,
         "PM001: refused by the fleet's information-flow rules"
     );
-    assert_eq!(own.log_annotations["piecemeal.revision"], "6");
+    assert_eq!(own.log_annotations["piecemeal.revision"], "7");
     let completed = json!({"sandboxId": "id-1", "outcome": "DELETION_OUTCOME_COMPLETED"});
     // Only the service that keeps the sandboxes says when one is gone.
     let foreign = InterceptorEvaluation {
@@ -452,7 +452,7 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     let foreign: InterceptorResult = served.call("Evaluate", foreign).unwrap();
     assert_eq!(foreign.log_annotations["piecemeal.decision"], "not-asked");
     let deleted = served.observe("DeleteSandbox", completed);
-    assert_eq!(deleted.log_annotations["piecemeal.revision"], "7");
+    assert_eq!(deleted.log_annotations["piecemeal.revision"], "8");
 
     // A gateway that needs what this interceptor does not offer is told so.
     let gateway = |major: u32, required: &[&str]| DescribeRequest {
@@ -478,9 +478,9 @@ fn an_enforcing_interceptor_denies_what_it_rejects_or_cannot_classify() {
     assert!(!trace.exists());
     let state = served.stop();
     assert!(!state.join("interceptor.sock").exists());
-    // The create that was refused twice is one entry, as are each leak, the gateway's
-    // report of the writer and its deletion.
-    assert_eq!(revision(&state), 7);
+    // The start is an entry, the create that was refused twice is one, as are each leak,
+    // the gateway's report of the writer and its deletion.
+    assert_eq!(revision(&state), 8);
     // What is kept names every sandbox, so it is its owner's alone.
     let mode = fs::metadata(state.join("ledger.sqlite"))
         .unwrap()
@@ -527,6 +527,13 @@ fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
     let lost = refuses_to_serve(&state.join("elsewhere"), catalog);
     assert!(lost.contains("there is no history here"), "{lost}");
     assert!(!state.join("elsewhere").exists());
+    // The other files of the state do not stand in for its ledger.
+    let ledger = state.join("ledger.sqlite");
+    fs::rename(&ledger, state.join("kept")).unwrap();
+    assert!(state.join("lock").exists());
+    let lost = refuses_to_serve(&state, catalog);
+    assert!(lost.contains("there is no history here"), "{lost}");
+    fs::rename(state.join("kept"), &ledger).unwrap();
     let again = Command::new("dist/bin/piecemeal")
         .args(["serve", "--create", "--config", catalog, "--state"])
         .arg(&state)
@@ -607,7 +614,7 @@ fn a_served_ledger_is_decided_again_under_another_catalog() {
         "{}",
         String::from_utf8_lossy(&decided.stderr)
     );
-    assert!(said.contains("Decided 3 entries again"), "{said}");
+    assert!(said.contains("Decided 4 entries again"), "{said}");
     let kept = fs::read_dir(&state).unwrap().filter_map(|entry| entry.ok());
     let kept: Vec<_> = kept
         .map(|entry| entry.file_name().into_string().unwrap())

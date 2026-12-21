@@ -168,18 +168,18 @@ scenario() {
   # each step waits for the report of the one before it.
   create writer "$example/writer.yaml"
   await_created 1
-  await_revision 2
+  await_revision 3
   denied PM001 openshell sandbox create --name publisher --policy "$example/publisher.yaml" \
     --from "$image" -- sleep 600
-  await_revision 3
+  await_revision 4
   create reader "$reader"
   await_created 2
-  await_revision 5
+  await_revision 6
   denied PM001 openshell policy update reader --add-endpoint example.com:443 \
     --binary /usr/bin/curl
-  await_revision 6
+  await_revision 7
   denied PM002 openshell sandbox create --name bare --from "$image" -- sleep 600
-  [[ $(revision) == 6 ]]
+  [[ $(revision) == 7 ]]
 
   # A provider adds what its profile names to the sandbox that has it. The command creates
   # the first from the environment, as it does for an agent that names a profile.
@@ -190,23 +190,23 @@ scenario() {
   openshell provider profile import -f "$run/records.yaml" --global > /dev/null
   openshell provider create --name records --type records --global-profile \
     --credential RECORDS_TOKEN > /dev/null
-  await_revision 12
+  await_revision 13
   create helper "$run/none.yaml" --provider docs --auto-providers
   await_created 3
-  await_revision 16
+  await_revision 17
   denied PM001 openshell policy update helper --add-endpoint example.com:443 \
     --binary /usr/bin/curl
   denied PM001 openshell sandbox create --name sender --policy "$run/sender.yaml" \
     --provider records --from "$image" -- sleep 600
-  await_revision 18
-  openshell sandbox provider attach helper records > /dev/null
   await_revision 19
+  openshell sandbox provider attach helper records > /dev/null
+  await_revision 20
   profile docs example.com
   sed -i '1i resource_version: 1' "$run/docs.yaml"
   denied PM002 openshell provider profile update docs -f "$run/docs.yaml"
   # The sandboxes send the policy they run by as they start, with what a provider added.
   sleep 5
-  [[ $(revision) == 19 ]]
+  [[ $(revision) == 20 ]]
   if grep 'UpdateConfig unresolved' "$run/interceptor.log"; then exit 1; fi
 
   "$piecemeal" status --ledger "$ledger"

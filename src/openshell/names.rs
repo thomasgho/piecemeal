@@ -6,6 +6,7 @@
 //! report that told which sandbox a name stands for and every deletion is an entry, and
 //! this is what they add up to.
 
+use super::adapter::Mode;
 use super::providers::Providers;
 use super::record::{Event, Record, places};
 use crate::error::{self, Result};
@@ -32,8 +33,8 @@ pub struct Names {
     /// The endpoints that policies gave each node.
     granted: HashMap<String, HashSet<(String, u16)>>,
     pub providers: Providers,
-    /// Whether the ledger was started without enforcing.
-    pub unenforced: bool,
+    /// The mode the ledger was started for, if it was started for a gateway.
+    pub mode: Option<Mode>,
     /// How many entries of the ledger were taken in.
     pub taken: usize,
 }
@@ -62,7 +63,7 @@ impl Names {
 
     fn take(&mut self, record: &Record, approved: bool) {
         // While nothing is enforced the gateway goes on with a creation that was refused.
-        let went_ahead = approved || self.unenforced;
+        let went_ahead = approved || self.mode == Some(Mode::Advisory);
         if approved && !record.endpoints().is_empty() {
             let given = self.granted.entry(record.node.clone()).or_default();
             given.extend(places(record.endpoints()));
@@ -88,7 +89,7 @@ impl Names {
                 name.reported.remove(id);
                 self.gone.insert(id.clone());
             }
-            Event::Unenforced => self.unenforced = true,
+            Event::Started { mode } => self.mode = Some(*mode),
             Event::Released { .. } | Event::Rebased { .. } => {}
             event => self.providers.take(event),
         }
@@ -176,6 +177,7 @@ mod tests {
     use super::Names;
     use crate::kernel::Decision;
     use crate::ledger::Entry;
+    use crate::openshell::Mode;
     use crate::openshell::record::{Event, Reached, Record};
     use crate::plan::Change;
 
@@ -261,9 +263,15 @@ mod tests {
         let names = of(&[refused.clone(), change]);
         assert!(!names.is_news("a", "id-1"));
         // While nothing is enforced the gateway goes on with what was refused.
-        let start = entry("", Event::Unenforced, true);
+        let start = entry(
+            "",
+            Event::Started {
+                mode: Mode::Advisory,
+            },
+            true,
+        );
         let names = of(&[start, refused]);
-        assert!(names.unenforced && names.is_news("a", "id-1"));
+        assert!(names.is_news("a", "id-1"));
     }
 
     /// Two sandboxes under one name may both be reported, in either order. Both were let

@@ -287,11 +287,14 @@ fn play(seed: u64, steps: usize) -> [usize; 2] {
     let open = || {
         let kernel = Kernel::at(fs::canonicalize("dist/libexec/piecemeal/kernel").unwrap());
         let catalog = Catalog::read(CATALOG.as_bytes()).unwrap();
-        let gate = Gate::new(kernel, catalog, scratch.join("fleet.sqlite"));
-        Adapter::open(gate, Mode::Enforcing)
-            .unwrap()
-            .0
-            .settling_in(Duration::ZERO)
+        let ledger = scratch.join("fleet.sqlite");
+        let started = ledger.exists();
+        let gate = Gate::new(kernel, catalog, ledger);
+        let adapter = match started {
+            true => Adapter::open(gate),
+            false => Adapter::start(gate, Mode::Enforcing),
+        };
+        adapter.unwrap().settling_in(Duration::ZERO)
     };
     let mut gate = open();
     let mut gateway = Gateway::default();

@@ -1,4 +1,4 @@
-use super::{LEDGER, LOCK, REBASED, SOCKET, claim, named, print, private_directory};
+use super::{LEDGER, REBASED, SOCKET, claim, named, print, private_directory};
 use piecemeal::Kernel;
 use piecemeal::admission::Gate;
 use piecemeal::catalog::Catalog;
@@ -24,27 +24,25 @@ pub(super) fn serve(
     create: bool,
     trace: Option<&Path>,
 ) -> Result<ExitCode> {
+    let ledger = state.join(LEDGER);
     // What a fleet could have learned cannot be found out again, so a state that was lost
-    // must not pass for one that is new.
-    let was_served = state.join(LOCK).exists() || state.join(LEDGER).exists();
-    match (was_served, create) {
-        (false, false) => {
-            return named(
-                state,
-                error::invalid(
-                    "there is no history here. If this fleet was served before, its ledger is \
-                     missing and what its sandboxes and stores may hold is not known. Pass \
-                     --create to start a history, for a fleet whose sandboxes and stores are new",
-                ),
-            );
-        }
-        (true, true) => {
-            return named(
-                state,
-                error::invalid("there is a history here already. Serve without --create"),
-            );
-        }
-        _ => {}
+    // must not pass for one that is new. An empty file is one that was never started.
+    let started = std::fs::metadata(&ledger).is_ok_and(|file| file.len() > 0);
+    if !started && !create {
+        return named(
+            state,
+            error::invalid(
+                "there is no history here. If this fleet was served before, its ledger is \
+                 missing and what its sandboxes and stores may hold is not known. Pass \
+                 --create to start a history, for a fleet whose sandboxes and stores are new",
+            ),
+        );
+    }
+    if started && create {
+        return named(
+            state,
+            error::invalid("there is a history here already. Serve without --create"),
+        );
     }
     let opened = File::open(config).map_err(Error::invalid);
     let catalog = named(config, opened.and_then(Catalog::read))?;
@@ -67,15 +65,39 @@ pub(super) fn serve(
             ),
         );
     }
-    let (adapter, entries) = named(&state, Adapter::open(gate, mode))?;
-    let recorded = match entries {
-        0 => "not started".into(),
-        entries => format!("revision {entries}"),
+    let adapter = match create {
+        true => named(&state, Adapter::start(gate, mode))?,
+        false => named(&state, Adapter::open(gate))?,
     };
+    match (adapter.mode(), mode) {
+        (Mode::Advisory, Mode::Enforcing) => {
+            return named(
+                &state,
+                error::invalid(
+                    "this ledger was started without enforcing, when operations that were \
+                     refused went ahead. Enforce from an empty state directory, on a fleet \
+                     whose sandboxes are new. A store that may hold a secret by now is listed \
+                     as a secret",
+                ),
+            );
+        }
+        (Mode::Enforcing, Mode::Advisory) => {
+            return named(
+                &state,
+                error::invalid(
+                    "this ledger was started with --enforce, and serving without it now would \
+                     let operations go ahead that it does not hold. Serve without --enforce \
+                     from an empty state directory",
+                ),
+            );
+        }
+        _ => {}
+    }
+    let revision = adapter.standing()?.revision;
     let banner = format!(
         "Piecemeal interceptor · {} · fleet {}\n\
          Catalog  {}\n\
-         Ledger   {} · {recorded}\n\
+         Ledger   {} · revision {revision}\n\
          Socket   {}\n\n\
          Add this to the gateway's configuration and restart the gateway:\n\n{}",
         mode.name(),

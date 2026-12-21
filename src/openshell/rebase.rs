@@ -4,7 +4,7 @@
 //! It can be put to the whole history: every grant that was approved is worked out again
 //! from the endpoints it was decided from, in order, and must be approved again.
 
-use super::adapter::retire;
+use super::adapter::{Mode, retire};
 use super::record::{Event, Record};
 use super::{Failure, edges};
 use crate::admission::{Gate, Grant, Ruling};
@@ -127,10 +127,12 @@ pub fn rebase(
         .entries
         .iter()
         .filter_map(|entry| entry.basis.as_ref());
-    if records
-        .filter_map(Record::read)
-        .any(|record| record.event == Event::Unenforced)
-    {
+    if records.filter_map(Record::read).any(|record| {
+        record.event
+            == Event::Started {
+                mode: Mode::Advisory,
+            }
+    }) {
         return error::invalid(
             "this ledger was started without enforcing, when operations that were refused \
              went ahead. Serve the new catalog from an empty state directory, on a fleet whose \

@@ -8,12 +8,14 @@ use crate::admission::{Gate, Grant, Ruling, Turn};
 use crate::catalog::Catalog;
 use crate::error::{self, Result};
 use crate::plan::Presence;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Mode {
     /// Every operation is allowed. What would have been refused is logged and recorded.
     Advisory,
@@ -80,48 +82,30 @@ pub(super) fn retire(turn: &mut Turn, record: &Record) -> Result<Option<usize>> 
 }
 
 impl Adapter {
-    /// Opens the ledger to decide for a gateway. Also the number of entries it holds. One at a
-    /// time may: what was let through a moment ago is known to it alone.
+    /// Starts the ledger of a gateway, which is there from then on: a ledger that is missing
+    /// later was lost, and does not pass for one that nothing was recorded to yet.
     ///
     /// A ledger is started for one mode and keeps to it. While nothing is enforced the
     /// gateway goes on with what is refused, with what could not be classified and with
     /// what it could not ask, so such a ledger holds less than the fleet does.
-    pub fn open(gate: Gate, mode: Mode) -> Result<(Self, usize)> {
+    pub fn start(gate: Gate, mode: Mode) -> Result<Self> {
         gate.open()?;
         let adapter = Self::new(gate, mode);
-        let entries = adapter.turn(|names, turn| {
-            let entries = turn.history().map_or(0, |history| history.entries.len());
-            match mode {
-                Mode::Enforcing if names.unenforced => error::ledger(
-                    "this ledger was started without enforcing, when operations that were \
-                     refused went ahead. Enforce from an empty state directory, on a fleet \
-                     whose sandboxes are new. A store that may hold a secret by now is listed \
-                     as a secret",
-                ),
-                Mode::Advisory if entries == 0 => {
-                    adapter.taken(turn, Event::Unenforced)?;
-                    Ok(1)
-                }
-                Mode::Advisory if !names.unenforced => error::ledger(
-                    "this ledger was not started by serving without --enforce, and doing so now \
-                     would let operations go ahead that it does not hold. Serve without \
-                     --enforce from an empty state directory",
-                ),
-                _ => Ok(entries),
-            }
+        adapter.turn(|_, turn| match turn.history() {
+            Some(_) => error::ledger("the ledger was started before"),
+            None => adapter.taken(turn, Event::Started { mode }).map(drop),
         })?;
-        Ok((adapter, entries))
+        Ok(adapter)
     }
 
-    /// Opens a ledger that was started, in the mode it was started for, to take in what is gone
-    /// beside the interceptor that decides.
-    pub fn resume(gate: Gate) -> Result<Self> {
+    /// Opens a ledger that was started, in the mode it was started for.
+    pub fn open(gate: Gate) -> Result<Self> {
         gate.open()?;
         let adapter = Self::new(gate, Mode::Enforcing);
-        let mode = match adapter.turn(|names, _| Ok(names.unenforced))? {
-            true => Mode::Advisory,
-            false => Mode::Enforcing,
-        };
+        let mode = adapter.turn(|names, _| match names.mode {
+            Some(mode) => Ok(mode),
+            None => error::ledger("the ledger was not started by serving a gateway"),
+        })?;
         Ok(Self { mode, ..adapter })
     }
 

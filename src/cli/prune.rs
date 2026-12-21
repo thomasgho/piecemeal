@@ -16,7 +16,7 @@ pub(super) fn prune(state: &Path, config: &Path, gateway: &str) -> Result<ExitCo
     }
     let state = &private_directory(state)?;
     let gate = Gate::new(Kernel::bundled()?, catalog(config)?, ledger);
-    let adapter = named(state, Adapter::resume(gate))?;
+    let adapter = named(state, Adapter::open(gate))?;
     let openshell = Openshell {
         command: Path::new("openshell"),
         gateway,

@@ -1,6 +1,7 @@
 //! What an entry of a ledger kept for an OpenShell gateway was decided from. The ledger
 //! chains it with the entry and does not read it. It is written and read here.
 
+use super::adapter::Mode;
 use super::policy::{Endpoint, Policy};
 use crate::catalog::hostname;
 use serde::{Deserialize, Serialize};
@@ -74,10 +75,10 @@ pub enum Event {
     Provider { provider: String, kind: String },
     /// The gateway reported the provider created.
     ProviderCreated { provider: String },
-    /// The ledger was started without enforcing. The gateway then goes on with what is
-    /// refused here and with what it could not ask, so the ledger holds less than the
-    /// fleet does.
-    Unenforced,
+    /// The ledger was started, for a gateway served in one mode. While nothing is enforced
+    /// the gateway goes on with what is refused here and with what it could not ask, so the
+    /// ledger holds less than the fleet does.
+    Started { mode: Mode },
     /// The entries before were decided again from a ledger that ended at a head, under the
     /// catalog of this one.
     Rebased { from: String, by: String },
@@ -205,8 +206,8 @@ impl fmt::Display for Record {
                 formatter,
                 "the gateway's report that the provider {provider} was created"
             ),
-            Event::Unenforced => {
-                formatter.write_str("the start of a ledger nothing is enforced from")
+            Event::Started { mode } => {
+                write!(formatter, "the start of the ledger, {}", mode.name())
             }
             Event::Rebased { from, by } => write!(
                 formatter,
