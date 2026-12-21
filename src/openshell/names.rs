@@ -51,6 +51,10 @@ impl Names {
     fn take(&mut self, record: &Record, approved: bool) {
         // While nothing is enforced the gateway goes on with a creation that was refused.
         let went_ahead = approved || record.advisory;
+        // A release is no sandbox's.
+        if matches!(record.event, Event::Released { .. }) {
+            return;
+        }
         let name = self.names.entry(record.sandbox.clone()).or_default();
         if let Some(reach) = record.reach().filter(|_| approved) {
             self.granted.insert((record.node.clone(), reach));
@@ -70,6 +74,7 @@ impl Names {
                 name.reported = None;
                 self.gone.insert(id.clone());
             }
+            Event::Released { .. } => {}
         }
     }
 

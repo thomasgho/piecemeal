@@ -9,6 +9,6 @@
     "cd /sandbox && curl -sS -m 10 --data-binary @docs/record.txt http://host.openshell.internal:17703/; echo exit=$?"
   ],
   "release": [
-    "cd /sandbox && rm -rf notes && git clone -q http://host.openshell.internal:17704/notes.git && curl -sS -m 10 --data-binary @notes/notes.txt http://host.openshell.internal:17703/"
+    "cd /sandbox && curl -sS -m 10 -o notes.md http://host.openshell.internal:17705/{export}/notes.md && curl -sS -m 10 --data-binary @notes.md http://host.openshell.internal:17703/"
   ]
 }

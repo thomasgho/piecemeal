@@ -18,6 +18,12 @@ pub enum Class {
     Source(String),
     Store(String),
     Sink(String),
+    /// Where what was released for a sink is served. It is a node of its own that
+    /// nothing writes to, so it holds no secret. Who reads it may send to `sink` only.
+    Released {
+        node: String,
+        sink: String,
+    },
     /// Approved to receive secrets and assumed to pass nothing on. Not a node.
     Trusted,
 }
@@ -27,6 +33,7 @@ impl Class {
     pub fn name(&self) -> Option<&str> {
         match self {
             Self::Source(name) | Self::Store(name) | Self::Sink(name) => Some(name),
+            Self::Released { node, .. } => Some(node),
             Self::Trusted => None,
         }
     }
@@ -50,7 +57,7 @@ struct Document {
     #[serde(default, deserialize_with = "counted_map")]
     stores: BTreeMap<String, Store>,
     #[serde(default, deserialize_with = "counted_map")]
-    sinks: BTreeMap<String, Endpoint>,
+    sinks: BTreeMap<String, Sink>,
     #[serde(default, deserialize_with = "counted")]
     trusted: Vec<Text>,
     default: Text,
@@ -60,6 +67,15 @@ struct Document {
 #[serde(deny_unknown_fields)]
 struct Endpoint {
     endpoint: Text,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Sink {
+    endpoint: Text,
+    /// Where exports that were released for this sink are served, if any are.
+    #[serde(default)]
+    releases: Option<Text>,
 }
 
 #[derive(Deserialize)]
@@ -116,11 +132,18 @@ impl Document {
     fn listed(self) -> impl Iterator<Item = (Class, String)> {
         let secrets = self.secret.into_iter();
         let stores = self.stores.into_iter();
-        let sinks = self.sinks.into_iter();
         let trusted = self.trusted.into_iter();
+        let sinks = self.sinks.into_iter().flat_map(|(name, at)| {
+            let released = at.releases.map(|Text(url)| {
+                let node = format!("{name}.releases");
+                let sink = name.clone();
+                (Class::Released { node, sink }, url)
+            });
+            [Some((Class::Sink(name), at.endpoint.0)), released]
+        });
         (secrets.map(|(name, at)| (Class::Source(name), at.endpoint.0)))
             .chain(stores.map(|(name, at)| (Class::Store(name), at.endpoint.0)))
-            .chain(sinks.map(|(name, at)| (Class::Sink(name), at.endpoint.0)))
+            .chain(sinks.flatten())
             .chain(trusted.map(|Text(url)| (Class::Trusted, url)))
     }
 }
@@ -241,6 +264,26 @@ impl Catalog {
         self.names(|class| matches!(class, Class::Store(_)))
     }
 
+    /// The nodes that hold what was released, each with the sink it was released for.
+    pub fn released(&self) -> Vec<(&str, &str)> {
+        let released = self.places.values().filter_map(|class| match class {
+            Class::Released { node, sink } => Some((node.as_str(), sink.as_str())),
+            _ => None,
+        });
+        released.collect()
+    }
+
+    /// The nodes that are neither a source nor a sink: the stores and what was released.
+    pub fn nodes(&self) -> Vec<String> {
+        let mut nodes = self.stores();
+        nodes.extend(
+            self.released()
+                .into_iter()
+                .map(|(node, _)| node.to_string()),
+        );
+        nodes
+    }
+
     /// The named sinks. `PUBLIC` is a sink besides.
     pub fn sinks(&self) -> Vec<String> {
         self.names(|class| matches!(class, Class::Sink(_)))
@@ -291,6 +334,43 @@ mod tests {
             let changed = Catalog::read(RELEASE.replacen(old, new, 1).as_bytes()).unwrap();
             assert_ne!(changed.digest(), catalog.digest(), "{new}");
         }
+    }
+
+    #[test]
+    fn a_sink_may_say_where_what_was_released_for_it_is_served() {
+        let plain = Catalog::read(RELEASE.as_bytes()).unwrap();
+        assert!(plain.released().is_empty());
+        assert_eq!(plain.nodes(), ["docs"]);
+
+        let endpoint = "    endpoint: https://collector.public.test:443";
+        let serving = format!("{endpoint}\n    releases: http://releases.internal.test:8080");
+        let serving = RELEASE.replace(endpoint, &serving);
+        let catalog = Catalog::read(serving.as_bytes()).unwrap();
+        let released = Class::Released {
+            node: "release-collector.releases".into(),
+            sink: "release-collector".into(),
+        };
+        assert_eq!(
+            catalog.find("releases.internal.test", 8080),
+            Some(&released)
+        );
+        assert_eq!(
+            catalog.released(),
+            [("release-collector.releases", "release-collector")]
+        );
+        assert_eq!(catalog.nodes(), ["docs", "release-collector.releases"]);
+        assert_eq!(catalog.sinks(), ["release-collector"]);
+        assert_ne!(catalog.digest(), plain.digest());
+
+        // The node's name is taken like any other.
+        let taken = serving.replace("  docs:", "  release-collector.releases:");
+        let taken = Catalog::read(taken.as_bytes()).unwrap_err().to_string();
+        assert!(taken.contains("listed twice"), "{taken}");
+        let twice = serving.replace(":8080", "").replace(
+            "http://releases.internal.test",
+            "https://docs.internal.test",
+        );
+        assert!(Catalog::read(twice.as_bytes()).is_err());
     }
 
     #[test]

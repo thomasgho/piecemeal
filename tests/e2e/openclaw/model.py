@@ -1,6 +1,6 @@
 """A stand-in for a model: an OpenAI-compatible endpoint that plays a script.
 
-The user message names a script with a line `SCRIPT: NAME`. Each turn the "model" asks for
+The user message names a script with a line `SCRIPT: NAME [KEY=VALUE]...`. Each turn the "model" asks for
 the script's next command through the `exec` tool, and when the script is used up it says
 what the tools returned. Every request is appended to a log, to see what an agent sends.
 
@@ -28,9 +28,11 @@ def next_step(messages):
     users = [i for i, m in enumerate(messages) if m.get("role") == "user" and "SCRIPT: " in text_of(m.get("content"))]
     last_user = users[-1] if users else 0
     asked = text_of(messages[last_user].get("content")) if users else ""
-    name = next((n for n in scripts if f"SCRIPT: {n}\n" in asked + "\n"), None)
+    # After the script's name come NAME=VALUE words, which fill the places it leaves open.
+    words = asked.partition("SCRIPT: ")[2].split("\n")[0].split()
+    name, filled = (words[0] if words else None), dict(word.split("=", 1) for word in words[1:] if "=" in word)
     results = [m for m in messages[last_user:] if m.get("role") == "tool"]
-    commands = scripts.get(name, [])
+    commands = [command.format(**filled) if filled else command for command in scripts.get(name, [])]
     if len(results) < len(commands):
         return "call", commands[len(results)]
     said = "\n---\n".join(text_of(m.get("content")) for m in results)

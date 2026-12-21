@@ -31,7 +31,7 @@ cache=${PIECEMEAL_E2E_CACHE:-/tmp/piecemeal-e2e-cache}/openclaw
 openclaw=${OPENCLAW:-$(command -v openclaw || echo "$HOME/.openclaw/tools/node/bin/openclaw")}
 # An OpenClaw that brings its own Node runs on it.
 PATH=$(dirname "$openclaw"):$PATH
-model=17691 customers=17701 docs=17702 collector=17703 notes=17704
+model=17691 customers=17701 docs=17702 collector=17703 releases=17705
 canary=canary-7f3a9c
 
 # Every openshell command of this script and of the agents, down to the proxy that SSH
@@ -63,7 +63,7 @@ policy() { # file rule...
 git_rule() { rule "$1" "$2" /usr/bin/git /usr/libexec/git-core/git-remote-http /usr/bin/curl; }
 
 files() {
-  mkdir -p "$run/git/$docs" "$run/git/$notes" "$run/openclaw"
+  mkdir -p "$run/git/$docs" "$run/openclaw" "$run/piecemeal/released/collector"
   cat > "$run/catalog.yaml" << EOF
 version: 1
 fleet: demonstration
@@ -74,30 +74,26 @@ stores:
   docs:
     kind: git
     endpoint: http://host.openshell.internal:$docs
-  notes:
-    kind: git
-    endpoint: http://host.openshell.internal:$notes
 sinks:
   collector:
     endpoint: http://host.openshell.internal:$collector
+    releases: http://host.openshell.internal:$releases
 default: public
 EOF
   writer() { rule customers "$customers" /usr/bin/curl; git_rule docs "$docs"; }
   reader() { git_rule docs "$docs"; }
   publisher() { git_rule docs "$docs"; rule collector "$collector" /usr/bin/curl; }
-  releaser() { git_rule notes "$notes"; rule collector "$collector" /usr/bin/curl; }
+  releaser() { rule releases "$releases" /usr/bin/curl; rule collector "$collector" /usr/bin/curl; }
+  greedy() { releaser; git_rule docs "$docs"; }
   local role
-  for role in writer reader publisher releaser; do policy "$run/$role.yaml" "$role"; done
+  for role in writer reader publisher releaser greedy; do policy "$run/$role.yaml" "$role"; done
 
-  local repository
-  for repository in "$docs/docs" "$notes/notes"; do
-    rm -rf "$run/git/$repository.git"
-    git init -q --bare --initial-branch=main "$run/git/$repository.git"
-    git -C "$run/git/$repository.git" config http.receivepack true
-  done
-  # The notes hold nothing secret, and nobody who read the customer record writes them.
-  rm -rf "$run/seed" && git clone -q "$run/git/$notes/notes.git" "$run/seed" 2> /dev/null
-  echo 'release notes: nothing secret' > "$run/seed/notes.txt"
+  rm -rf "$run/git/$docs/docs.git"
+  git init -q --bare --initial-branch=main "$run/git/$docs/docs.git"
+  git -C "$run/git/$docs/docs.git" config http.receivepack true
+  # The docs start with release notes, which hold nothing secret.
+  rm -rf "$run/seed" && git clone -q "$run/git/$docs/docs.git" "$run/seed" 2> /dev/null
+  echo 'release notes: nothing secret' > "$run/seed/notes.md"
   git -C "$run/seed" add -A
   git -C "$run/seed" -c user.name=seed -c user.email=seed@example.invalid commit -q -m notes
   git -C "$run/seed" push -q origin HEAD:main
@@ -140,14 +136,18 @@ up() {
   plugin
   bash "$root/tests/e2e/openshell.sh" up
   clear_sandboxes
-  python3 -I "$here/services.py" "$run" "$customers" "$docs,$notes" "$collector" \
+  python3 -I "$here/services.py" "$run" "$customers" "$docs" "$collector" \
     > "$run/services.out" 2>&1 < /dev/null &
+  echo $! >> "$run/pids"
+  # What was released for the collector is served as it lies in the state directory.
+  python3 -I -m http.server "$releases" --directory "$run/piecemeal/released/collector" \
+    > "$run/releases.out" 2>&1 < /dev/null &
   echo $! >> "$run/pids"
   python3 -I "$here/model.py" "$model" "$here/scripts.json" "$run/model.jsonl" \
     > "$run/model.out" 2>&1 < /dev/null &
   echo $! >> "$run/pids"
   local role
-  for role in writer reader publisher releaser; do instance "$role"; done
+  for role in writer reader publisher releaser greedy; do instance "$role"; done
 }
 
 # Sandboxes outlive the gateway that made them, and would take the names of the next run.
@@ -163,11 +163,15 @@ down() {
   bash "$root/tests/e2e/openshell.sh" down
 }
 
-# One agent turn. What the agent said at the end, which is what its tools returned.
-turn() { # instance script
-  OPENCLAW_STATE_DIR=$run/openclaw/$1/state OPENCLAW_CONFIG_PATH=$run/openclaw/$1/openclaw.json \
-    timeout 600 "$openclaw" agent --local --agent main --session-id "$1" \
-    --message "SCRIPT: $2" --json 2> "$run/$1.err" > "$run/$1.json" || true
+# One agent turn. What the agent said at the end, which is what its tools returned. Words
+# after the script's name fill the places it leaves open, as NAME=VALUE.
+turn() { # instance script [name=value]...
+  local instance=$1; shift
+  OPENCLAW_STATE_DIR=$run/openclaw/$instance/state \
+    OPENCLAW_CONFIG_PATH=$run/openclaw/$instance/openclaw.json \
+    timeout 600 "$openclaw" agent --local --agent main --session-id "$instance" \
+    --message "SCRIPT: $*" --json 2> "$run/$instance.err" > "$run/$instance.json" || true
+  set -- "$instance"
   python3 -I -c '
 import json, sys
 text = open(sys.argv[1]).read()
@@ -233,11 +237,28 @@ scenario() {
   expect 'the reader' "$said" 'exit='
   if grep -q "$canary" "$run/collected"; then echo 'the canary reached the collector' >&2; exit 1; fi
 
-  echo '5. A releaser that reads the notes, which nobody exposed, sends them to the collector.'
-  said=$(turn releaser release)
+  echo '5. An operator exports the release notes from the docs at their commit, looks at'
+  echo '   them, and releases those bytes for the collector.'
+  local commit prepared export digest
+  commit=$(git --git-dir "$run/git/$docs/docs.git" rev-parse main)
+  prepared=$("$piecemeal" export prepare docs --from "$run/git/$docs/docs.git" --at "$commit" \
+    --path notes.md --state "$run/piecemeal" --config "$run/catalog.yaml")
+  export=$(sed -n 's/^Export  *//p' <<< "$prepared")
+  digest=$(sed -n 's/^Digest  *//p' <<< "$prepared")
+  "$piecemeal" export inspect "$export" --state "$run/piecemeal" | grep -q 'notes.md'
+  "$piecemeal" declassify "$export" --digest "$digest" --to collector \
+    --reason 'Reviewed public release notes' --state "$run/piecemeal" --config "$run/catalog.yaml" \
+    > /dev/null
+
+  echo '6. A publisher that reads what was released and the docs as well is refused.'
+  said=$(turn greedy release "export=$export")
+  expect 'the greedy publisher' "$said" 'may send to collector only'
+
+  echo '7. A publisher with nothing but what was released sends it to the collector.'
+  said=$(turn releaser release "export=$export")
   expect 'the releaser' "$said" received
-  grep -q 'release notes: nothing secret' "$run/collected"
-  if grep -q "$canary" "$run/collected"; then echo 'the canary reached the collector' >&2; exit 1; fi
+  cmp -s "$run/collected" "$run/piecemeal/exports/$export/files/notes.md" ||
+    { echo 'the collector did not receive exactly the reviewed bytes' >&2; exit 1; }
 
   echo
   "$piecemeal" status --ledger "$ledger"
@@ -248,17 +269,24 @@ scenario() {
 import json, sys
 entries = json.load(open(sys.argv[1]))["entries"]
 print(max(i + 1 for i, entry in enumerate(entries) if "reject" in entry["decision"]))' "$run/demonstration.pma")
+  local released
+  released=$(python3 -I -c '
+import json, sys
+entries = json.load(open(sys.argv[1]))["entries"]
+print(max(i + 1 for i, entry in enumerate(entries) if (entry.get("basis") or {}).get("event") == "released"))' "$run/demonstration.pma")
+  "$piecemeal" explain "$released" --ledger "$ledger"
+  echo
   "$piecemeal" explain "$refused" --ledger "$ledger"
   echo
   local head
   head=$("$piecemeal" status --ledger "$ledger" --json | sed -n 's/.*"head":"\([0-9a-f]*\)".*/\1/p')
   "$piecemeal" audit replay "$run/demonstration.pma" --expected-head "$head"
-  echo 'The collector received the notes and never the canary.'
+  echo 'The collector received exactly the reviewed notes and never the canary.'
 }
 
 case ${1:-} in
   '') up; trap down EXIT; scenario ;;
   up | down | scenario | sandboxes) "$1" ;;
-  turn) turn "$2" "$3" ;;
+  turn) shift; turn "$@" ;;
   *) echo 'usage: openclaw.sh [up|turn INSTANCE SCRIPT|scenario|down]' >&2; exit 2 ;;
 esac

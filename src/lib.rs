@@ -1,6 +1,7 @@
 pub mod admission;
 pub mod catalog;
 pub mod error;
+pub mod export;
 mod kernel;
 pub mod ledger;
 #[cfg(feature = "openshell")]

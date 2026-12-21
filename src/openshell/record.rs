@@ -30,6 +30,13 @@ pub enum Event {
     Deleted { id: String },
     /// The gateway reported a sandbox gone whose name may stand for another.
     Gone { id: String },
+    /// An operator released a reviewed export for the sink the node serves releases for.
+    Released {
+        export: String,
+        digest: String,
+        by: String,
+        reason: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -37,7 +44,8 @@ pub struct Record {
     /// The node the entry is about.
     pub node: String,
     /// The name the gateway knows the sandbox by, which stands for a new node once the
-    /// sandbox is deleted.
+    /// sandbox is deleted. Empty where the entry is not about a sandbox.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sandbox: String,
     /// Whether nothing was enforced, so that the gateway went on with what was refused.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -135,6 +143,15 @@ impl fmt::Display for Record {
             Event::Gone { id } => write!(
                 formatter,
                 "the deletion of sandbox {id}, whose name may stand for another"
+            ),
+            Event::Released {
+                export,
+                digest,
+                by,
+                reason,
+            } => write!(
+                formatter,
+                "the release of {export} ({digest}) by {by}: {reason}"
             ),
         }
     }

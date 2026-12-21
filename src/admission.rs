@@ -34,7 +34,7 @@ impl Grant {
         let sources = catalog.sources();
         let mut sinks = catalog.sinks();
         sinks.push(PUBLIC.to_string());
-        let mut nodes = catalog.stores();
+        let mut nodes = catalog.nodes();
 
         let subject = &self.subject;
         validate_name(subject)?;
@@ -154,6 +154,56 @@ impl Gate {
         Ok(live)
     }
 
+    /// Records something about one of the catalog's own nodes that changes no edge. The
+    /// revision that records it.
+    pub fn note(&self, node: &str, basis: serde_json::Value) -> Result<usize> {
+        let nodes = self.catalog.nodes();
+        if !nodes.iter().any(|listed| listed == node) {
+            return error::invalid(format!("{node} is not a node the catalog names"));
+        }
+        let origin = Origin {
+            catalog: self.catalog.digest().to_string(),
+            subject: node.to_string(),
+            presence: Presence::Any,
+            typed: false,
+            basis: Some(basis),
+        };
+        let mut sinks = self.catalog.sinks();
+        sinks.push(PUBLIC.to_string());
+        let nothing = Change::Add(Vec::new());
+        let plan = Plan::changing(
+            self.catalog.sources(),
+            sinks,
+            nodes,
+            nothing,
+            origin.clone(),
+        )?;
+        match self.with_ledger(|live| self.put(live, &origin, Some(&plan), true))? {
+            Ruling::Approved { revision, .. } => Ok(revision),
+            other => error::ledger(format!("the note was not recorded: {other:?}")),
+        }
+    }
+
+    /// Whether every one of the edges is in force.
+    pub fn granted(&self, edges: &[Edge]) -> Result<bool> {
+        self.with_ledger(|live| match live {
+            Some(live) => live.granted(edges).map(Some),
+            None => Ok(Some(edges.is_empty())),
+        })
+    }
+
+    /// The edges in force that a node is an end of.
+    pub fn grants(&self, node: &str) -> Result<Vec<Edge>> {
+        self.with_ledger(|live| {
+            let mut edges = match live {
+                Some(live) => live.grants()?,
+                None => Vec::new(),
+            };
+            edges.retain(|edge| edge.iter().any(|end| end == node));
+            Ok(Some(edges))
+        })
+    }
+
     /// Reads the recorded history, if the ledger was started.
     pub fn history<T>(&self, read: impl Fn(&History) -> T) -> Result<Option<T>> {
         self.with_ledger(|live| Ok(Some(live.as_ref().map(|live| read(live.history())))))
@@ -197,7 +247,7 @@ impl Gate {
             };
             let mut sinks = self.catalog.sinks();
             sinks.push(PUBLIC.to_string());
-            let mut nodes = self.catalog.stores();
+            let mut nodes = self.catalog.nodes();
             nodes.push(subject.to_string());
             let sources = self.catalog.sources();
             let plan = Plan::changing(sources, sinks, nodes, Change::Remove(edges), origin)?;

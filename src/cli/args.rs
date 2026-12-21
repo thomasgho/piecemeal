@@ -27,6 +27,11 @@ pub(super) const HELP: &str = "Piecemeal · Offline information-flow checks
   rebase --state DIR --catalog FILE Decide a ledger's history again under another catalog
   serve --state DIR [--config FILE] [--enforce] [--trace FILE]
                                     Decide an OpenShell gateway's operations as it asks
+  export prepare STORE --from REPO --at COMMIT --path PATH --state DIR
+                                    Copy a file of a store at a commit, for review
+  export inspect EXPORT --state DIR Show an export's files and its digest
+  declassify EXPORT --digest DIGEST --to SINK --reason TEXT --state DIR
+                                    Release a reviewed export for one sink
 
 Read plan.yaml by default or use - for stdin.
 Add --json to check, record, status or explain for a single JSON result.
@@ -49,12 +54,18 @@ it allows every operation and logs what it would have refused. What it records
 then knows less than the fleet does, so --enforce needs a state directory of
 its own. With --trace each operation it was asked about is appended to FILE
 with its answer.
+An export holds one file of a store's repository at a full commit id, and a
+manifest whose digest names exactly those bytes. declassify takes that digest
+again, records who released the export for which sink and why, and puts its
+files where the catalog says releases for that sink are served. It sends nothing.
+A sandbox that reads what was released for a sink may send to that sink only.
+Only the owner of the state directory may release.
 Exit 0 means approved or verified, 1 a rejected step or a failed audit replay,
 2 an error, 3 a policy that reaches something the catalog cannot classify.
 A ledger that no longer replays is an error.";
 
 const UNKNOWN: &str = "Unknown arguments. Run piecemeal --help.";
-const VALUED: [&str; 11] = [
+const VALUED: [&str; 17] = [
     "--ledger",
     "--out",
     "--expected-head",
@@ -66,6 +77,12 @@ const VALUED: [&str; 11] = [
     "--config",
     "--state",
     "--trace",
+    "--from",
+    "--at",
+    "--path",
+    "--digest",
+    "--to",
+    "--reason",
 ];
 
 #[derive(Debug, PartialEq)]
@@ -112,6 +129,26 @@ pub(super) enum Command {
         state: PathBuf,
         mode: Mode,
         trace: Option<PathBuf>,
+    },
+    ExportPrepare {
+        state: PathBuf,
+        config: PathBuf,
+        store: String,
+        from: String,
+        commit: String,
+        path: String,
+    },
+    ExportInspect {
+        state: PathBuf,
+        id: String,
+    },
+    Declassify {
+        state: PathBuf,
+        config: PathBuf,
+        id: String,
+        digest: String,
+        sink: String,
+        reason: String,
     },
     Help,
     Version,
@@ -197,6 +234,22 @@ impl Arguments {
         self.option(name)
             .map(PathBuf::from)
             .ok_or_else(|| Error::invalid(format!("{name} FILE is required")))
+    }
+
+    /// An option whose value is text and not a file.
+    fn text(&mut self, name: &str) -> Result<String> {
+        let given = self.option(name).and_then(|value| value.into_string().ok());
+        given.ok_or_else(|| Error::invalid(format!("{name} is required")))
+    }
+
+    /// The next word, which names something.
+    fn name(&mut self, what: &str) -> Result<String> {
+        let given = self.word().and_then(|word| word.into_string().ok());
+        given.ok_or_else(|| Error::invalid(format!("{what} is required")))
+    }
+
+    fn config(&mut self) -> PathBuf {
+        (self.option("--config")).map_or_else(|| DEFAULT_CATALOG.into(), PathBuf::from)
     }
 
     fn head(&mut self) -> Result<Option<String>> {
@@ -345,6 +398,29 @@ impl Command {
                     state: None,
                 },
             },
+            Some("export") => match given.word().as_ref().and_then(|word| word.to_str()) {
+                Some("prepare") => Self::ExportPrepare {
+                    store: given.name("a store")?,
+                    state: given.required("--state")?,
+                    config: given.config(),
+                    from: given.text("--from")?,
+                    commit: given.text("--at")?,
+                    path: given.text("--path")?,
+                },
+                Some("inspect") => Self::ExportInspect {
+                    id: given.name("an export")?,
+                    state: given.required("--state")?,
+                },
+                _ => return error::invalid(UNKNOWN),
+            },
+            Some("declassify") => Self::Declassify {
+                id: given.name("an export")?,
+                state: given.required("--state")?,
+                config: given.config(),
+                digest: given.text("--digest")?,
+                sink: given.text("--to")?,
+                reason: given.text("--reason")?,
+            },
             Some("serve") => Self::Serve {
                 config: given
                     .option("--config")
@@ -462,6 +538,35 @@ mod tests {
                 },
             ),
             (
+                "export prepare docs --from r --at c0 --path a/b.md --state s",
+                Command::ExportPrepare {
+                    state: "s".into(),
+                    config: "piecemeal.yaml".into(),
+                    store: "docs".into(),
+                    from: "r".into(),
+                    commit: "c0".into(),
+                    path: "a/b.md".into(),
+                },
+            ),
+            (
+                "export inspect exp_1 --state s",
+                Command::ExportInspect {
+                    state: "s".into(),
+                    id: "exp_1".into(),
+                },
+            ),
+            (
+                "declassify exp_1 --state s --to out --digest d --reason why --config c.yaml",
+                Command::Declassify {
+                    state: "s".into(),
+                    config: "c.yaml".into(),
+                    id: "exp_1".into(),
+                    digest: "d".into(),
+                    sink: "out".into(),
+                    reason: "why".into(),
+                },
+            ),
+            (
                 "serve --state s",
                 Command::Serve {
                     config: "piecemeal.yaml".into(),
@@ -532,6 +637,13 @@ mod tests {
             "rebase --ledger f --catalog c.yaml",
             "rebase --state s --catalog c.yaml --out n",
             "rebase --state s --catalog c.yaml --ledger f",
+            "export",
+            "export prepare docs --at c0 --path a --state s",
+            "export prepare --from r --at c0 --path a --state s",
+            "export inspect --state s",
+            "export inspect exp_1 --state s --json",
+            "declassify exp_1 --state s --to out --digest d",
+            "declassify exp_1 --state s --to out --digest d --reason why --ledger f",
             "serve --state s --json",
             "serve --state s --ledger f",
             "check --enforce",

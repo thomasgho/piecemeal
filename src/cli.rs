@@ -1,4 +1,5 @@
 mod args;
+mod release;
 mod report;
 mod serve;
 
@@ -58,6 +59,23 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             mode,
             trace,
         } => serve::serve(&config, &state, mode, trace.as_deref()),
+        Command::ExportPrepare {
+            state,
+            config,
+            store,
+            from,
+            commit,
+            path,
+        } => release::prepare(&state, &config, &store, &from, &commit, &path),
+        Command::ExportInspect { state, id } => release::inspect(&state, &id),
+        Command::Declassify {
+            state,
+            config,
+            id,
+            digest,
+            sink,
+            reason,
+        } => release::declassify(&state, &config, &id, &digest, &sink, &reason),
         Command::Doctor => doctor(),
         Command::Init(template) => init(template),
         Command::Version => print(format!("piecemeal {}", env!("CARGO_PKG_VERSION"))),

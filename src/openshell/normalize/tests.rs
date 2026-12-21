@@ -236,6 +236,64 @@ fn a_destination_that_cannot_be_classified_is_never_guessed() {
     assert!(matches!(many, Err(Failure::Invalid(_))));
 }
 
+/// What was released for a sink is a node that holds no secret. Who reads it may send to
+/// that sink and nowhere else.
+#[test]
+fn a_reader_of_what_was_released_may_send_to_its_sink_only() {
+    let serving = CATALOG.replace(
+        "    endpoint: https://collector.public.test:443",
+        "    endpoint: https://collector.public.test:443\n    releases: https://releases.internal.test",
+    );
+    let serving = serving.replace(
+        "sinks:",
+        "sinks:\n  other:\n    endpoint: https://other.public.test",
+    );
+    let catalog = Catalog::read(serving.as_bytes()).unwrap();
+    let reached = |hosts: &[&str]| {
+        let endpoints: Vec<_> = hosts
+            .iter()
+            .map(|host| format!("{{host: '{host}', port: 443}}"))
+            .collect();
+        edges(&catalog, "box", &policy(&endpoints.join(", ")))
+    };
+    let released = ["release-collector.releases".to_string(), "box".to_string()];
+    let sent = ["box".to_string(), "release-collector".to_string()];
+    let both = ["releases.internal.test", "collector.public.test"];
+    assert_eq!(
+        reached(&both).unwrap(),
+        BTreeSet::from([released.clone(), sent])
+    );
+    assert_eq!(reached(&both[..1]).unwrap(), BTreeSet::from([released]));
+    // A trusted host keeps nothing, so it is no way on.
+    assert!(reached(&["releases.internal.test", "inference.internal.test"]).is_ok());
+    for (beyond, reason) in [
+        ("docs.internal.test", "reach docs"),
+        ("other.public.test", "reach other"),
+        ("example.com", "reach public"),
+        ("*.public.test", "reach"),
+    ] {
+        match reached(&["releases.internal.test", "collector.public.test", beyond]) {
+            Err(Failure::Unresolved(found)) => {
+                assert!(
+                    found.contains("may send to release-collector only"),
+                    "{found}"
+                );
+                assert!(found.contains(reason), "{found}");
+            }
+            other => panic!("{beyond}: {other:?}"),
+        }
+    }
+    // Whether a reader of a secret may have it too is the kernel's to decide.
+    assert_eq!(
+        reached(&["releases.internal.test", "customers.internal.test"])
+            .unwrap()
+            .len(),
+        2
+    );
+    // A catalog that serves no releases knows no such rule.
+    assert!(super::beyond_release(&self::catalog(), "box", &BTreeSet::new()).is_none());
+}
+
 #[test]
 fn a_gateway_name_or_an_address_the_catalog_lists_is_classified() {
     let listed = CATALOG.replace(
@@ -486,6 +544,7 @@ fn every_connection_a_policy_admits_is_covered_by_an_edge() {
                         Some(Class::Source(name)) => vec![edge(name, "box")],
                         Some(Class::Sink(name)) => vec![edge("box", name)],
                         Some(Class::Store(name)) => vec![edge(name, "box"), edge("box", name)],
+                        Some(Class::Released { node, .. }) => vec![edge(node, "box")],
                         Some(Class::Trusted) => vec![],
                         None => vec![edge("box", PUBLIC)],
                     };

@@ -1058,3 +1058,113 @@ fn a_policy_that_was_refused_is_recorded_when_it_is_approved() {
     let history = ledger::verified(&kernel(), &recorded).unwrap().0;
     assert!(history.entries.last().unwrap().basis.is_some());
 }
+
+/// What was released for a sink is read by a publisher that has nothing else. It is held
+/// to that for as long as it lives, and a release is recorded once.
+#[test]
+fn a_reader_of_what_was_released_is_held_to_its_sink_for_good() {
+    const RELEASES: &str = "releases.internal.test";
+    let ledger = scratch("released");
+    let endpoint = "    endpoint: https://collector.public.test:443";
+    let serving = format!("{endpoint}\n    releases: https://{RELEASES}");
+    let catalog = Catalog::read(CATALOG.replace(endpoint, &serving).as_bytes()).unwrap();
+    let gate = with_catalog(&ledger, catalog);
+    let create = |name: &str, hosts: &[&str]| {
+        gate.decide("CreateSandbox", &create(name, hosts), None)
+            .unwrap()
+    };
+    let whole = |name: &str, hosts: &[&str]| {
+        let change = update(name, json!({"policy": policy(hosts)}));
+        gate.decide("UpdateConfig", &change, None).unwrap()
+    };
+    let beyond = |ruling: Ruling| match ruling {
+        Ruling::Unresolved(reason) => {
+            assert!(
+                reason.contains("may send to release-collector only"),
+                "{reason}"
+            )
+        }
+        other => panic!("{other:?}"),
+    };
+
+    // The docs hold the secret, and a publisher that reads them is refused the collector.
+    assert!(matches!(
+        create("writer", &[CUSTOMERS, DOCS]),
+        Ruling::Approved { .. }
+    ));
+    assert!(matches!(
+        create("leaky", &[DOCS, COLLECTOR]),
+        Ruling::Rejected { .. }
+    ));
+    // One that reads what was released is not: nobody wrote the secret there.
+    assert!(matches!(
+        create("publisher", &[RELEASES, COLLECTOR]),
+        Ruling::Approved { .. }
+    ));
+    gate.observe("CreateSandbox", &created("publisher", "id-1"))
+        .unwrap();
+    // It may never reach the store as well, at its creation or later.
+    beyond(create("both", &[RELEASES, COLLECTOR, DOCS]));
+    beyond(whole("publisher", &[RELEASES, COLLECTOR, DOCS]));
+    beyond(whole("publisher", &[DOCS]));
+    // A sandbox that has a store may not be given what was released either.
+    assert!(matches!(create("reader", &[DOCS]), Ruling::Approved { .. }));
+    gate.observe("CreateSandbox", &created("reader", "id-2"))
+        .unwrap();
+    beyond(whole("reader", &[RELEASES]));
+    // A reader of the secret that reads it too is the kernel's to refuse.
+    let secret = create("insider", &[CUSTOMERS, RELEASES, COLLECTOR]);
+    let route = ["customer-data", "default/insider", "release-collector"];
+    assert!(matches!(secret, Ruling::Rejected { route: found, .. } if found == route));
+
+    let release = |sink: &str| openshell::Release {
+        export: "exp_0123456789ab".into(),
+        digest: "sha256:00".into(),
+        sink: sink.into(),
+        by: "operator".into(),
+        reason: "reviewed release notes".into(),
+    };
+    let recorded = openshell::release(gate.gate(), &release("release-collector")).unwrap();
+    assert!(recorded.is_some());
+    assert_eq!(
+        openshell::release(gate.gate(), &release("release-collector")).unwrap(),
+        None
+    );
+    let unserved = openshell::release(gate.gate(), &release("public")).unwrap_err();
+    assert!(
+        unserved
+            .to_string()
+            .contains("not a sink the catalog says releases are served for")
+    );
+    let recorded_as = Ledger {
+        path: ledger.clone(),
+        head: None,
+    };
+    let history = ledger::verified(&kernel(), &recorded_as).unwrap().0;
+    let basis = history.entries[recorded.unwrap() - 1]
+        .basis
+        .as_ref()
+        .unwrap();
+    let told = openshell::Record::read(basis).unwrap().to_string();
+    assert_eq!(
+        told,
+        "the release of exp_0123456789ab (sha256:00) by operator: reviewed release notes"
+    );
+
+    // The release is decided again with the rest, and not under a catalog that serves no
+    // releases for its sink.
+    let serves = || Catalog::read(CATALOG.replace(endpoint, &serving).as_bytes()).unwrap();
+    let again = ledger.with_file_name("again.sqlite");
+    let approved =
+        |entry: &&ledger::Entry| matches!(entry.decision, piecemeal::Decision::Approve(_));
+    let took_effect = history.entries.iter().filter(approved).count();
+    assert_eq!(
+        openshell::rebase(kernel(), &history, serves(), &again).unwrap(),
+        took_effect
+    );
+    let plain = Catalog::read(CATALOG.as_bytes()).unwrap();
+    let never = ledger.with_file_name("never.sqlite");
+    let refused = openshell::rebase(kernel(), &history, plain, &never);
+    let refused = refused.unwrap_err().to_string();
+    assert!(refused.contains("cannot be classified"), "{refused}");
+}

@@ -4,7 +4,7 @@
 //! It can be put to the whole history: every grant that was approved is worked out again
 //! from the endpoints it was decided from, in order, and must be approved again.
 
-use super::adapter::{note, retire};
+use super::adapter::{beyond_release_ever, note, retire};
 use super::record::{Event, Record};
 use super::{Failure, edges};
 use crate::admission::{Gate, Grant, Ruling};
@@ -30,19 +30,29 @@ fn again(gate: &Gate, revision: usize, entry: &Entry) -> Result<()> {
     };
     let (policy, creating) = match (&record.event, record.policy()) {
         (Event::Granted { creating, .. }, Some(policy)) => (policy, *creating),
+        // A release stands while the catalog still serves releases for its sink.
+        (Event::Released { .. }, _) => {
+            let noted = gate.note(&record.node, record.basis());
+            return noted
+                .map(drop)
+                .or_else(|error| unresolved(error.to_string()));
+        }
         // What the gateway reported is true under any catalog.
         (Event::Deleted { .. }, _) => return retire(gate, &record).map(drop),
         _ => return note(gate, &record).map(drop),
     };
     let edges = match edges(gate.catalog(), &record.node, &policy) {
-        Ok(edges) => edges.into_iter().collect(),
+        Ok(edges) => edges,
         Err(Failure::Unresolved(reason) | Failure::Invalid(reason)) => return unresolved(reason),
     };
+    if let Some(reason) = beyond_release_ever(gate, &record.node, &edges)? {
+        return unresolved(reason);
+    }
     let grant = Grant {
         subject: record.node.clone(),
         presence: Presence::Any,
         typed: false,
-        edges,
+        edges: edges.into_iter().collect(),
         basis: Some(record.basis()),
         // The ledger that results holds every creation the old one held.
         always: creating,

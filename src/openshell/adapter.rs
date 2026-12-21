@@ -3,12 +3,13 @@
 use super::names::Names;
 use super::record::{Event, Record};
 use super::request::{self, Committed, Proposal};
-use super::{Failure, edges, unlisted};
+use super::{Failure, beyond_release, edges, unlisted};
 use crate::admission::{Gate, Grant, Ruling};
 use crate::error::{self, Result};
 use crate::ledger::History;
-use crate::plan::Presence;
+use crate::plan::{Edge, Presence};
 use serde_json::Value;
+use std::collections::BTreeSet;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,6 +72,27 @@ fn unenforced(history: &History) -> bool {
     records
         .filter_map(Record::read)
         .any(|record| record.advisory)
+}
+
+/// Holds a node to the rule for what was released over all it was ever given: the edges it
+/// would get, with those it has. Why they would break the rule, if they would.
+pub(super) fn beyond_release_ever(
+    gate: &Gate,
+    node: &str,
+    edges: &BTreeSet<Edge>,
+) -> Result<Option<String>> {
+    let catalog = gate.catalog();
+    let from = |released: &str| [released.to_string(), node.to_string()];
+    let mut reads = false;
+    for (released, _) in catalog.released() {
+        reads |= edges.contains(&from(released)) || gate.granted(&[from(released)])?;
+    }
+    if !reads {
+        return Ok(None);
+    }
+    let mut all = edges.clone();
+    all.extend(gate.grants(node)?);
+    Ok(beyond_release(catalog, node, &all))
 }
 
 /// Puts to a gate something that grants nothing and is recorded for what it says.
@@ -176,6 +198,9 @@ impl Adapter {
             Ok(edges) => edges,
             Err(failure) => return unresolved(failure),
         };
+        if let Some(reason) = beyond_release_ever(&self.gate, &subject, &edges)? {
+            return Ok(Ruling::Unresolved(reason));
+        }
         let record = Record {
             advisory: self.mode == Mode::Advisory,
             ..policy.record(&subject, &sandbox, creating)

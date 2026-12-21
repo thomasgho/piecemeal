@@ -86,7 +86,7 @@ impl Interceptor {
     /// revision the caller is given.
     fn shown(&self, asked: &str, route: &[String]) -> Vec<String> {
         let catalog = self.adapter.gate().catalog();
-        let mut listed = [catalog.sources(), catalog.stores(), catalog.sinks()].concat();
+        let mut listed = [catalog.sources(), catalog.nodes(), catalog.sinks()].concat();
         listed.push(PUBLIC.to_string());
         let workspace = asked
             .split_once('/')
