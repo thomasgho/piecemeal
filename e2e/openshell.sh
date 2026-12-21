@@ -35,7 +35,7 @@ interceptor() {
     --trace "$run/trace.jsonl" > "$run/interceptor.out" 2>> "$run/interceptor.log" < /dev/null &
   echo $! | tee "$run/interceptor.pid" >> "$run/pids"
   for _ in $(seq 50); do
-    grep -q 'phases' "$run/interceptor.out" 2> /dev/null && break
+    grep -q '^Gateway' "$run/interceptor.out" 2> /dev/null && break
     sleep 0.1
   done
 }
@@ -51,8 +51,7 @@ up() {
     printf '[openshell]\nversion = 2\n\n[openshell.gateway]\n'
     printf 'bind_address = "127.0.0.1:17690"\ncompute_driver = "podman"\n\n'
     printf '[openshell.drivers.podman]\nhealth_check_interval_secs = 10\n\n'
-    # The interceptor prints its own registration. The gateway is given exactly that.
-    sed -n '/^\[\[openshell.gateway.interceptors\]\]/,$p' "$run/interceptor.out"
+    "$piecemeal" gateway-config --enforce --state "$run/piecemeal"
   } > "$run/config/openshell/gateway.toml"
   openshell-gateway config preflight > /dev/null
   (cd "$run" && exec nohup openshell-gateway --name piecemeal-e2e \

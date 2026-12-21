@@ -494,7 +494,7 @@ impl ImportProfiles {
             if item.profile.annotations.get(PROFILE_ANNOTATION) != Some(&name) {
                 return error::unresolved(format!(
                     "the import of {name} lacks its annotation, which this interceptor adds in \
-                     the modify_operation phase. Give the gateway the registration that serve \
+                     the modify_operation phase. Give the gateway what piecemeal gateway-config \
                      prints"
                 ));
             }

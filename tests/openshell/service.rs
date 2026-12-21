@@ -518,3 +518,17 @@ fn rebases_served_ledger() {
     assert!(ended.log_annotations.contains_key("piecemeal.revision"));
     again.stop();
 }
+
+#[test]
+fn prints_gateway_config() {
+    let config = |flags: &[&str]| {
+        let mut command = Command::new(installed());
+        command.args(["gateway-config", "--state", "/var/lib/piecemeal"]);
+        let output = command.args(flags).output().unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let enforcing = include_str!("../fixtures/openshell/gateway.toml");
+    assert_eq!(config(&["--enforce"]), enforcing);
+    assert_eq!(config(&[]), enforcing.replace("fail_closed", "fail_open"));
+}

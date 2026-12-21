@@ -106,8 +106,8 @@ pub(super) enum Command {
     },
     /// Decide an OpenShell gateway's operations as it asks, on a socket in DIR
     ///
-    /// The gateway has to run as the same user. What to add to its configuration is printed at
-    /// the start. Without --enforce every operation is allowed, and what would have been
+    /// The gateway has to run as the same user, with what gateway-config prints in its
+    /// configuration. Without --enforce every operation is allowed, and what would have been
     /// refused is only logged. The ledger then holds less than the sandboxes can reach, so a
     /// ledger that was started one way cannot go on the other.
     ///
@@ -129,6 +129,15 @@ pub(super) enum Command {
         /// Add every operation and its answer to a file, as lines of JSON
         #[arg(long, value_name = "FILE")]
         trace: Option<PathBuf>,
+    },
+    /// Print what to add to the gateway's configuration, so that it asks serve
+    GatewayConfig {
+        /// The directory that serve is given
+        #[arg(long, value_name = "DIR")]
+        state: PathBuf,
+        /// As given to serve. The gateway then refuses operations while serve is not running
+        #[arg(long)]
+        enforce: bool,
     },
     /// End the grants of sandboxes the gateway no longer has
     ///

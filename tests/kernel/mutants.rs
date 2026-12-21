@@ -268,7 +268,14 @@ const TESTED: [Mutant; 8] = [
 fn mutate((name, file, original, mutation): &Mutant) -> TempDir {
     let copy = tempfile::tempdir().unwrap();
     let copied = Command::new("cp")
-        .args(["-r", "Piecemeal", "Piecemeal.lean", "Worker", "Main.lean"])
+        .args([
+            "-r",
+            ".lake",
+            "Piecemeal",
+            "Piecemeal.lean",
+            "Worker",
+            "Main.lean",
+        ])
         .args(["lakefile.toml", "lake-manifest.json", "lean-toolchain"])
         .arg(copy.path())
         .current_dir("kernel")

@@ -81,16 +81,13 @@ pub fn run() -> Result<ExitCode> {
         } => {
             let options = serve::Options {
                 create,
-                mode: if enforce {
-                    Mode::Enforcing
-                } else {
-                    Mode::Advisory
-                },
+                mode: mode(enforce),
                 expected_head: expected_head.as_deref(),
                 trace: trace.as_deref(),
             };
             serve::serve(&served, &options)
         }
+        Command::GatewayConfig { state, enforce } => serve::gateway_config(&state, mode(enforce)),
         Command::Prune { served, gateway } => prune::prune(&served, &gateway),
         Command::Export(ExportCommand::Prepare {
             store,
@@ -109,6 +106,14 @@ pub fn run() -> Result<ExitCode> {
             reason,
             served,
         }) => export::release(&served, &export, &digest, &to, &reason),
+    }
+}
+
+fn mode(enforce: bool) -> Mode {
+    if enforce {
+        Mode::Enforcing
+    } else {
+        Mode::Advisory
     }
 }
 

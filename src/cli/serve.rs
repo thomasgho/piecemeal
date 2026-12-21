@@ -52,8 +52,8 @@ pub(super) fn serve(served: &ServedArgs, options: &Options) -> Result<ExitCode> 
         "Piecemeal interceptor · {} · fleet {}\n\
          Catalog  {}\n\
          Ledger   {} · revision {} · head {}\n\
-         Socket   {}\n\n\
-         Add this to the gateway's configuration and restart the gateway:\n\n{}",
+         Socket   {}\n\
+         Gateway  configured with: piecemeal gateway-config --state {}{}",
         options.mode.name(),
         adapter.catalog().fleet(),
         served.catalog.display(),
@@ -61,7 +61,11 @@ pub(super) fn serve(served: &ServedArgs, options: &Options) -> Result<ExitCode> 
         started.revision,
         started.head,
         socket.display(),
-        openshell::registration(&socket, options.mode)
+        state.path().display(),
+        match options.mode {
+            Mode::Advisory => "",
+            Mode::Enforcing => " --enforce",
+        }
     );
     let trace = options.trace.map(open_trace).transpose()?;
     let stopped = openshell::serve(adapter, trace, &socket, || _ = print(banner))?;
@@ -69,6 +73,15 @@ pub(super) fn serve(served: &ServedArgs, options: &Options) -> Result<ExitCode> 
         "Stopped at revision {} · head {}",
         stopped.revision, stopped.head
     ))
+}
+
+pub(super) fn gateway_config(state: &Path, mode: Mode) -> Result<ExitCode> {
+    let path = state
+        .canonicalize()
+        .or_else(|_| std::path::absolute(state))
+        .map_err(Error::invalid);
+    let socket = StateDirectory::socket_in(&in_file(state, path)?);
+    print(openshell::registration(&socket, mode).trim_end())
 }
 
 fn check_history(state: &Path, create: bool) -> Result<()> {
