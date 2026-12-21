@@ -299,7 +299,7 @@ impl History {
         let mut edges = self.grants(subject);
         edges.extend(added.iter().cloned());
         match beyond_release(&origin.released, subject, &edges) {
-            Some(reason) => error::invalid(reason),
+            Some(reason) => error::unresolved(reason),
             None => Ok(()),
         }
     }
@@ -507,11 +507,21 @@ fn load(connection: &Connection) -> Result<Option<History>> {
     }
     check_schema(connection)?;
     let mut history = fleet(connection)?;
+    extend(connection, &mut history)?;
+    Ok(Some(history))
+}
+
+/// Reads the entries a ledger holds after those of a history. Each must chain to the one
+/// before, so nothing the history holds was changed either.
+fn extend(connection: &Connection, history: &mut History) -> Result<()> {
     let mut statement = connection
-        .prepare("SELECT revision, change, decision, basis, head FROM entry ORDER BY revision")
+        .prepare(
+            "SELECT revision, change, decision, basis, head FROM entry
+             WHERE revision > ?1 ORDER BY revision",
+        )
         .map_err(Error::ledger)?;
     let rows = statement
-        .query_map([], |row| {
+        .query_map([history.entries.len() as i64], |row| {
             Ok((
                 row.get::<_, i64>(0)?,
                 row.get::<_, String>(1)?,
@@ -535,7 +545,7 @@ fn load(connection: &Connection) -> Result<Option<History>> {
             ));
         }
     }
-    Ok(Some(history))
+    Ok(())
 }
 
 /// The recorded history as it stands in the file. The kernel has not decided it again.

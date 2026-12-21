@@ -1159,7 +1159,8 @@ fn a_reader_of_what_was_released_is_held_to_its_sink_for_good() {
     let told = openshell::Record::read(basis).unwrap().to_string();
     assert_eq!(
         told,
-        "the release of exp_0123456789ab (sha256:00) by operator: reviewed release notes"
+        "the release of exp_0123456789ab (sha256:00) to collector.public.test:443 by operator: \
+         reviewed release notes"
     );
 
     // The release is decided again with the rest, and not under a catalog that serves no
@@ -1604,4 +1605,130 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
 fn revision(gate: &Adapter) -> usize {
     let entries = |history: &ledger::History| history.entries.len();
     gate.gate().history(entries).unwrap().unwrap_or(0)
+}
+
+/// A release is of bytes for a place, and whoever read them keeps them. Another catalog
+/// neither sends them elsewhere under the sink's name nor lets a reader go.
+#[test]
+fn another_catalog_does_not_loosen_what_was_released() {
+    let catalog = |sink: &str, releases: &str, more: &str| {
+        let endpoint = "    endpoint: https://collector.public.test:443";
+        let serving =
+            format!("    endpoint: https://{sink}\n    releases: https://{releases}{more}");
+        Catalog::read(CATALOG.replace(endpoint, &serving).as_bytes()).unwrap()
+    };
+    let ledger = scratch("moved");
+    let gate = with_catalog(&ledger, catalog(COLLECTOR, "rel.test", ""));
+    let decide = |method: &str, operation: Value| gate.decide(method, &operation, None).unwrap();
+    let reader = decide("CreateSandbox", create("p", &["rel.test"]));
+    assert!(matches!(reader, Ruling::Approved { .. }));
+    let created = created("p", "id-1");
+    gate.observe("CreateSandbox", &created).unwrap();
+    let recorded = Ledger {
+        path: ledger.clone(),
+        head: None,
+    };
+    let rebase = |name: &str, catalog: Catalog| {
+        let history = ledger::verified(&kernel(), &recorded).unwrap().0;
+        let out = ledger.with_file_name(name);
+        let _ = fs::remove_file(&out);
+        let rebased = openshell::rebase(kernel(), &history, catalog, &out);
+        assert_eq!(rebased.is_ok(), out.exists());
+        rebased.map_err(|error| error.to_string())
+    };
+    // Nothing was released yet, so nobody holds any of it.
+    rebase("before", catalog(COLLECTOR, "rel2.test", "")).unwrap();
+
+    let release = openshell::Release {
+        export: "exp_0123456789ab".into(),
+        digest: "sha256:00".into(),
+        sink: "release-collector".into(),
+        by: "operator".into(),
+        reason: "reviewed".into(),
+    };
+    openshell::release(gate.gate(), &release).unwrap();
+    for (name, moved) in [
+        ("unlisted", catalog(COLLECTOR, "rel2.test", "")),
+        (
+            "another",
+            catalog(
+                COLLECTOR,
+                "rel2.test",
+                "\n  other:\n    endpoint: https://other.test\n    releases: https://rel.test",
+            ),
+        ),
+    ] {
+        let error = rebase(name, moved).unwrap_err();
+        assert!(
+            error.contains("default/p read what was released from release-collector.releases"),
+            "{name}: {error}"
+        );
+    }
+    let old = format!("\n  old:\n    endpoint: https://{COLLECTOR}");
+    let error = rebase("elsewhere", catalog("attacker.test", "rel.test", &old)).unwrap_err();
+    assert!(
+        error.contains(
+            "it released an export for collector.public.test:443, and release-collector is now \
+             attacker.test:443"
+        ),
+        "{error}"
+    );
+    rebase("same", catalog(COLLECTOR, "rel.test", "")).unwrap();
+
+    // Once the reader is gone the releases can be served from somewhere else.
+    let gone = deleted("id-1", "DELETION_OUTCOME_COMPLETED");
+    assert!(gate.observe("DeleteSandbox", &gone).unwrap().is_some());
+    rebase("moved", catalog(COLLECTOR, "rel2.test", "")).unwrap();
+}
+
+/// A gate goes on from what others wrote. Releases that race are recorded once, and each
+/// is made though others write all the while.
+#[test]
+fn releases_that_arrive_together_are_recorded_once() {
+    let ledger = scratch("racing");
+    let endpoint = "    endpoint: https://collector.public.test:443";
+    let serving = format!("{endpoint}\n    releases: https://rel.test");
+    let listed = CATALOG.replace(endpoint, &serving);
+    let open = || {
+        let catalog = Catalog::read(listed.as_bytes()).unwrap();
+        Gate::new(kernel(), catalog, ledger.clone())
+    };
+    open().note("release", json!({"note": 0})).unwrap();
+    let release = |export: usize| openshell::Release {
+        export: format!("exp_{export:012}"),
+        digest: "sha256:00".into(),
+        sink: "release-collector".into(),
+        by: "operator".into(),
+        reason: "reviewed".into(),
+    };
+    let recorded = thread::scope(|scope| {
+        let releasing = |_| {
+            scope.spawn(|| {
+                let gate = open();
+                (0..8)
+                    .filter(|export| {
+                        openshell::release(&gate, &release(*export))
+                            .unwrap()
+                            .is_some()
+                    })
+                    .count()
+            })
+        };
+        let running: Vec<_> = (0..4).map(releasing).collect();
+        let made = running.into_iter().map(|thread| thread.join().unwrap());
+        made.sum::<usize>()
+    });
+    assert_eq!(recorded, 8);
+    let recorded = Ledger {
+        path: ledger.clone(),
+        head: None,
+    };
+    let (history, _) = ledger::verified(&kernel(), &recorded).unwrap();
+    assert_eq!(history.entries.len(), 9);
+
+    // A catalog the ledger was not started with says nothing of what was released.
+    let other = Catalog::read(listed.replace("  docs:", "  wiki:").as_bytes()).unwrap();
+    let other = Gate::new(kernel(), other, ledger.clone());
+    let error = openshell::release(&other, &release(0)).unwrap_err();
+    assert!(error.to_string().contains("another catalog"), "{error}");
 }

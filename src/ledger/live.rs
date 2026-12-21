@@ -2,7 +2,8 @@
 //! history. A decision then costs one step and not a replay of everything before it.
 
 use super::{
-    Admission, Entry, History, connect, create_private, identity, initialize, json, load, store,
+    Admission, Entry, History, connect, create_private, extend, identity, initialize, json, load,
+    store,
 };
 use crate::error::{self, Error, Result};
 use crate::kernel::{Kernel, Session};
@@ -25,6 +26,9 @@ impl Live {
         if !path.exists() {
             return Ok(None);
         }
+        // Taken first: if another file takes the place of this one from here on, what is
+        // opened is not taken for what the path names.
+        let file = identity(path)?;
         let mut connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         // One snapshot for the whole read. Another process may be starting the ledger, and
         // a read that straddled its commit would see half of what makes a file a ledger.
@@ -32,7 +36,7 @@ impl Live {
         let history = load(&snapshot)?;
         drop(snapshot);
         match history {
-            Some(history) => Self::follow(kernel, connection, history).map(Some),
+            Some(history) => Self::follow(kernel, connection, file, history).map(Some),
             None => Ok(None),
         }
     }
@@ -47,6 +51,7 @@ impl Live {
     /// process started in the meantime.
     pub fn create(kernel: &Kernel, path: &Path, plan: &Plan) -> Result<Self> {
         create_private(path)?;
+        let file = identity(path)?;
         let mut connection = connect(path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
         let transaction = connection
             .transaction_with_behavior(TransactionBehavior::Immediate)
@@ -56,16 +61,33 @@ impl Live {
             None => initialize(&transaction, plan)?,
         };
         transaction.commit().map_err(Error::ledger)?;
-        Self::follow(kernel, connection, history)
+        Self::follow(kernel, connection, file, history)
     }
 
-    fn follow(kernel: &Kernel, connection: Connection, history: History) -> Result<Self> {
+    fn follow(
+        kernel: &Kernel,
+        connection: Connection,
+        file: (u64, u64),
+        history: History,
+    ) -> Result<Self> {
         if let Some(reason) = history.unreadable()? {
             return error::ledger(reason);
         }
-        let mut session = kernel.follow(&history.sources, &history.sinks)?;
-        for (index, entry) in history.entries.iter().enumerate() {
-            let decision = session.decide(&entry.change)?;
+        let session = kernel.follow(&history.sources, &history.sinks)?;
+        let mut live = Self {
+            connection,
+            history,
+            session,
+            file,
+        };
+        live.decide_again(0)?;
+        Ok(live)
+    }
+
+    /// Has the kernel decide the entries after the first `from`, each as it was recorded.
+    fn decide_again(&mut self, from: usize) -> Result<()> {
+        for (index, entry) in self.history.entries.iter().enumerate().skip(from) {
+            let decision = self.session.decide(&entry.change)?;
             if decision != entry.decision {
                 return error::ledger(format!(
                     "revision {} was recorded as {} and replays as {}",
@@ -75,15 +97,21 @@ impl Live {
                 ));
             }
         }
-        let path = connection
-            .path()
-            .ok_or_else(|| Error::ledger("the ledger has no file"))?;
-        Ok(Self {
-            file: identity(Path::new(path))?,
-            connection,
-            history,
-            session,
-        })
+        Ok(())
+    }
+
+    /// Takes in what others recorded since. Whether the ledger now ends where its file does,
+    /// which it cannot if the file lost what it held. After an error it must be opened again.
+    pub fn catch_up(&mut self) -> Result<bool> {
+        if self.is_current() {
+            return Ok(true);
+        }
+        let held = self.history.entries.len();
+        let snapshot = self.connection.transaction().map_err(Error::ledger)?;
+        extend(&snapshot, &mut self.history)?;
+        drop(snapshot);
+        self.decide_again(held)?;
+        Ok(self.history.entries.len() > held)
     }
 
     pub fn history(&self) -> &History {
@@ -132,15 +160,14 @@ impl Live {
 
     /// Whether the file still ends where this ledger does. A file that cannot be read is
     /// not taken to.
-    pub fn is_current(&self) -> bool {
+    fn is_current(&self) -> bool {
         Self::stored(&self.connection).is_ok_and(|stored| stored == self.held())
     }
 
     /// Decides the plan's steps after the recorded entries and records them, all or none.
-    /// None if the file was written to by someone else since it was opened.
+    /// None if the file was written to by someone else since, or another is in its place.
     ///
-    /// After an error, or none, the ledger no longer matches its file and must be opened
-    /// again.
+    /// After an error the ledger no longer matches its file and must be opened again.
     pub fn record(&mut self, plan: &Plan) -> Result<Option<Admission>> {
         let baseline = self.history.entries.len();
         let held = self.held();

@@ -1,5 +1,5 @@
 use crate::catalog::{Catalog, PUBLIC};
-use crate::error::{self, Result};
+use crate::error::{self, Error, Result};
 use crate::kernel::{Decision, Kernel};
 use crate::ledger::{History, Live};
 use crate::plan::{Change, Edge, Origin, Plan, Presence, alike, validate_name};
@@ -155,29 +155,52 @@ impl Gate {
     /// Records something about a node, or the fleet, that changes no edge. The revision that
     /// records it.
     pub fn note(&self, node: &str, basis: serde_json::Value) -> Result<usize> {
-        let nodes = self.catalog.nodes();
-        let origin = Origin {
+        let noted = self.note_unless(node, basis, |_| false)?;
+        noted.ok_or_else(|| Error::ledger("the note was not recorded"))
+    }
+
+    /// Records something as `note` does, unless the history already tells it. None if it
+    /// does. Nobody writes to the ledger in between.
+    pub fn note_unless(
+        &self,
+        node: &str,
+        basis: serde_json::Value,
+        told: impl Fn(&History) -> bool,
+    ) -> Result<Option<usize>> {
+        let origin = self.origin(node, Presence::Any, basis);
+        let plan = self.plan(self.catalog.nodes(), Change::Add(Vec::new()), &origin)?;
+        let ruling = self.with_ledger(|live| {
+            if let Some(live) = live {
+                live.history().accepts(Some(&origin), &[])?;
+                if told(live.history()) {
+                    return Ok(Some(None));
+                }
+            }
+            Ok(self.put(live, &origin, Some(&plan), true)?.map(Some))
+        })?;
+        match ruling {
+            None => Ok(None),
+            Some(Ruling::Approved { revision, .. }) => Ok(Some(revision)),
+            Some(other) => error::ledger(format!("the note was not recorded: {other:?}")),
+        }
+    }
+
+    /// Where a change of a subject that this gate makes comes from.
+    fn origin(&self, subject: &str, presence: Presence, basis: serde_json::Value) -> Origin {
+        Origin {
             catalog: self.catalog.digest().to_string(),
             released: self.catalog.released(),
-            subject: node.to_string(),
-            presence: Presence::Any,
+            subject: subject.to_string(),
+            presence,
             typed: false,
             basis: Some(basis),
-        };
+        }
+    }
+
+    fn plan(&self, nodes: Vec<String>, change: Change, origin: &Origin) -> Result<Plan> {
         let mut sinks = self.catalog.sinks();
         sinks.push(PUBLIC.to_string());
-        let nothing = Change::Add(Vec::new());
-        let plan = Plan::changing(
-            self.catalog.sources(),
-            sinks,
-            nodes,
-            nothing,
-            origin.clone(),
-        )?;
-        match self.with_ledger(|live| self.put(live, &origin, Some(&plan), true))? {
-            Ruling::Approved { revision, .. } => Ok(revision),
-            other => error::ledger(format!("the note was not recorded: {other:?}")),
-        }
+        Plan::changing(self.catalog.sources(), sinks, nodes, change, origin.clone())
     }
 
     /// Reads the recorded history, if the ledger was started.
@@ -213,41 +236,34 @@ impl Gate {
             if edges.is_empty() {
                 return Ok(Some(None));
             }
-            let origin = Origin {
-                catalog: self.catalog.digest().to_string(),
-                released: self.catalog.released(),
-                subject: subject.to_string(),
-                presence: Presence::Known,
-                typed: false,
-                basis: Some(basis.clone()),
-            };
-            let mut sinks = self.catalog.sinks();
-            sinks.push(PUBLIC.to_string());
+            let origin = self.origin(subject, Presence::Known, basis.clone());
             let mut nodes = self.catalog.nodes();
             nodes.push(subject.to_string());
-            let sources = self.catalog.sources();
-            let plan = Plan::changing(sources, sinks, nodes, Change::Remove(edges), origin)?;
+            let plan = self.plan(nodes, Change::Remove(edges), &origin)?;
             let recorded = live.record(&plan)?;
             Ok(recorded.map(|admission| Some(admission.baseline + 1)))
         })
     }
 
-    /// Does something to the ledger while holding it, which makes callers take turns. What
-    /// is held is dropped on an error and when someone else wrote to the file, since it may
-    /// then no longer match the file, and the ledger is opened again from the file. The
-    /// action answers none to ask for that.
+    /// Does something to the ledger while holding it, which makes callers take turns. It
+    /// first takes in what someone else wrote to the file. The action answers none if they
+    /// wrote again before it was done. What is held is dropped on an error, since it may then
+    /// no longer match the file, and the ledger is opened again.
     fn with_ledger<T>(&self, action: impl Fn(&mut Option<Live>) -> Result<Option<T>>) -> Result<T> {
         // A panic while the lock was held left the ledger as its last transaction did.
         let mut held = self.held.lock().unwrap_or_else(PoisonError::into_inner);
-        for _ in 0..3 {
-            // Another process may have written to the file since. What is held would then
-            // answer from a history that is no longer the ledger's.
-            let mut live = match held.live.take() {
-                Some(live) if live.is_in_place(&self.ledger) && live.is_current() => Some(live),
-                _ => self.reopen(&held)?,
+        for _ in 0..10 {
+            let kept = held.live.take().and_then(|mut live| {
+                let follows = live.is_in_place(&self.ledger) && live.catch_up().unwrap_or(false);
+                follows.then_some(live)
+            });
+            let mut live = match kept {
+                Some(live) => Some(live),
+                None => self.reopen(&held)?,
             };
-            if let Some(done) = action(&mut live)? {
-                held.keep(live);
+            let done = action(&mut live)?;
+            held.keep(live);
+            if let Some(done) = done {
                 return Ok(done);
             }
         }

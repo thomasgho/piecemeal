@@ -90,6 +90,10 @@ fn a_provider_counts_for_all_it_could_ever_reach() {
         hosts(&providers, "team/mine"),
         ["a.test", "b.test", "c.test"]
     );
+    let mut providers = providers;
+    let [again, _] = provider("team/mine", "other/git");
+    providers.take(&again);
+    assert_eq!(hosts(&providers, "team/mine").len(), 4);
     // One of the platform's own scope never means a workspace's.
     let events = [
         asked("team/git", true, &["a.test"]),

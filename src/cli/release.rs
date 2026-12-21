@@ -118,7 +118,9 @@ pub(super) fn declassify(
     };
     let recorded = named(state, openshell::release(&gate, &release))?;
     let served = state.join(RELEASED).join(sink);
-    export::publish(&exports, id, digest, &served)?;
+    export::publish(&exports, id, digest, &served).map_err(|error| {
+        error.within("the release is recorded but not served yet. Run this again to serve it")
+    })?;
     let recorded = match recorded {
         Some(revision) => format!("revision {revision}"),
         None => "it was released before".into(),

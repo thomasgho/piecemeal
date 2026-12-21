@@ -61,8 +61,8 @@ pub fn beyond_release(released: &[Released], node: &str, edges: &BTreeSet<Edge>)
             let elsewhere = |[from, to]: &&Edge| from == node && !allowed.contains(&to);
             let [_, other] = edges.iter().find(elsewhere)?;
             Some(format!(
-                "a sandbox that reads what was released for {} may send to {} only, and this would \
-             let {node} reach {other}",
+                "a sandbox that reads what was released for {} may send to {} only, and with this \
+                 {node} could read it and reach {other}",
                 read.sink, read.sink
             ))
         })
@@ -326,6 +326,13 @@ impl Catalog {
         let mut nodes = self.stores();
         nodes.extend(self.released().into_iter().map(|released| released.node));
         nodes
+    }
+
+    /// Where a sink is.
+    pub fn place(&self, sink: &str) -> Option<&(String, u16)> {
+        let mut places = self.places.iter();
+        let found = places.find(|(_, class)| matches!(class, Class::Sink(name) if name == sink));
+        found.map(|(place, _)| place)
     }
 
     /// The named sinks. `PUBLIC` is a sink besides.

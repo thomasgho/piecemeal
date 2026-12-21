@@ -213,7 +213,6 @@ enum Loaded {
     Plan(Plan, String, Vec<String>),
     /// The policy lets the sandbox reach nothing, so there is nothing to decide.
     Nothing(Origin, String),
-    Unresolved,
 }
 
 fn load(input: &Input, ledger: Option<&Ledger>) -> Result<Loaded> {
@@ -251,10 +250,7 @@ fn load(input: &Input, ledger: Option<&Ledger>) -> Result<Loaded> {
             news: !document.is_idle(),
         },
         Err(Failure::Invalid(error)) => return named(policy, error::invalid(error)),
-        Err(Failure::Unresolved(reason)) => {
-            eprintln!("piecemeal: {}: unresolved: {reason}", policy.display());
-            return Ok(Loaded::Unresolved);
-        }
+        Err(Failure::Unresolved(reason)) => return named(policy, error::unresolved(reason)),
     };
     match named(policy, grant.plan(&classified))? {
         (_, Some(plan)) => {
@@ -264,8 +260,6 @@ fn load(input: &Input, ledger: Option<&Ledger>) -> Result<Loaded> {
         (origin, None) => Ok(Loaded::Nothing(origin, title)),
     }
 }
-
-const UNRESOLVED: u8 = 3;
 
 /// Without a ledger there is no sandbox whose policy could change.
 fn unknown(sandbox: &str) -> String {
@@ -323,7 +317,6 @@ fn check(input: &Input, ledger: Option<&Ledger>, format: Format) -> Result<ExitC
     let (plan, name, unlisted) = match load(input, ledger)? {
         Loaded::Plan(plan, name, unlisted) => (plan, name, unlisted),
         Loaded::Nothing(origin, title) => return nothing(&origin, &title, ledger, format),
-        Loaded::Unresolved => return Ok(ExitCode::from(UNRESOLVED)),
     };
     let kernel = Kernel::bundled()?;
     let (baseline, decisions) = match ledger {
@@ -372,7 +365,6 @@ fn record(input: &Input, ledger: &Ledger, create: bool, format: Format) -> Resul
             return error::invalid(format!("{title} reaches nothing, so no ledger is started"));
         }
         Loaded::Nothing(origin, title) => return nothing(&origin, &title, Some(ledger), format),
-        Loaded::Unresolved => return Ok(ExitCode::from(UNRESOLVED)),
     };
     let file = &ledger.path;
     let recorded = ledger::record(&Kernel::bundled()?, ledger, &plan, create);
@@ -434,7 +426,9 @@ fn rebase(ledger: &Ledger, catalog: &Path, out: &Path, state: Option<&Path>) -> 
     )?;
     let mut written = out.exists().then(|| out.to_path_buf());
     if state.is_some() {
-        let kept = replace_ledger(ledger, &history, out)?;
+        // What was decided again is of no use once the ledger has moved on.
+        let kept =
+            replace_ledger(ledger, &history, out).inspect_err(|_| _ = std::fs::remove_file(out))?;
         written = written.map(|_| ledger.path.clone());
         println!("The ledger before is kept as {}", kept.display());
     }

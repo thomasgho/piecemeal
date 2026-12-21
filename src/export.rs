@@ -231,7 +231,7 @@ fn collect(
 }
 
 /// Where an export's file is kept.
-pub fn file(exports: &Path, id: &str, file: &File) -> PathBuf {
+fn file(exports: &Path, id: &str, file: &File) -> PathBuf {
     exports.join(id).join(FILES).join(&file.path)
 }
 
@@ -275,18 +275,34 @@ fn is_plain_name(text: &str) -> bool {
 }
 
 /// Puts the files of the export with a digest where what was released is served from,
-/// under its name. What is served is the bytes that were checked, and replaces whatever
-/// was there.
+/// under its name. What is served is the bytes that were checked and nothing else: they are
+/// laid out beside the exports first, and take the place of whatever was there.
 pub fn publish(exports: &Path, id: &str, digest: &str, released: &Path) -> Result<()> {
     let manifest = inspect(exports, id)?;
     if manifest.digest() != digest {
         return error::invalid(format!("{digest} is not the digest of {id}"));
     }
+    let aside = |what: &str| exports.join(format!(".{what}-{}", std::process::id()));
+    let (ready, replaced) = (aside("ready"), aside("replaced"));
+    let clear = || {
+        let _ = fs::remove_dir_all(&ready);
+        let _ = fs::remove_dir_all(&replaced);
+    };
+    clear();
     for listed in &manifest.files {
         let content = content(exports, id, listed)?;
-        place(&released.join(id).join(&listed.path), &content)?;
+        place(&ready.join(&listed.path), &content)?;
     }
-    Ok(())
+    let home = released.join(id);
+    let swapped = fs::create_dir_all(released).and_then(|()| {
+        match fs::rename(&home, &replaced) {
+            Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(error),
+            _ => fs::rename(&ready, &home)?,
+        }
+        fs::File::open(released)?.sync_all()
+    });
+    clear();
+    swapped.map_err(|error| Error::ledger(format!("{}: {error}", home.display())))
 }
 
 #[cfg(test)]
@@ -365,9 +381,29 @@ mod tests {
         // What is there already, such as half of a file, does not stay.
         fs::remove_file(&served).unwrap();
         fs::write(&served, "rel").unwrap();
+        fs::write(released.join(&id).join("more.txt"), "canary\n").unwrap();
         publish(&exports, &id, &digest, &released).unwrap();
         assert_eq!(fs::read_to_string(&served).unwrap(), "release notes\n");
-        assert_eq!(fs::read_dir(served.parent().unwrap()).unwrap().count(), 1);
+        for place in [served.parent().unwrap(), &released.join(&id), &released] {
+            assert_eq!(fs::read_dir(place).unwrap().count(), 1);
+        }
+        // Nothing is left beside the exports, and the manifest of one is not another's.
+        assert_eq!(fs::read_dir(&exports).unwrap().count(), 2);
+        let kept_manifest = exports.join(&id).join("manifest.json");
+        let own = fs::read(&kept_manifest).unwrap();
+        fs::remove_file(&kept_manifest).unwrap();
+        fs::copy(
+            exports.join(other.id()).join("manifest.json"),
+            &kept_manifest,
+        )
+        .unwrap();
+        let swapped = publish(&exports, &id, &other.digest(), &released).unwrap_err();
+        assert!(
+            swapped.to_string().contains("holds the manifest of"),
+            "{swapped}"
+        );
+        fs::remove_file(&kept_manifest).unwrap();
+        fs::write(&kept_manifest, own).unwrap();
         // An export that was cut short has no manifest, and is prepared again.
         fs::remove_file(exports.join(&id).join("manifest.json")).unwrap();
         fs::remove_file(&kept).unwrap();

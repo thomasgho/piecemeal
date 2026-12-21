@@ -83,8 +83,11 @@ pub enum Event {
     /// refused here and with what it could not ask, so the ledger holds less than the
     /// fleet does.
     Unenforced,
-    /// An operator released a reviewed export for the sink the node serves releases for.
+    /// An operator released a reviewed export for the sink the node serves releases for,
+    /// which was at a host and port.
     Released {
+        host: String,
+        port: u16,
         export: String,
         digest: String,
         by: String,
@@ -223,9 +226,11 @@ impl fmt::Display for Record {
                 digest,
                 by,
                 reason,
+                host,
+                port,
             } => write!(
                 formatter,
-                "the release of {export} ({digest}) by {by}: {reason}"
+                "the release of {export} ({digest}) to {host}:{port} by {by}: {reason}"
             ),
         }
     }

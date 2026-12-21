@@ -5,9 +5,9 @@
 
 use super::record::{Event, Record};
 use crate::admission::Gate;
-use crate::error::{self, Result};
+use crate::error::{self, Error, Result};
 use crate::kernel::Decision;
-use crate::ledger::History;
+use crate::ledger::{Entry, History};
 
 pub struct Release {
     /// The export, by its name.
@@ -19,18 +19,25 @@ pub struct Release {
     pub reason: String,
 }
 
+/// The releases a history holds, as they were recorded.
+pub(super) fn releases(history: &History) -> impl Iterator<Item = Record> {
+    let approved = |entry: &&Entry| matches!(entry.decision, Decision::Approve(_));
+    let bases = (history.entries.iter())
+        .filter(approved)
+        .filter_map(|entry| entry.basis.as_ref());
+    // Only these are read whole, which keeps this quick for a long history.
+    let released = bases.filter(|basis| basis["event"] == "released");
+    released.filter_map(Record::read)
+}
+
 /// Whether the ledger holds the release of these bytes for the node.
 fn released_before(history: &History, node: &str, release: &Release) -> bool {
-    let same = |record: Record| match record.event {
+    releases(history).any(|record| match &record.event {
         Event::Released { export, digest, .. } => {
-            record.node == node && export == release.export && digest == release.digest
+            record.node == node && *export == release.export && *digest == release.digest
         }
         _ => false,
-    };
-    let took_effect =
-        (history.entries.iter()).filter(|entry| matches!(entry.decision, Decision::Approve(_)));
-    let mut records = took_effect.filter_map(|entry| entry.basis.as_ref().and_then(Record::read));
-    records.any(same)
+    })
 }
 
 /// Records a release. The revision that records it, or none if these bytes were released
@@ -47,11 +54,11 @@ pub fn release(gate: &Gate, release: &Release) -> Result<Option<usize>> {
         ));
     };
     let node = served.node;
+    let (host, port) = (gate.catalog().place(&release.sink))
+        .cloned()
+        .ok_or_else(|| Error::invalid(format!("{} is not a sink", release.sink)))?;
     if release.reason.trim().is_empty() || release.reason.contains(char::is_control) {
         return error::invalid("a release needs a reason, in one line of text");
-    }
-    if gate.history(|history| released_before(history, &node, release))? == Some(true) {
-        return Ok(None);
     }
     let record = Record {
         node,
@@ -61,7 +68,10 @@ pub fn release(gate: &Gate, release: &Release) -> Result<Option<usize>> {
             digest: release.digest.clone(),
             by: release.by.clone(),
             reason: release.reason.clone(),
+            host,
+            port,
         },
     };
-    gate.note(&record.node, record.basis()).map(Some)
+    let told = |history: &History| released_before(history, &record.node, release);
+    gate.note_unless(&record.node, record.basis(), told)
 }

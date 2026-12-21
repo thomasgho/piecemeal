@@ -318,6 +318,7 @@ impl UnaryService<InterceptorEvaluation> for Evaluate {
 fn status(error: &error::Error) -> tonic::Status {
     match error.kind() {
         error::Kind::Invalid => tonic::Status::invalid_argument(error.to_string()),
+        error::Kind::Unresolved => tonic::Status::failed_precondition(error.to_string()),
         error::Kind::Ledger => tonic::Status::data_loss(error.to_string()),
         error::Kind::Kernel => tonic::Status::unavailable(error.to_string()),
     }

@@ -662,7 +662,8 @@ fn a_policy_is_decided_against_what_earlier_policies_were_granted() {
         assert_eq!(output.status.code(), Some(3), "{message}");
         assert!(output.stdout.is_empty());
         assert!(
-            message.contains("unresolved: 10.0.5.20 is or could match an address"),
+            message.starts_with("piecemeal: unresolved: ")
+                && message.contains("10.0.5.20 is or could match an address"),
             "{message}"
         );
     }
@@ -1135,9 +1136,12 @@ fn a_policy_is_checked_as_an_interceptor_would_decide_it() {
     for host in ["docs.internal.test", "example.com"] {
         let wider = policy("wider.yaml", &[host]);
         for command in ["check", "record"] {
-            refused(
-                &put(&[command, "--sandbox", "team/p"], &wider),
-                "may send to release-collector only",
+            let output = put(&[command, "--sandbox", "team/p"], &wider);
+            let message = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(3), "{message}");
+            assert!(
+                message.contains("may send to release-collector only"),
+                "{message}"
             );
         }
     }

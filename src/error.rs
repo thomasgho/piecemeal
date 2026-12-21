@@ -5,6 +5,8 @@ use std::fmt;
 pub enum Kind {
     /// What was given cannot be used: a file, an argument, a name.
     Invalid,
+    /// What was asked cannot be decided by the rules there are. Nothing is assumed.
+    Unresolved,
     /// A ledger, or another record kept on disk, cannot be read or written, or does not hold
     /// what it should.
     Ledger,
@@ -23,6 +25,10 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl Error {
     pub fn invalid(message: impl ToString) -> Self {
         Self::new(Kind::Invalid, message)
+    }
+
+    pub fn unresolved(message: impl ToString) -> Self {
+        Self::new(Kind::Unresolved, message)
     }
 
     pub fn ledger(message: impl ToString) -> Self {
@@ -60,6 +66,10 @@ impl std::error::Error for Error {}
 
 pub fn invalid<T>(message: impl ToString) -> Result<T> {
     Err(Error::invalid(message))
+}
+
+pub fn unresolved<T>(message: impl ToString) -> Result<T> {
+    Err(Error::unresolved(message))
 }
 
 pub fn ledger<T>(message: impl ToString) -> Result<T> {
