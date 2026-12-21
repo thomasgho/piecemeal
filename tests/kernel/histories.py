@@ -25,7 +25,7 @@ def possible_states(initial, edges):
     return states
 
 
-def check_witness(path, revisions):
+def check_route(path, revisions):
     assert path[0] in SOURCES and path[-1] in SINKS
     assert len(set(path)) == len(path) and not SINKS.intersection(path[:-1]), path
     revision = 0
@@ -103,7 +103,7 @@ def check_cli(steps, decisions, labels):
     for decision, actual in zip(decisions, report["steps"], strict=True):
         if "reject" in decision:
             path = decision["reject"]
-            assert actual == {"decision": "reject", "code": "PM001", "witness": path}
+            assert actual == {"decision": "reject", "code": "PM001", "route": path}
         else:
             new = decision["approve"]
             assert actual == {"decision": "approve", "newly_exposed": new}
@@ -143,7 +143,7 @@ def check_ledger(rng, steps, decisions, labels, exposed, grants):
         for decision, actual in zip(decisions, recorded, strict=True):
             verdict, nodes = next(iter(decision.items()))
             assert actual["decision"] == verdict
-            assert actual.get("witness", actual.get("newly_exposed")) == nodes
+            assert actual.get("route", actual.get("newly_exposed")) == nodes
         status = json.loads(cli("status", "--json", *ledger).stdout)
         assert status["revision"] == len(steps) and status["head"] == report["head"]
         assert sorted(status["exposed"]) == sorted(labels[n] for n in exposed)
@@ -151,8 +151,8 @@ def check_ledger(rng, steps, decisions, labels, exposed, grants):
             (labels[a], labels[b]) for a, b in grants
         )
         bundle = str(Path(tmp) / "fleet.pma")
-        cli("audit", "export", *ledger, "--out", bundle)
-        replay = cli("audit", "replay", bundle, "--expected-head", status["head"])
+        cli("audit", "save", *ledger, "--out", bundle)
+        replay = cli("audit", "verify", bundle, "--expected-head", status["head"])
         assert replay.returncode == 0, replay.stderr
 
 
@@ -176,7 +176,7 @@ def check_history(seed):
         edges = revisions[-1] | set(changed) if op == "add" else revisions[-1] - set(changed)
         candidates = possible_states(states, edges)
         if any(state & SINKS for state in candidates):
-            check_witness(decision["reject"], revisions + [edges])
+            check_route(decision["reject"], revisions + [edges])
         else:
             new = set().union(*candidates) - set().union(*states)
             assert sorted(decision["approve"]) == sorted(new), f"history {seed}: {op} {changed}"

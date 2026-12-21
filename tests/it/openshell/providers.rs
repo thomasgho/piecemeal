@@ -1,13 +1,14 @@
 //! What a provider adds to the sandboxes that have it.
 
 use crate::support::gateway::{
-    self, create, created, deleted, gate, profile, revision, with_catalog,
+    self, adapter, create, created, deleted, profile, revision, with_catalog,
 };
 use crate::support::{
     CATALOG, COLLECTOR, CUSTOMERS, DOCS, kernel, scratch_ledger, strings, verified,
 };
-use piecemeal::admission::Ruling;
 use piecemeal::catalog::Catalog;
+use piecemeal::decider::Ruling;
+use piecemeal::openshell::Caller;
 use piecemeal::openshell::{self};
 use serde_json::{Value, json};
 
@@ -16,11 +17,11 @@ use serde_json::{Value, json};
 #[test]
 fn a_provider_counts_for_the_sandbox_that_has_it() {
     let ledger = scratch_ledger("providers");
-    let gate = gate(&ledger);
+    let adapter = adapter(&ledger);
     let scope = json!({"workspace": "default"});
     let ask = |method: &str, mut operation: Value| {
         operation["workspaceScope"] = scope.clone();
-        gate.decide(method, &operation, None).unwrap()
+        adapter.decide(method, &operation, Caller::Person).unwrap()
     };
     let import = |id: &str, hosts: &[&str]| {
         let mut profile = profile(id, hosts);
@@ -34,7 +35,9 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
         let labelled =
             json!({"id": id, "annotations": {"piecemeal/profile": format!("default/{id}")}});
         let response = json!({"imported": true, "profiles": [labelled]});
-        gate.observe("ImportProviderProfiles", &response).unwrap();
+        adapter
+            .observe("ImportProviderProfiles", &response)
+            .unwrap();
     };
     let provide = |name: &str, kind: &str| {
         let provider =
@@ -43,7 +46,7 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
     };
     let provided = |name: &str| {
         let response = json!({"provider": {"metadata": {"name": name, "workspace": "default"}}});
-        gate.observe("CreateProvider", &response).unwrap();
+        adapter.observe("CreateProvider", &response).unwrap();
     };
     let create = |name: &str, hosts: &[&str], provider: &str| {
         let mut operation = create(name, hosts);
@@ -63,7 +66,7 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
 
     // A provider that was there before the interceptor could be of any type.
     unresolved(create("early", &[], "mine"), "creating the provider");
-    assert_eq!(revision(&gate), 1);
+    assert_eq!(revision(&adapter), 1);
 
     approved(import("records", &[CUSTOMERS]));
     unresolved(provide("mine", "records"), "importing the provider profile");
@@ -72,12 +75,12 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
     unresolved(create("early", &[], "mine"), "creating the provider");
     provided("mine");
     // Its reports told all there is to tell.
-    let before = revision(&gate);
+    let before = revision(&adapter);
     provided("mine");
     imported("records");
     assert_eq!(provide("mine", "records"), Ruling::Unaffected);
     assert_eq!(import("records", &[CUSTOMERS]), Ruling::Unaffected);
-    assert_eq!(revision(&gate), before);
+    assert_eq!(revision(&adapter), before);
 
     let route = strings(&["customer-data", "default/agent", "release-collector"]);
     match create("agent", &[COLLECTOR], "mine") {
@@ -102,7 +105,8 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
     approved(provide("out", "out"));
     provided("out");
     unresolved(attach("agent", "out"), "has not reported creating");
-    gate.observe("CreateSandbox", &created("agent", "id-1"))
+    adapter
+        .observe("CreateSandbox", &created("agent", "id-1"))
         .unwrap();
     match attach("agent", "out") {
         Ruling::Rejected { route: found, .. } => assert_eq!(found, route),
@@ -136,24 +140,26 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
     );
     let read = || Catalog::read(looser.as_bytes()).unwrap();
     let out = scratch_ledger("providers-rebased");
-    drop(gate);
+    drop(adapter);
     let (history, _) = verified(&ledger);
     openshell::rebase(kernel(), &history, read(), "operator", &out).unwrap();
-    for gate in [gateway::gate(&ledger), with_catalog(&out, read())] {
+    for adapter in [gateway::adapter(&ledger), with_catalog(&out, read())] {
         let import = |hosts: &[&str]| {
             let mut bare = profile("bare", hosts);
             bare["annotations"] = json!({"piecemeal/profile": "default/bare"});
             let profiles = json!([{"profile": bare}]);
             let operation = json!({"profiles": profiles, "workspaceScope": scope});
-            gate.decide("ImportProviderProfiles", &operation, None)
+            adapter
+                .decide("ImportProviderProfiles", &operation, Caller::Person)
                 .unwrap()
         };
         unresolved(import(&[COLLECTOR]), "default/bare");
-        gate.observe(
-            "DeleteSandbox",
-            &deleted("id-1", "DELETION_OUTCOME_COMPLETED"),
-        )
-        .unwrap();
+        adapter
+            .observe(
+                "DeleteSandbox",
+                &deleted("id-1", "DELETION_OUTCOME_COMPLETED"),
+            )
+            .unwrap();
         approved(import(&[COLLECTOR]));
     }
 }

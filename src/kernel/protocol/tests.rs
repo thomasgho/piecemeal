@@ -1,4 +1,4 @@
-use super::{Answer, Decision, Outcome, Plan, Request};
+use super::{Decision, Outcome, Plan, ReplayAnswer, Request};
 use crate::plan::Change;
 
 const REQUEST: &str = include_str!("../../../tests/fixtures/request.txt");
@@ -51,7 +51,7 @@ fn the_fixture_response_is_read_as_its_decisions_and_state() {
             .unwrap()
             .decode(RESPONSE.as_bytes())
             .unwrap(),
-        Answer::Decided(Outcome {
+        ReplayAnswer::Decided(Outcome {
             decisions: decisions(),
             grants: vec![
                 ["writer".into(), "docs".into()],
@@ -82,7 +82,7 @@ fn recorded_decisions_follow_their_steps_and_are_not_answered_again() {
         ROUTE.join(" ")
     );
     let answer = request.decode(format!("{sent}\n{rest}").as_bytes());
-    let Ok(Answer::Decided(outcome)) = answer else {
+    let Ok(ReplayAnswer::Decided(outcome)) = answer else {
         panic!("expected decisions");
     };
     assert_eq!(outcome.decisions, decisions()[2..]);
@@ -90,7 +90,7 @@ fn recorded_decisions_follow_their_steps_and_are_not_answered_again() {
     let diverged = format!("{sent}\ndiverged 2 approve writer\n");
     assert_eq!(
         request.decode(diverged.as_bytes()).unwrap(),
-        Answer::Diverged {
+        ReplayAnswer::Diverged {
             revision: 2,
             decision: Decision::Approve(names(&["writer"])),
         }

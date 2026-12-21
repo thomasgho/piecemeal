@@ -3,9 +3,10 @@
 use crate::support;
 use crate::support::gateway::{self, create, created, policy, update, with_catalog};
 use crate::support::{CATALOG, COLLECTOR, CUSTOMERS, DOCS, kernel, scratch_ledger, verified};
-use piecemeal::admission::Ruling;
 use piecemeal::catalog::Catalog;
+use piecemeal::decider::Ruling;
 use piecemeal::ledger::{self};
+use piecemeal::openshell::Caller;
 use piecemeal::openshell::{self};
 use serde_json::json;
 use std::thread;
@@ -19,14 +20,17 @@ fn a_reader_of_what_was_released_is_held_to_its_sink_for_good() {
     let endpoint = "    endpoint: https://collector.public.test:443";
     let serving = format!("{endpoint}\n    releases: https://{RELEASES}");
     let catalog = Catalog::read(CATALOG.replace(endpoint, &serving).as_bytes()).unwrap();
-    let gate = with_catalog(&ledger, catalog);
+    let adapter = with_catalog(&ledger, catalog);
     let create = |name: &str, hosts: &[&str]| {
-        gate.decide("CreateSandbox", &create(name, hosts), None)
+        adapter
+            .decide("CreateSandbox", &create(name, hosts), Caller::Person)
             .unwrap()
     };
     let whole = |name: &str, hosts: &[&str]| {
         let change = update(name, json!({"policy": policy(hosts)}));
-        gate.decide("UpdateConfig", &change, None).unwrap()
+        adapter
+            .decide("UpdateConfig", &change, Caller::Person)
+            .unwrap()
     };
     let beyond = |ruling: Ruling| match ruling {
         Ruling::Unresolved(reason) => {
@@ -52,7 +56,8 @@ fn a_reader_of_what_was_released_is_held_to_its_sink_for_good() {
         create("publisher", &[RELEASES, COLLECTOR]),
         Ruling::Approved { .. }
     ));
-    gate.observe("CreateSandbox", &created("publisher", "id-1"))
+    adapter
+        .observe("CreateSandbox", &created("publisher", "id-1"))
         .unwrap();
     // It may never reach the store as well, at its creation or later.
     beyond(create("both", &[RELEASES, COLLECTOR, DOCS]));
@@ -60,7 +65,8 @@ fn a_reader_of_what_was_released_is_held_to_its_sink_for_good() {
     beyond(whole("publisher", &[DOCS]));
     // A sandbox that has a store may not be given what was released either.
     assert!(matches!(create("reader", &[DOCS]), Ruling::Approved { .. }));
-    gate.observe("CreateSandbox", &created("reader", "id-2"))
+    adapter
+        .observe("CreateSandbox", &created("reader", "id-2"))
         .unwrap();
     beyond(whole("reader", &[RELEASES]));
     // A reader of the secret that reads it too is the kernel's to refuse.
@@ -75,13 +81,13 @@ fn a_reader_of_what_was_released_is_held_to_its_sink_for_good() {
         by: "operator".into(),
         reason: "reviewed release notes".into(),
     };
-    let recorded = openshell::release(&gate, &release("release-collector")).unwrap();
+    let recorded = openshell::release(&adapter, &release("release-collector")).unwrap();
     assert!(recorded.is_some());
     assert_eq!(
-        openshell::release(&gate, &release("release-collector")).unwrap(),
+        openshell::release(&adapter, &release("release-collector")).unwrap(),
         None
     );
-    let unserved = openshell::release(&gate, &release("public")).unwrap_err();
+    let unserved = openshell::release(&adapter, &release("public")).unwrap_err();
     assert!(
         unserved
             .to_string()
@@ -92,7 +98,7 @@ fn a_reader_of_what_was_released_is_held_to_its_sink_for_good() {
         .basis
         .as_ref()
         .unwrap();
-    let told = openshell::Record::read(basis).unwrap().to_string();
+    let told = openshell::Basis::read(basis).unwrap().to_string();
     assert_eq!(
         told,
         "the release of exp_0123456789ab (sha256:00) to collector.public.test:443 by operator: \
@@ -133,25 +139,33 @@ fn a_secret_does_not_leave_by_way_of_what_is_released() {
         other => panic!("{other:?}"),
     };
     let ledger = scratch_ledger("leaves");
-    let gate = with_catalog(
+    let adapter = with_catalog(
         &ledger,
         Catalog::read(releases(RELEASES).as_bytes()).unwrap(),
     );
     let holder = create("holder", &[CUSTOMERS, RELEASES]);
-    let holder = gate.decide("CreateSandbox", &holder, None).unwrap();
+    let holder = adapter
+        .decide("CreateSandbox", &holder, Caller::Person)
+        .unwrap();
     assert!(matches!(holder, Ruling::Approved { .. }), "{holder:?}");
     let publisher = create("publisher", &[RELEASES, COLLECTOR]);
     let by = "customer-data default/holder release-collector.releases default/publisher release-collector";
     assert_eq!(
-        route(gate.decide("CreateSandbox", &publisher, None).unwrap()),
+        route(
+            adapter
+                .decide("CreateSandbox", &publisher, Caller::Person)
+                .unwrap()
+        ),
         by
     );
 
     // The docs hold the secret. Calling them releases does not make them clean.
     let ledger = scratch_ledger("renamed");
-    let gate = gateway::gate(&ledger);
+    let adapter = gateway::adapter(&ledger);
     let writer = create("writer", &[CUSTOMERS, DOCS]);
-    gate.decide("CreateSandbox", &writer, None).unwrap();
+    adapter
+        .decide("CreateSandbox", &writer, Caller::Person)
+        .unwrap();
     let history = verified(&ledger).0;
     let docs = "  docs:\n    kind: git\n    endpoint: https://docs.internal.test:443\n";
     let renamed = releases(DOCS).replace(
@@ -161,16 +175,20 @@ fn a_secret_does_not_leave_by_way_of_what_is_released() {
     let renamed = || Catalog::read(renamed.as_bytes()).unwrap();
     let out = ledger.with_file_name("renamed.sqlite");
     openshell::rebase(kernel(), &history, renamed(), "operator", &out).unwrap();
-    let gate = with_catalog(&out, renamed());
+    let adapter = with_catalog(&out, renamed());
     let publisher = create("publisher", &[DOCS, COLLECTOR]);
     let by = "customer-data default/writer release-collector.releases default/publisher release-collector";
     assert_eq!(
-        route(gate.decide("CreateSandbox", &publisher, None).unwrap()),
+        route(
+            adapter
+                .decide("CreateSandbox", &publisher, Caller::Person)
+                .unwrap()
+        ),
         by
     );
 }
 
-/// A gate goes on from what others wrote. Releases that race are recorded once, and each
+/// A adapter goes on from what others wrote. Releases that race are recorded once, and each
 /// is made though others write all the while.
 #[test]
 fn releases_that_arrive_together_are_recorded_once() {
@@ -191,10 +209,10 @@ fn releases_that_arrive_together_are_recorded_once() {
     let recorded = thread::scope(|scope| {
         let releasing = |_| {
             scope.spawn(|| {
-                let gate = open();
+                let adapter = open();
                 (0..8)
                     .filter(|export| {
-                        openshell::release(&gate, &release(*export))
+                        openshell::release(&adapter, &release(*export))
                             .unwrap()
                             .is_some()
                     })

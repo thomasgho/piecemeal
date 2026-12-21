@@ -55,20 +55,20 @@ impl Session {
         };
         let opening = [
             format!("{PROTOCOL}\n"),
-            session.named("sources", sources)?,
-            session.named("sinks", sinks)?,
+            session.name_line("sources", sources)?,
+            session.name_line("sinks", sinks)?,
         ];
         session.send(&opening.concat())?;
         // The kernel repeats the opening once it has all of it.
         for sent in &opening {
-            session.expect(sent)?;
+            session.expect_echo(sent)?;
         }
         Ok(session)
     }
 
     /// A line of names. A word ends at a space and a line at a newline, so a name holding
     /// either would be read as something else.
-    fn named<'a>(
+    fn name_line<'a>(
         &mut self,
         kind: &str,
         names: impl IntoIterator<Item = &'a String> + Clone,
@@ -87,7 +87,7 @@ impl Session {
     }
 
     /// One line of the kernel's answer, without its newline.
-    fn receive(&mut self) -> Result<String> {
+    fn read_line(&mut self) -> Result<String> {
         self.lines.recv_timeout(process::TIMEOUT).map_err(|_| {
             let _ = self.child.kill();
             Error::kernel("the kernel did not answer")
@@ -96,16 +96,16 @@ impl Session {
 
     /// Reads the kernel's copy of a line that was sent. Anything but the bytes sent means
     /// the two sides read it differently.
-    fn expect(&mut self, sent: &str) -> Result<()> {
-        match self.receive()? + "\n" == sent {
+    fn expect_echo(&mut self, sent: &str) -> Result<()> {
+        match self.read_line()? + "\n" == sent {
             true => Ok(()),
             false => error::kernel("the kernel understood the request differently"),
         }
     }
 
     /// The names on an answer line of the given kind, each of which was sent before.
-    fn listed(&mut self, kind: &str) -> Result<Vec<String>> {
-        let answer = self.receive()?;
+    fn read_name_line(&mut self, kind: &str) -> Result<Vec<String>> {
+        let answer = self.read_line()?;
         let mut words = answer.split(' ');
         if words.next() != Some(kind) {
             return error::kernel(INVALID);
@@ -121,10 +121,10 @@ impl Session {
             Change::Add(edges) => ("add", edges),
             Change::Remove(edges) => ("remove", edges),
         };
-        let sent = self.named(kind, edges.iter().flatten())?;
+        let sent = self.name_line(kind, edges.iter().flatten())?;
         self.send(&sent)?;
-        self.expect(&sent)?;
-        let answer = self.receive()?;
+        self.expect_echo(&sent)?;
+        let answer = self.read_line()?;
         let words: Vec<&str> = answer.split(' ').collect();
         let decision = read_decision(&words).ok_or_else(|| Error::kernel(INVALID))?;
         let (Decision::Approve(named) | Decision::Reject(named)) = &decision;
@@ -138,11 +138,11 @@ impl Session {
     }
 
     /// Whether every one of the edges is already in force.
-    pub fn granted(&mut self, edges: &[Edge]) -> Result<bool> {
-        let sent = self.named("granted", edges.iter().flatten())?;
+    pub fn are_in_force(&mut self, edges: &[Edge]) -> Result<bool> {
+        let sent = self.name_line("granted", edges.iter().flatten())?;
         self.send(&sent)?;
-        self.expect(&sent)?;
-        match self.receive()?.as_str() {
+        self.expect_echo(&sent)?;
+        match self.read_line()?.as_str() {
             "yes" => Ok(true),
             "no" => Ok(false),
             _ => error::kernel(INVALID),
@@ -152,8 +152,8 @@ impl Session {
     /// The grants in force and the nodes that could hold a secret.
     pub fn state(&mut self) -> Result<(Vec<Edge>, Vec<String>)> {
         self.send("state\n")?;
-        let granted = self.listed("grants")?;
-        let exposed = self.listed("exposed")?;
+        let granted = self.read_name_line("grants")?;
+        let exposed = self.read_name_line("exposed")?;
         if granted.len() % 2 != 0 {
             return error::kernel(INVALID);
         }

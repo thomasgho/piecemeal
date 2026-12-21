@@ -10,7 +10,7 @@ cases:
         expect: approve
       - add: [[docs, publisher], [publisher, public]]
         expect: reject
-        witness: [customer-data, writer, docs, publisher, public]
+        route: [customer-data, writer, docs, publisher, public]
 
   - name: reader-overlapped-writer
     steps:
@@ -22,7 +22,7 @@ cases:
         expect: approve
       - add: [[publisher, public]]
         expect: reject
-        witness: [customer-data, writer, docs, publisher, public]
+        route: [customer-data, writer, docs, publisher, public]
 
   - name: reader-left-before-write
     steps:
@@ -45,7 +45,7 @@ cases:
         expect: approve
       - add: [[docs, publisher], [publisher, public]]
         expect: reject
-        witness: [customer-data, writer, docs, publisher, public]
+        route: [customer-data, writer, docs, publisher, public]
 
   - name: store-outlives-writer
     steps:
@@ -55,7 +55,7 @@ cases:
         expect: approve
       - add: [[docs, publisher], [publisher, public]]
         expect: reject
-        witness: [customer-data, writer, docs, publisher, public]
+        route: [customer-data, writer, docs, publisher, public]
       - add: [[approved-export, fresh-publisher], [fresh-publisher, public]]
         expect: approve
 
@@ -65,7 +65,7 @@ cases:
         expect: approve
       - add: [[customer-data, publisher]]
         expect: reject
-        witness: [customer-data, publisher, public]
+        route: [customer-data, publisher, public]
       - remove: [[publisher, public]]
         expect: approve
       - add: [[publisher, public]]

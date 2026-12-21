@@ -1,169 +1,27 @@
-//! Deciding a history again under another catalog.
+//! Decides a recorded history again under another catalog.
 //!
-//! A catalog says what every recorded edge meant, so it cannot be swapped under a ledger.
-//! It can be put to the whole history: every grant that was approved is worked out again
-//! from the endpoints it was decided from, in order, and must be approved again.
+//! A catalog says what each recorded place is, so a ledger cannot simply go on with another
+//! one. Instead every approved request is decided again, from the endpoints it was made
+//! for, and all of them must be approved again. The result is a new ledger.
 
-use super::adapter::{Mode, record_for_fleet, retire};
-use super::record::{Event, Record};
-use super::{Failure, edges};
-use crate::admission::{Gate, Grant, Ruling, Turn};
-use crate::catalog::{Catalog, Class, Place};
-use crate::error::{self, Result};
+use super::adapter::{Mode, end_node, record_for_fleet};
+use super::edges;
+use super::events::{Basis, Event};
+use crate::catalog::{Catalog, Place, Role};
+use crate::decider::{Decider, Grant, Ruling, Transaction};
+use crate::error::{self, Error, Result};
 use crate::kernel::{Decision, Kernel};
 use crate::ledger::{Entry, History, Replay};
-use crate::plan::{Change, Presence};
+use crate::plan::{Change, ExpectedNode};
 use std::collections::BTreeSet;
 use std::path::Path;
 
-/// Why a release does not stand under a catalog, if it does not. It was made for the place
-/// its sink was. Its bytes may still be served where they were, and whoever reads them there
-/// must be held to the sink.
-fn unserved(catalog: &Catalog, node: &str, to: &str, served: &str) -> Option<String> {
-    let sink = catalog.released().into_iter().find(|one| one.node == node);
-    let now = |node: &str| catalog.place(node).unwrap_or_else(|| "gone".to_string());
-    let sink = sink.map_or_else(|| "gone".to_string(), |released| now(&released.sink));
-    let origin = now(node);
-    (sink != to || origin != served).then(|| {
-        format!(
-            "it released an export for {to}, served from {served}, and the catalog now has them \
-             at {sink} and {origin}. Keep both as they were, and name a new place as another sink"
-        )
-    })
-}
-
-/// What may hold a secret by a history that another catalog could forget.
-struct Exposed {
-    /// The places of the catalog it was decided with, with the node each belonged to.
-    places: Vec<(Place, String)>,
-    /// The sandboxes that are not known to be gone.
-    sandboxes: Vec<String>,
-}
-
-impl Exposed {
-    /// A place is what holds data, and the names of places are the catalog's. So exposure is
-    /// carried from one catalog to the next by place: neither a store that is split in two
-    /// nor one that was listed as a secret for a while comes out clean. A secret that no
-    /// policy ever reached has passed nothing on, and may be dropped.
-    fn read(kernel: &Kernel, history: &History) -> Result<Self> {
-        let Some(text) = history.catalog() else {
-            return error::invalid(
-                "this ledger was not started with a catalog, so there is none to replace",
-            );
-        };
-        let catalog = Catalog::from_recorded(text)?;
-        let outcome = match history.replay(kernel)? {
-            Replay::Consistent(outcome) => outcome,
-            Replay::Diverged(reason) => {
-                return error::ledger(format!("the ledger does not replay: {reason}"));
-            }
-        };
-        let approved =
-            (history.entries.iter()).filter(|entry| matches!(entry.decision, Decision::Approve(_)));
-        let edges = approved.flat_map(|entry| {
-            let (Change::Add(edges) | Change::Remove(edges)) = &entry.change;
-            edges
-        });
-        let reached: BTreeSet<&String> = edges.flatten().collect();
-        let exposed: BTreeSet<&String> = (outcome.exposed.iter())
-            .filter(|node| reached.contains(node))
-            .collect();
-        let places: Vec<(Place, String)> = catalog
-            .places()
-            .filter_map(|(place, class)| Some((place.clone(), class.node()?.to_string())))
-            .filter(|(_, node)| exposed.contains(node))
-            .collect();
-        let listed: BTreeSet<&str> = catalog
-            .places()
-            .filter_map(|(_, class)| class.node())
-            .collect();
-        let sandboxes = exposed
-            .into_iter()
-            .filter(|node| !listed.contains(node.as_str()) && !history.grants(node).is_empty());
-        Ok(Self {
-            sandboxes: sandboxes.cloned().collect(),
-            places,
-        })
-    }
-
-    /// Fails if any of it would be taken for clean under a catalog that exposes these nodes.
-    fn check(&self, catalog: &Catalog, exposed: &[String]) -> Result<()> {
-        let lost = |((host, port), _): &&(Place, String)| {
-            let node = catalog.find(host, *port).and_then(Class::node);
-            !node.is_some_and(|node| exposed.iter().any(|name| name == node))
-        };
-        if let Some(((host, port), node)) = self.places.iter().find(lost) {
-            return error::invalid(format!(
-                "by this history {node} may hold a secret at {host}:{port}, and under this catalog \
-                 that place would not. Keep it listed as part of {node}, under `also` if {node} \
-                 has moved, or list it as a secret"
-            ));
-        }
-        match self.sandboxes.iter().find(|node| !exposed.contains(node)) {
-            Some(node) => error::invalid(format!(
-                "by this history {node} may hold a secret, and under this catalog it would not"
-            )),
-            None => Ok(()),
-        }
-    }
-}
-
-/// Decides one approved entry again.
-fn again(turn: &mut Turn, revision: usize, entry: &Entry) -> Result<()> {
-    let Some(record) = entry.basis.as_ref().and_then(Record::read) else {
-        return error::invalid(format!(
-            "revision {revision} was not decided from a policy, so it cannot be decided again"
-        ));
-    };
-    let unclassified = |reason: String| {
-        error::unresolved(format!(
-            "under this catalog revision {revision} cannot be classified: {reason}"
-        ))
-    };
-    match &record.event {
-        Event::Granted { .. } => {}
-        Event::Released { to, served, .. } => {
-            return match unserved(turn.catalog(), &record.node, to, served) {
-                Some(reason) => unclassified(reason),
-                None => turn.note(&record.node, &record.basis()).map(drop),
-            };
-        }
-        // What the gateway reported is true under any catalog.
-        Event::Deleted { .. } => return retire(turn, &record).map(drop),
-        _ => return turn.note(&record.node, &record.basis()).map(drop),
-    }
-    let edges = match edges(turn.catalog(), &record.node, &record.policy()) {
-        Ok(edges) => edges,
-        Err(Failure::Unresolved(reason) | Failure::Invalid(reason)) => return unclassified(reason),
-    };
-    let grant = Grant {
-        subject: record.node.clone(),
-        presence: Presence::Any,
-        typed: false,
-        edges: edges.into_iter().collect(),
-        basis: Some(record.basis()),
-        // Every entry told something when it was recorded, and may again under the next
-        // catalog, so the ledger that results holds them all.
-        news: true,
-    };
-    match turn.decide(&grant)? {
-        Ruling::Approved { .. } | Ruling::Unaffected => Ok(()),
-        Ruling::Unresolved(reason) => unclassified(reason),
-        Ruling::Rejected { route, .. } => error::invalid(format!(
-            "under this catalog revision {revision} would have been refused: {}",
-            route.join(" → ")
-        )),
-    }
-}
-
-/// Decides a history again under a catalog and writes the result as a new ledger, whole or
-/// not at all. An entry that was rejected never took effect and is left out. The number of
-/// entries decided again.
+/// Decides a history again under `catalog` and writes the result as a new ledger, whole or
+/// not at all. How many entries it holds from before: a rejected one changed nothing and is
+/// left out.
 ///
-/// It stops at the first entry that the catalog would not have approved: something that is
-/// in force would have been refused. It does so too if something that may hold a secret no
-/// longer would. A catalog says what each place is now and is put to a time when places were
-/// others, and what was learned then is still known.
+/// Fails if the catalog would have refused something that was approved, or would take a
+/// place for clean that may hold a secret.
 pub fn rebase(
     kernel: Kernel,
     history: &History,
@@ -171,41 +29,179 @@ pub fn rebase(
     by: &str,
     out: &Path,
 ) -> Result<usize> {
-    // What such a ledger refused went ahead, so leaving it out would be wrong, and it could
-    // not be approved again either.
+    // What an advisory ledger rejected took effect. Leaving it out would be wrong, and
+    // deciding it again would reject it again.
+    let advisory = Event::LedgerStarted {
+        mode: Mode::Advisory,
+    };
     let bases = history
         .entries
         .iter()
         .filter_map(|entry| entry.basis.as_ref());
-    let advisory = Event::Started {
-        mode: Mode::Advisory,
-    };
     if bases
-        .filter_map(Record::read)
-        .any(|record| record.event == advisory)
+        .filter_map(Basis::read)
+        .any(|basis| basis.event == advisory)
     {
         return error::invalid(
-            "this ledger was started without enforcing, when operations that were refused \
-             went ahead. Serve the new catalog from an empty state directory, on a fleet whose \
+            "this ledger was started in advisory mode, when operations that were refused went \
+             ahead. Serve the new catalog from an empty state directory, on a fleet whose \
              sandboxes are new",
         );
     }
-    let before = Exposed::read(&kernel, history)?;
-    let replay = |turn: &mut Turn| {
-        let mut decided = 0;
+    let exposed_places = exposed_places(&kernel, history)?;
+    let replay = |transaction: &mut Transaction| {
+        let mut count = 0;
         for (index, entry) in history.entries.iter().enumerate() {
-            if matches!(entry.decision, Decision::Reject(_)) {
-                continue;
+            if matches!(entry.decision, Decision::Approve(_)) {
+                decide_again(transaction, index + 1, entry)?;
+                count += 1;
             }
-            again(turn, index + 1, entry)?;
-            decided += 1;
         }
-        let by = by.to_string();
-        let from = history.head.clone();
-        record_for_fleet(turn, Event::Rebased { from, by })?;
-        let exposed = turn.exposed()?;
-        before.check(turn.catalog(), &exposed)?;
-        Ok(decided)
+        let rebased = Event::LedgerRebased {
+            previous_head: history.head.clone(),
+            by: by.to_string(),
+        };
+        record_for_fleet(transaction, rebased)?;
+        check_still_exposed(transaction, &exposed_places)?;
+        Ok(count)
     };
-    Gate::create(kernel, catalog, out.to_path_buf(), replay).map(|(_, decided)| decided)
+    let (_, count) = Decider::create(kernel, catalog, out.to_path_buf(), replay)?;
+    Ok(count)
+}
+
+/// The places that may hold a secret by a history, each with the node its catalog makes it.
+///
+/// A secret that no policy ever reached is not among them. It has passed nothing on, so
+/// another catalog may leave it out.
+fn exposed_places(kernel: &Kernel, history: &History) -> Result<Vec<(Place, String)>> {
+    let Some(text) = history.catalog() else {
+        return error::invalid(
+            "this ledger was not started with a catalog, so there is none to replace",
+        );
+    };
+    let outcome = match history.replay(kernel)? {
+        Replay::Consistent(outcome) => outcome,
+        Replay::Invalid(reason) => {
+            return error::ledger(format!("the ledger does not replay: {reason}"));
+        }
+    };
+    let approved = (history.entries.iter())
+        .filter(|entry| matches!(entry.decision, Decision::Approve(_)))
+        .flat_map(|entry| {
+            let (Change::Add(edges) | Change::Remove(edges)) = &entry.change;
+            edges
+        });
+    let reached: BTreeSet<&String> = approved.flatten().collect();
+    let is_exposed = |node: &String| outcome.exposed.contains(node) && reached.contains(node);
+    let catalog = Catalog::from_recorded(text)?;
+    let places = catalog
+        .places()
+        .filter_map(|(place, role)| Some((place.clone(), role.node()?.to_string())));
+    Ok(places.filter(|(_, node)| is_exposed(node)).collect())
+}
+
+/// Fails if one of the places is no longer exposed under the transaction's catalog.
+///
+/// Places are compared and not nodes, because the names of nodes are the catalog's to give:
+/// a store could be split in two, or be listed as a secret for a while, and come out clean.
+/// Sandboxes need no check of their own. One that still exists keeps its edge from the place
+/// it learned the secret from, so it is exposed if the place is.
+fn check_still_exposed(transaction: &mut Transaction, places: &[(Place, String)]) -> Result<()> {
+    let exposed = transaction.exposed()?;
+    let catalog = transaction.catalog();
+    for ((host, port), node) in places {
+        let now = catalog.role_of(host, *port).and_then(Role::node);
+        if !now.is_some_and(|now| exposed.iter().any(|name| name == now)) {
+            return error::invalid(format!(
+                "{node} may hold a secret at {host}:{port}, and this catalog would take that \
+                 place for clean. Keep it listed as part of {node}, under `also` if {node} has \
+                 moved, or list it as a secret"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Records one approved entry in the new ledger, deciding it again if the catalog matters.
+fn decide_again(transaction: &mut Transaction, revision: usize, entry: &Entry) -> Result<()> {
+    let Some(basis) = entry.basis.as_ref().and_then(Basis::read) else {
+        return error::invalid(format!(
+            "revision {revision} was not decided from a policy, so it cannot be decided again"
+        ));
+    };
+    let unresolved = |reason: Error| {
+        Error::unresolved(format!(
+            "under this catalog revision {revision} cannot be classified: {reason}"
+        ))
+    };
+    match &basis.event {
+        Event::AccessRequested { .. } => {}
+        Event::SandboxDeleted {
+            name_shared: false, ..
+        } => return end_node(transaction, &basis).map(drop),
+        Event::ExportReleased {
+            sink_address,
+            served_from,
+            ..
+        } => {
+            check_release(
+                transaction.catalog(),
+                &basis.node,
+                sink_address,
+                served_from,
+            )
+            .map_err(unresolved)?;
+            return transaction
+                .record_event(&basis.node, &basis.to_value())
+                .map(drop);
+        }
+        // The rest happened, whatever the catalog says.
+        _ => {
+            return transaction
+                .record_event(&basis.node, &basis.to_value())
+                .map(drop);
+        }
+    }
+    let edges = edges(transaction.catalog(), &basis.node, &basis.policy()).map_err(unresolved)?;
+    let ruling = transaction.decide(&Grant {
+        subject: basis.node.clone(),
+        expected_node: ExpectedNode::Either,
+        typed_by_person: false,
+        edges: edges.into_iter().collect(),
+        basis: Some(basis.to_value()),
+        // The next rebase needs the entry too, even if it adds no edge now.
+        always_record: true,
+    })?;
+    match ruling {
+        Ruling::Approved { .. } | Ruling::Unaffected => Ok(()),
+        Ruling::Unresolved(reason) => Err(unresolved(Error::unresolved(reason))),
+        Ruling::Rejected { route, .. } => error::invalid(format!(
+            "under this catalog revision {revision} would have been refused: {}",
+            route.join(" → ")
+        )),
+    }
+}
+
+/// Fails if a release was made for another address of its sink, or was served from another
+/// place, than the catalog has. The files were reviewed for that address only, and whoever
+/// can read them where they were served must still be held to the sink.
+fn check_release(
+    catalog: &Catalog,
+    release_point: &str,
+    sink_address: &str,
+    served_from: &str,
+) -> Result<()> {
+    let address = |node: &str| catalog.address_of(node).unwrap_or_else(|| "nowhere".into());
+    let points = catalog.release_points();
+    let sink = points.iter().find(|point| point.node == release_point);
+    let sink_now = sink.map_or_else(|| "nowhere".into(), |point| address(&point.sink));
+    let served_now = address(release_point);
+    if sink_now == sink_address && served_now == served_from {
+        return Ok(());
+    }
+    error::unresolved(format!(
+        "it released an export for {sink_address}, served from {served_from}, and the catalog \
+         now has them at {sink_now} and {served_now}. Keep both as they were, and name a new \
+         place as another sink"
+    ))
 }

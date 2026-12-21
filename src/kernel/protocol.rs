@@ -1,4 +1,4 @@
-use super::{Answer, Decision, Outcome, PROTOCOL};
+use super::{Decision, Outcome, PROTOCOL, ReplayAnswer};
 use crate::error::{self, Error, Result};
 use crate::plan::{Change, Plan, validate_name};
 use std::collections::BTreeSet;
@@ -43,18 +43,18 @@ pub(super) fn read_decision(words: &[&str]) -> Option<Decision> {
 
 /// A route runs from a source to a sink, reaches no other sink and repeats no node. The
 /// kernel is proved to answer so. This catches a program that is not the kernel.
-pub(super) fn check_route(sources: &[String], sinks: &[String], witness: &[String]) -> Result<()> {
-    let distinct: BTreeSet<_> = witness.iter().collect();
-    match witness {
+pub(super) fn check_route(sources: &[String], sinks: &[String], route: &[String]) -> Result<()> {
+    let distinct: BTreeSet<_> = route.iter().collect();
+    match route {
         [first, between @ .., last]
             if sources.contains(first)
                 && sinks.contains(last)
                 && between.iter().all(|node| !sinks.contains(node))
-                && distinct.len() == witness.len() =>
+                && distinct.len() == route.len() =>
         {
             Ok(())
         }
-        _ => error::kernel("invalid kernel witness"),
+        _ => error::kernel("invalid kernel route"),
     }
 }
 
@@ -97,7 +97,7 @@ impl<'a> Request<'a> {
         self.text.as_bytes()
     }
 
-    pub(super) fn decode(&self, output: &[u8]) -> Result<Answer> {
+    pub(super) fn decode(&self, output: &[u8]) -> Result<ReplayAnswer> {
         let invalid = || Error::kernel("invalid kernel response");
         let output = std::str::from_utf8(output).map_err(|_| invalid())?;
         // The kernel repeats the request as it understood it. Anything but the bytes that
@@ -114,7 +114,7 @@ impl<'a> Request<'a> {
             .collect();
         let answer = match lines.as_slice() {
             [only] if only.first() == Some(&"diverged") => match only.as_slice() {
-                [_, revision, decision @ ..] => Answer::Diverged {
+                [_, revision, decision @ ..] => ReplayAnswer::Diverged {
                     revision: revision
                         .parse()
                         .ok()
@@ -132,7 +132,7 @@ impl<'a> Request<'a> {
                     let decisions: Option<Vec<_>> =
                         decisions.iter().map(|line| read_decision(line)).collect();
                     let pair = |pair: &[&str]| [pair[0].to_string(), pair[1].to_string()];
-                    Answer::Decided(Outcome {
+                    ReplayAnswer::Decided(Outcome {
                         decisions: decisions.ok_or_else(invalid)?,
                         grants: granted.chunks(2).map(pair).collect(),
                         exposed: nodes.iter().map(|node| node.to_string()).collect(),
@@ -146,11 +146,11 @@ impl<'a> Request<'a> {
         Ok(answer)
     }
 
-    fn validate(&self, answer: &Answer) -> Result<()> {
+    fn validate(&self, answer: &ReplayAnswer) -> Result<()> {
         let empty = Outcome::default();
         let (decisions, state) = match answer {
-            Answer::Decided(outcome) => (outcome.decisions.as_slice(), outcome),
-            Answer::Diverged { revision, decision } => {
+            ReplayAnswer::Decided(outcome) => (outcome.decisions.as_slice(), outcome),
+            ReplayAnswer::Diverged { revision, decision } => {
                 let recorded = revision
                     .checked_sub(1)
                     .and_then(|index| self.recorded.get(index));
@@ -174,8 +174,8 @@ impl<'a> Request<'a> {
             return error::kernel(format!("unknown kernel node {unknown:?}"));
         }
         for decision in decisions {
-            if let Decision::Reject(witness) = decision {
-                check_route(&self.plan.sources, &self.plan.sinks, witness)?;
+            if let Decision::Reject(route) = decision {
+                check_route(&self.plan.sources, &self.plan.sinks, route)?;
             }
         }
         Ok(())

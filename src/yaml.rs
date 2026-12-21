@@ -53,21 +53,21 @@ fn bounded<E: Error>(text: &str) -> Result<String, E> {
 
 /// A short string that was written as one. A YAML alias can repeat a long value without
 /// repeating its text, and a bare `null` or `1e3` is not a name anyone meant.
-pub(crate) struct Text(pub(crate) String);
+pub(crate) struct PlainString(pub(crate) String);
 
-impl<'de> Deserialize<'de> for Text {
+impl<'de> Deserialize<'de> for PlainString {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
         struct Written;
 
         impl Visitor<'_> for Written {
-            type Value = Text;
+            type Value = PlainString;
 
             fn expecting(&self, formatter: &mut fmt::Formatter) -> fmt::Result {
                 formatter.write_str("a string")
             }
 
-            fn visit_str<E: Error>(self, text: &str) -> Result<Text, E> {
-                bounded(text).map(Text)
+            fn visit_str<E: Error>(self, text: &str) -> Result<PlainString, E> {
+                bounded(text).map(PlainString)
             }
         }
 
@@ -111,7 +111,7 @@ fn count<E: Error>() -> Result<(), E> {
 
 /// Reads a list while counting its items against one limit for the whole file. A YAML alias
 /// can repeat a list without repeating its text, so the size of the file is no bound.
-pub(crate) fn counted<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+pub(crate) fn limited_list<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,
@@ -139,7 +139,7 @@ where
 }
 
 /// Reads a map under the same limit and refuses a key that appears twice.
-pub(crate) fn counted_map<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
+pub(crate) fn limited_map<'de, D, T>(deserializer: D) -> Result<BTreeMap<String, T>, D::Error>
 where
     D: Deserializer<'de>,
     T: Deserialize<'de>,

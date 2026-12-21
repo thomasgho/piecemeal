@@ -1,8 +1,8 @@
-//! Generated fleets, decided by the gate and by a model that knows nothing of the kernel.
+//! Generated fleets, decided by the adapter and by a model that knows nothing of the kernel.
 //!
 //! The model keeps the edges that were approved and takes a node to be exposed when it can
 //! be reached from a secret along them. It rejects a change that would let a sink be
-//! reached. Every ruling of the gate must be the model's, and the ledger that results must
+//! reached. Every ruling of the adapter must be the model's, and the ledger that results must
 //! replay to the model's state.
 //!
 //! A gateway is played beside it. It creates the sandboxes it was allowed to, whenever it
@@ -16,9 +16,10 @@
 
 use crate::support::random::Random;
 use crate::support::{Scratch, kernel, verified};
-use piecemeal::admission::Ruling;
 use piecemeal::catalog::Catalog;
+use piecemeal::decider::Ruling;
 use piecemeal::ledger::{self};
+use piecemeal::openshell::Caller;
 use piecemeal::openshell::{self, Adapter, Mode};
 use piecemeal::{Change, Decision};
 use serde_json::{Value, json};
@@ -709,7 +710,7 @@ fn check_origins(history: &ledger::History, seed: u64) {
                 expected.push((hop, granted));
             }
             assert_eq!(
-                history.route(revision),
+                history.route_with_revisions(revision),
                 Some(expected),
                 "seed {seed}: {revision}"
             );
@@ -798,9 +799,9 @@ fn play(seed: u64) -> BTreeMap<&'static str, usize> {
             true => Adapter::open(kernel, catalog, path.clone()),
             false => Adapter::start(kernel, catalog, path.clone(), Mode::Enforcing),
         };
-        adapter.unwrap().settling_in(Duration::ZERO)
+        adapter.unwrap().with_time_to_carry_out(Duration::ZERO)
     };
-    let mut gate = open();
+    let mut adapter = open();
     let mut model = Model::default();
     // The ledger says how it was started before anything is decided.
     model.note();
@@ -813,7 +814,7 @@ fn play(seed: u64) -> BTreeMap<&'static str, usize> {
     for step in 0..200 {
         // Now and then the interceptor starts again. All it knows is in the ledger.
         if random.below(25) == 0 {
-            gate = open();
+            adapter = open();
             *counts.entry("restarted").or_insert(0) += 1;
         }
         let report = match random.below(16) {
@@ -821,10 +822,13 @@ fn play(seed: u64) -> BTreeMap<&'static str, usize> {
                 let before: BTreeSet<Edge> = model.approved.clone();
                 let (method, sent, expected, asked) =
                     operation(&mut random, &fleet, &mut model, &gateway);
-                let asking = asked.asking.as_deref();
-                let ruling = gate.decide(method, &sent, asking).unwrap();
+                let caller = match asked.asking.as_deref() {
+                    Some(id) => Caller::Sandbox(id),
+                    None => Caller::Person,
+                };
+                let ruling = adapter.decide(method, &sent, caller).unwrap();
                 let context =
-                    format!("seed {seed} step {step}: {method} {sent} {asking:?}\n{ruling:?}");
+                    format!("seed {seed} step {step}: {method} {sent} {caller:?}\n{ruling:?}");
                 let edges = &asked.edges;
                 let kind =
                     check_ruling(&fleet, &model, &before, edges, &expected, &ruling, &context);
@@ -862,7 +866,7 @@ fn play(seed: u64) -> BTreeMap<&'static str, usize> {
         let (method, sent) = report.sent();
         let context = format!("seed {seed} step {step}: {method} {sent}");
         let ended = model.observe(&report);
-        assert_eq!(gate.observe(method, &sent).unwrap(), ended, "{context}");
+        assert_eq!(adapter.observe(method, &sent).unwrap(), ended, "{context}");
         *counts.entry("ended").or_insert(0) += usize::from(ended.is_some());
         gateway.check(&model, &context);
     }

@@ -1,14 +1,16 @@
-//! Decides a gateway's operations and follows which sandbox each name stands for.
+//! Decides the operations of one OpenShell gateway and records what the gateway reports.
 
-use super::names::Names;
-use super::record::{Event, Reached, Record};
-use super::request::{self, Committed, Proposal};
-use super::{Failure, Policy, edges, unlisted};
-use crate::admission::{Gate, Grant, Ruling, Turn};
+use super::events::{Basis, Event, RecordedEndpoint};
+use super::reports::{self, Report};
+use super::requests::{self, Request};
+use super::state::GatewayState;
+use super::{Policy, edges, unlisted_destinations};
 use crate::catalog::Catalog;
+use crate::decider::{Decider, Grant, Ruling, Transaction};
 use crate::error::{self, Result};
 use crate::kernel::Kernel;
-use crate::plan::Presence;
+use crate::ledger::History;
+use crate::plan::ExpectedNode;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -33,7 +35,7 @@ impl Mode {
         }
     }
 
-    /// What the gateway should do when this service cannot answer.
+    /// What the gateway is to do when the interceptor cannot answer.
     pub fn failure_policy(self) -> &'static str {
         match self {
             Self::Advisory => "fail_open",
@@ -42,379 +44,415 @@ impl Mode {
     }
 }
 
+/// Who asks the gateway for an operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Caller<'a> {
+    Person,
+    /// The sandbox with this id. The id is empty if the caller is not known to be a person
+    /// and the gateway does not say which sandbox it is.
+    Sandbox(&'a str),
+}
+
+/// How long the gateway may take to carry out what it was allowed to do.
+const TIME_TO_CARRY_OUT: Duration = Duration::from_secs(60);
+
 pub struct Adapter {
-    gate: Gate,
+    decider: Decider,
     mode: Mode,
-    /// Which node each name stands for, as the ledger's entries add up to. Brought up to the
-    /// ledger in every turn, so that a sandbox's deletion and the creation of the next one
-    /// under its name are not taken in between each other.
-    names: Mutex<Names>,
-    /// When a person's change under each name was last let through.
-    changed: Mutex<HashMap<String, Instant>>,
-    opened: Instant,
-    settles: Duration,
-}
-
-/// How long the gateway may take to carry out what it was let do, from when it was decided.
-/// It looks a sandbox up by its name only then, so a change could reach the next sandbox that
-/// has the name.
-const SETTLES: Duration = Duration::from_secs(60);
-
-/// Whether a change is to the sandbox the gateway reported creating under the name, asked
-/// for by that sandbox or by someone who is not a sandbox. What a change grants is added
-/// to what the sandbox was given before, and that is known only if every grant since its
-/// creation was decided here. A sandbox that was there before may have a provider, a
-/// template or a policy nobody decided, and an approved creation says nothing: the
-/// gateway may have refused it for a sandbox it already had.
-///
-/// A sandbox sends its policy as it starts. Should that arrive before the gateway's
-/// report it is refused, and the sandbox sends it again.
-fn speaks_for(names: &Names, sandbox: &str, asking: Option<&str>) -> bool {
-    names.reported(sandbox, asking)
-}
-
-/// Ends a node's grants for a sandbox that is gone. The revision that ended them, if it held
-/// any. The deletion is recorded either way.
-pub(super) fn retire(turn: &mut Turn, record: &Record) -> Result<Option<usize>> {
-    let ended = turn.retire(&record.node, &record.basis())?;
-    if ended.is_none() {
-        turn.note(&record.node, &record.basis())?;
-    }
-    Ok(ended)
-}
-
-/// Records what is not about one sandbox.
-pub(super) fn record_for_fleet(turn: &mut Turn, event: Event) -> Result<Ruling> {
-    let record = Record {
-        node: turn.catalog().fleet().to_string(),
-        sandbox: String::new(),
-        event,
-    };
-    Ok(Ruling::Approved {
-        revision: turn.note(&record.node, &record.basis())?,
-        newly_exposed: Vec::new(),
-    })
+    /// What the ledger's entries say. It is brought up to date in every transaction.
+    state: Mutex<GatewayState>,
+    /// When a person's change to a sandbox of each name was last allowed. See `reuse_delay`.
+    last_changes: Mutex<HashMap<String, Instant>>,
+    started: Instant,
+    time_to_carry_out: Duration,
 }
 
 impl Adapter {
-    /// Starts the ledger of a gateway, which is there from then on: a ledger that is missing
-    /// later was lost, and does not pass for one that nothing was recorded to yet.
+    /// Creates the ledger of a gateway. It exists from then on, also while no operation has
+    /// been decided, so a ledger that is missing later has been lost.
     ///
-    /// A ledger is started for one mode and keeps to it. While nothing is enforced the
-    /// gateway goes on with what is refused, with what could not be classified and with
-    /// what it could not ask, so such a ledger holds less than the fleet does.
+    /// A ledger stays in the mode it was started in. In advisory mode the gateway carries out
+    /// operations that were refused or could not be decided, so the ledger holds less than
+    /// the sandboxes can reach, and nothing could be enforced from it later.
     pub fn start(kernel: Kernel, catalog: Catalog, path: PathBuf, mode: Mode) -> Result<Self> {
-        let first = |turn: &mut Turn| record_for_fleet(turn, Event::Started { mode });
-        let (gate, _) = Gate::create(kernel, catalog, path, first)?;
-        Ok(Self::new(gate, mode, Names::default()))
+        let started = Event::LedgerStarted { mode };
+        let first = |transaction: &mut Transaction| record_for_fleet(transaction, started);
+        let (decider, _) = Decider::create(kernel, catalog, path, first)?;
+        Ok(Self::new(decider, mode, GatewayState::default()))
     }
 
-    /// Opens a ledger that was started, in the mode it was started for.
+    /// Opens the ledger of a gateway, in the mode it was started in.
     pub fn open(kernel: Kernel, catalog: Catalog, path: PathBuf) -> Result<Self> {
-        let gate = Gate::open(kernel, catalog, path)?;
-        let mut names = Names::default();
-        gate.turn(|turn| names.resume(0, &turn.history().entries))?;
-        match names.mode {
-            Some(mode) => Ok(Self::new(gate, mode, names)),
+        let decider = Decider::open(kernel, catalog, path)?;
+        let mut state = GatewayState::default();
+        decider.transaction(|transaction| state.apply(0, &transaction.history().entries))?;
+        match state.mode {
+            Some(mode) => Ok(Self::new(decider, mode, state)),
             None => error::ledger("the ledger was not started by serving a gateway"),
         }
     }
 
-    fn new(gate: Gate, mode: Mode, names: Names) -> Self {
+    fn new(decider: Decider, mode: Mode, state: GatewayState) -> Self {
         Self {
-            gate,
+            decider,
             mode,
-            names: Mutex::new(names),
-            changed: Mutex::default(),
-            opened: Instant::now(),
-            settles: SETTLES,
+            state: Mutex::new(state),
+            last_changes: Mutex::default(),
+            started: Instant::now(),
+            time_to_carry_out: TIME_TO_CARRY_OUT,
         }
     }
 
-    /// Takes the gateway to carry out what it was let do within another time.
-    pub fn settling_in(self, settles: Duration) -> Self {
-        Self { settles, ..self }
-    }
-
-    /// How long a name that was given back has to rest before another sandbox may have it. A
-    /// change let through before this interceptor started is not known, and may have been
-    /// the moment before.
-    fn unsettled(&self, sandbox: &str) -> Option<Duration> {
-        let changed = self.changed.lock().unwrap_or_else(PoisonError::into_inner);
-        let last = changed.get(sandbox).unwrap_or(&self.opened);
-        self.settles
-            .checked_sub(last.elapsed())
-            .filter(|left| !left.is_zero())
-    }
-
-    /// Notes that a change under a name was let through, whether or not it told anything.
-    fn changing(&self, sandbox: &str) {
-        let mut changed = self.changed.lock().unwrap_or_else(PoisonError::into_inner);
-        changed.retain(|_, last| last.elapsed() < self.settles);
-        changed.insert(sandbox.to_string(), Instant::now());
-    }
-
-    pub fn gate(&self) -> &Gate {
-        &self.gate
+    /// Assumes another time for the gateway to carry out an operation. For tests.
+    pub fn with_time_to_carry_out(self, time_to_carry_out: Duration) -> Self {
+        Self {
+            time_to_carry_out,
+            ..self
+        }
     }
 
     pub fn mode(&self) -> Mode {
         self.mode
     }
 
-    /// Takes a turn at the ledger, with the names as its entries add up to.
-    fn turn<T>(&self, action: impl FnOnce(&Names, &mut Turn) -> Result<T>) -> Result<T> {
-        let mut kept = self.names.lock().unwrap_or_else(PoisonError::into_inner);
-        // Taken out for as long as the turn may fail. The ledger is then read again.
-        let mut names = std::mem::take(&mut *kept);
-        let done = self.gate.turn(|turn| {
-            let entries = &turn.history().entries;
-            // Only what was recorded since is read, so a decision does not cost the history.
-            let from = match names.taken <= entries.len() {
-                true => names.taken,
-                false => 0,
-            };
-            names.resume(from, &entries[from..])?;
-            action(&names, turn)
-        })?;
-        *kept = names;
-        Ok(done)
+    pub fn catalog(&self) -> &Catalog {
+        self.decider.catalog()
     }
 
-    /// Decides one operation as a gateway hands it to an interceptor before committing it:
-    /// reads it, works out what it would grant and puts that to the gate. `asking` is the
-    /// id of the sandbox that asks, where a sandbox does.
-    pub fn decide(&self, method: &str, operation: &Value, asking: Option<&str>) -> Result<Ruling> {
-        let (sandbox, creating, policy) = match request::read(method, operation) {
-            Ok(Proposal::Unaffected) => return Ok(Ruling::Unaffected),
-            Ok(Proposal::Profiles(profiles)) => return self.profiles(&profiles),
-            Ok(Proposal::Provider { provider, kind }) => return self.provider(&provider, &kind),
-            Ok(Proposal::Grant {
-                sandbox,
+    pub fn read_history<T>(&self, read: impl FnOnce(&History) -> T) -> Result<T> {
+        self.decider.read_history(read)
+    }
+
+    /// The head the ledger had at a revision, if it has come that far.
+    pub fn head_at(&self, revision: usize) -> Result<Option<String>> {
+        self.decider.head_at(revision)
+    }
+
+    /// Runs `action` as one transaction of the ledger, with the state the ledger is in then.
+    pub(super) fn transaction<T>(
+        &self,
+        action: impl FnOnce(&GatewayState, &mut Transaction) -> Result<T>,
+    ) -> Result<T> {
+        let mut shared = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+        // Taken out, so that an error leaves an empty state, which is then built up again.
+        let mut state = std::mem::take(&mut *shared);
+        let result = self.decider.transaction(|transaction| {
+            let entries = &transaction.history().entries;
+            // Only the new entries are read, so a decision does not become slower as the
+            // ledger grows.
+            let from = match state.revision <= entries.len() {
+                true => state.revision,
+                false => 0,
+            };
+            state.apply(from, &entries[from..])?;
+            action(&state, transaction)
+        })?;
+        *shared = state;
+        Ok(result)
+    }
+
+    /// Decides an operation the gateway is about to carry out.
+    pub fn decide(&self, method: &str, operation: &Value, caller: Caller) -> Result<Ruling> {
+        match requests::read(method, operation) {
+            Err(reason) => Ok(Ruling::Unresolved(reason.to_string())),
+            Ok(Request::NothingNew) => Ok(Ruling::Unaffected),
+            Ok(Request::Profiles(profiles)) => self.decide_profiles(&profiles),
+            Ok(Request::Provider { provider, profile }) => self.decide_provider(provider, profile),
+            Ok(Request::Access {
+                sandbox_name,
                 creating,
                 policy,
-            }) => (sandbox, creating, policy),
-            Err(Failure::Unresolved(reason) | Failure::Invalid(reason)) => {
-                return Ok(Ruling::Unresolved(reason));
-            }
-        };
-        if creating && asking.is_some() {
+            }) => self.decide_access(&sandbox_name, creating, &policy, caller),
+        }
+    }
+
+    fn decide_access(
+        &self,
+        name: &str,
+        creating: bool,
+        policy: &Policy,
+        caller: Caller,
+    ) -> Result<Ruling> {
+        if creating && caller != Caller::Person {
             return Ok(Ruling::Unresolved(
                 "a sandbox may not create another: who it would be for is not known".into(),
             ));
         }
-        self.turn(|names, turn| {
-            let subject = names.node(&sandbox);
-            let left = self
-                .unsettled(&sandbox)
-                .filter(|_| creating && subject != sandbox);
-            if let Some(left) = left {
-                return Ok(Ruling::Unresolved(format!(
-                    "a change to the last sandbox named {sandbox} may still be on its way, and \
-                     would reach this one. Try again in {} s, or use another name",
-                    left.as_secs() + 1
-                )));
+        self.transaction(|state, transaction| {
+            if let Err(reason) = self.check_subject(state, name, creating, caller) {
+                return Ok(Ruling::Unresolved(reason.to_string()));
             }
-            let policy = match provided(self.gate.catalog(), names, &subject, &policy) {
-                Ok(policy) => policy,
-                Err(reason) => return Ok(Ruling::Unresolved(reason)),
+            let catalog = self.catalog();
+            let node = state.node(name);
+            let policy = with_provider_endpoints(catalog, state, &node, policy);
+            let edges = policy.and_then(|policy| Ok((edges(catalog, &node, &policy)?, policy)));
+            let (edges, policy) = match edges {
+                Ok(found) => found,
+                Err(reason) => return Ok(Ruling::Unresolved(reason.to_string())),
             };
-            let edges = match edges(self.gate.catalog(), &subject, &policy) {
-                Ok(edges) => edges,
-                Err(Failure::Unresolved(reason) | Failure::Invalid(reason)) => {
-                    return Ok(Ruling::Unresolved(reason));
-                }
-            };
-            // A change that comes this far names an endpoint or a provider.
-            if !creating && !speaks_for(names, &sandbox, asking) {
-                return Ok(Ruling::Unresolved(format!(
-                    "the gateway has not reported creating {sandbox} through this interceptor, \
-                     so what it already reaches is not known"
-                )));
-            }
-            let record = policy.record(&subject, &sandbox, creating);
-            let ruling = turn.decide(&Grant {
-                basis: Some(record.basis()),
-                subject,
-                // A name the ledger holds is a sandbox whose creation the gateway refused
-                // after it was approved here, or one whose deletion was not reported. It
-                // keeps what it was granted, which can only reject more.
-                presence: Presence::Any,
-                // The gateway keeps the sandbox's name, so it is taken exactly.
-                typed: false,
+            let basis = Basis::for_policy(&policy, &node, name, creating);
+            let ruling = transaction.decide(&Grant {
+                // A creation under a name that has a node already may be one the gateway
+                // failed to carry out before. The node keeps what it was granted, which can
+                // only lead to more refusals.
+                expected_node: ExpectedNode::Either,
+                typed_by_person: false,
                 edges: edges.into_iter().collect(),
-                // An endpoint or provider is recorded the first time the node is given it,
-                // also where it adds no edge, since it may under another catalog. A running
-                // sandbox sends its policy back, which tells nothing.
-                news: (creating && names.counts(&sandbox)) || !names.knows(&record),
+                basis: Some(basis.to_value()),
+                // A sandbox sends its policy back while it runs, which is not worth an entry.
+                always_record: (creating && state.counts_another_creation(name))
+                    || !state.was_allowed(&basis),
+                subject: node,
             })?;
-            // The gateway holds a sandbox that asks to its own id, and a person to the name.
-            let let_through = matches!(ruling, Ruling::Approved { .. } | Ruling::Unaffected);
-            if !creating && asking.is_none() && let_through {
-                self.changing(&sandbox);
+            let allowed = matches!(ruling, Ruling::Approved { .. } | Ruling::Unaffected);
+            if !creating && caller == Caller::Person && allowed {
+                self.remember_change(name);
             }
             Ok(ruling)
         })
     }
 
-    /// What `public` stands for in a route through the sandbox an operation is about: the
-    /// sandbox's node and the destinations of the operation that the catalog does not list.
-    pub fn unlisted(&self, method: &str, operation: &Value) -> Option<(String, Vec<String>)> {
-        let Ok(Proposal::Grant {
-            sandbox, policy, ..
-        }) = request::read(method, operation)
+    /// Whether it is known which sandbox a request is about, and what it was given before.
+    fn check_subject(
+        &self,
+        state: &GatewayState,
+        name: &str,
+        creating: bool,
+        caller: Caller,
+    ) -> Result<()> {
+        if creating {
+            let is_reused = state.node(name) != name;
+            return match self.reuse_delay(name).filter(|_| is_reused) {
+                Some(delay) => error::unresolved(format!(
+                    "a change to the last sandbox named {name} may still be on its way, and \
+                     would reach this one. Try again in {} s, or use another name",
+                    delay.as_secs() + 1
+                )),
+                None => Ok(()),
+            };
+        }
+        // What a change adds is decided together with everything the sandbox has. That is known
+        // only for a sandbox whose creation the gateway reported. An allowed creation is not
+        // enough: the gateway may have refused it because it already had a sandbox of that
+        // name, with a policy nobody decided here.
+        //
+        // A sandbox sends its policy when it starts, which can be before the report. It is
+        // refused then and sends it again.
+        let is_known = match caller {
+            Caller::Person => state.has_live_sandbox(name),
+            Caller::Sandbox(id) => state.is_live(name, id),
+        };
+        match is_known {
+            true => Ok(()),
+            false => error::unresolved(format!(
+                "the gateway has not reported creating {name} through this interceptor, so what \
+                 it already reaches is not known. Delete it and create it again"
+            )),
+        }
+    }
+
+    /// How long to wait before a name may be given to another sandbox.
+    ///
+    /// The gateway looks up a sandbox by name when it carries out a person's change. If the
+    /// sandbox was deleted and its name reused in the meantime, the change reaches the new
+    /// sandbox. After a start any change may have been allowed the moment before. A sandbox's
+    /// own change does not count, since the gateway checks its id.
+    fn reuse_delay(&self, name: &str) -> Option<Duration> {
+        let changes = self.last_changes.lock();
+        let changes = changes.unwrap_or_else(PoisonError::into_inner);
+        let last = changes.get(name).unwrap_or(&self.started);
+        let left = self.time_to_carry_out.checked_sub(last.elapsed());
+        left.filter(|left| !left.is_zero())
+    }
+
+    fn remember_change(&self, name: &str) {
+        let changes = self.last_changes.lock();
+        let mut changes = changes.unwrap_or_else(PoisonError::into_inner);
+        changes.retain(|_, last| last.elapsed() < self.time_to_carry_out);
+        changes.insert(name.to_string(), Instant::now());
+    }
+
+    /// The node an access request is about and the destinations it names that the catalog
+    /// does not list. In a route they are all `public`.
+    pub fn unlisted_destinations(
+        &self,
+        method: &str,
+        operation: &Value,
+    ) -> Option<(String, Vec<String>)> {
+        let Ok(Request::Access {
+            sandbox_name,
+            policy,
+            ..
+        }) = requests::read(method, operation)
         else {
             return None;
         };
-        let shown = self.turn(|names, _| {
-            let node = names.node(&sandbox);
-            let whole = provided(self.gate.catalog(), names, &node, &policy);
-            Ok(whole.map(|policy| (node, unlisted(self.gate.catalog(), &policy))))
+        let found = self.transaction(|state, _| {
+            let node = state.node(&sandbox_name);
+            let policy = with_provider_endpoints(self.catalog(), state, &node, &policy)?;
+            let unlisted = unlisted_destinations(self.catalog(), &policy);
+            Ok((node, unlisted))
         });
-        shown.ok()?.ok()
+        found.ok()
     }
 
-    /// Takes in what provider profiles would reach. No sandbox has a provider that would
-    /// bring it more by this, so there is nothing to decide yet.
-    fn profiles(&self, profiles: &[(String, Vec<Reached>)]) -> Result<Ruling> {
-        self.turn(|names, turn| {
-            let known = &names.providers;
-            let refused = |(name, reached): &(String, Vec<Reached>)| {
-                let changed = known.may_reach(name, reached);
-                changed.err()
-            };
-            if let Some(reason) = profiles.iter().find_map(refused) {
-                return Ok(Ruling::Unresolved(reason));
+    /// Provider profiles add nothing to a sandbox by themselves, so there is no route to look
+    /// for. What they name is recorded for when a provider with one is attached.
+    fn decide_profiles(&self, profiles: &[(String, Vec<RecordedEndpoint>)]) -> Result<Ruling> {
+        self.transaction(|state, transaction| {
+            for (profile, endpoints) in profiles {
+                if let Err(reason) = state.providers.check_profile(profile, endpoints) {
+                    return Ok(Ruling::Unresolved(reason.to_string()));
+                }
             }
-            let wider = profiles
-                .iter()
-                .filter(|(name, reached)| known.is_wider(name, reached));
             let mut ruling = Ruling::Unaffected;
-            for (profile, endpoints) in wider.cloned() {
-                ruling = record_for_fleet(turn, Event::Profile { profile, endpoints })?;
+            for (profile, endpoints) in profiles.iter().cloned() {
+                if state.providers.widens_profile(&profile, &endpoints) {
+                    let allowed = Event::ProfileAllowed { profile, endpoints };
+                    ruling = Ruling::Approved {
+                        revision: record_for_fleet(transaction, allowed)?,
+                        newly_exposed: Vec::new(),
+                    };
+                }
             }
             Ok(ruling)
         })
     }
 
-    /// Takes in which profile a provider is of.
-    fn provider(&self, provider: &str, kind: &str) -> Result<Ruling> {
-        self.turn(|names, turn| {
-            if let Err(reason) = names.providers.may_be(provider, kind) {
-                return Ok(Ruling::Unresolved(reason));
+    fn decide_provider(&self, provider: String, profile: String) -> Result<Ruling> {
+        self.transaction(|state, transaction| {
+            if let Err(reason) = state.providers.check_provider(&provider, &profile) {
+                return Ok(Ruling::Unresolved(reason.to_string()));
             }
-            if names.providers.is_of(provider, kind) {
+            if state.providers.may_have_profile(&provider, &profile) {
                 return Ok(Ruling::Unaffected);
             }
-            let (provider, kind) = (provider.to_string(), kind.to_string());
-            record_for_fleet(turn, Event::Provider { provider, kind })
-        })
-    }
-
-    /// Takes in what a gateway reports once it has committed an operation. The revision
-    /// that ended a deleted sandbox's grants, if one did.
-    pub fn observe(&self, method: &str, response: &Value) -> Result<Option<usize>> {
-        let committed = request::committed(method, response);
-        self.turn(|names, turn| match &committed {
-            Committed::Created { sandbox, id } if names.is_news(sandbox, id) => {
-                let record = Record {
-                    node: names.node(sandbox),
-                    sandbox: sandbox.clone(),
-                    event: Event::Reported { id: id.clone() },
-                };
-                turn.note(&record.node, &record.basis())?;
-                Ok(None)
-            }
-            Committed::Deleted { id } => gone(names, turn, id),
-            Committed::Imported(profiles) => {
-                for (profile, covers) in profiles {
-                    if names.providers.awaits_import(profile, *covers) {
-                        let profile = profile.clone();
-                        record_for_fleet(turn, Event::ProfileImported { profile })?;
-                    }
-                }
-                Ok(None)
-            }
-            Committed::Provided { provider } if names.providers.awaits(provider) => {
-                let provider = provider.clone();
-                record_for_fleet(turn, Event::ProviderCreated { provider })?;
-                Ok(None)
-            }
-            _ => Ok(None),
-        })
-    }
-
-    /// The sandboxes the ledger holds, by the ids the gateway reported, with how many entries
-    /// say so and the head they lead to.
-    pub fn standing(&self) -> Result<Standing> {
-        self.turn(|names, turn| {
-            let history = turn.history();
-            Ok(Standing {
-                revision: history.entries.len(),
-                head: history.head.clone(),
-                sandboxes: names.standing(),
+            let allowed = Event::ProviderAllowed { provider, profile };
+            Ok(Ruling::Approved {
+                revision: record_for_fleet(transaction, allowed)?,
+                newly_exposed: Vec::new(),
             })
         })
     }
 
-    /// The head the ledger had once it held this many entries.
-    pub fn head_at(&self, revision: usize) -> Result<Option<String>> {
-        self.gate.head_at(revision)
+    /// Records what the gateway reports once it has carried out an operation. The revision
+    /// that ended the grants of a deleted sandbox, if one did.
+    pub fn observe(&self, method: &str, response: &Value) -> Result<Option<usize>> {
+        let report = reports::read(method, response);
+        self.transaction(|state, transaction| {
+            match report {
+                Report::SandboxCreated { name, id } if state.is_new_report(&name, &id) => {
+                    let basis = Basis {
+                        node: state.node(&name),
+                        sandbox_name: name,
+                        event: Event::SandboxCreated { id },
+                    };
+                    transaction.record_event(&basis.node, &basis.to_value())?;
+                }
+                Report::SandboxDeleted { id } => return record_deletion(state, transaction, id),
+                Report::ProfilesImported(imports) => {
+                    for (profile, hides_platform_profile) in imports {
+                        let providers = &state.providers;
+                        if providers.is_new_import_report(&profile, hides_platform_profile) {
+                            record_for_fleet(transaction, Event::ProfileImported { profile })?;
+                        }
+                    }
+                }
+                Report::ProviderCreated { provider }
+                    if state.providers.is_new_provider_report(&provider) =>
+                {
+                    record_for_fleet(transaction, Event::ProviderCreated { provider })?;
+                }
+                _ => {}
+            }
+            Ok(None)
+        })
     }
 
-    /// Takes in that a sandbox is gone. The revision that ended its grants, if one did.
-    pub fn gone(&self, id: &str) -> Result<Option<usize>> {
-        self.turn(|names, turn| gone(names, turn, id))
+    /// Records that a sandbox is gone. The revision that ended its grants, if one did.
+    pub fn sandbox_deleted(&self, id: &str) -> Result<Option<usize>> {
+        self.transaction(|state, transaction| record_deletion(state, transaction, id.to_string()))
+    }
+
+    pub fn snapshot(&self) -> Result<Snapshot> {
+        self.transaction(|state, transaction| {
+            let history = transaction.history();
+            Ok(Snapshot {
+                revision: history.entries.len(),
+                head: history.head.clone(),
+                sandboxes: state.live_sandboxes(),
+            })
+        })
     }
 }
 
-/// What a ledger holds of a gateway at some revision.
-pub struct Standing {
+/// What a ledger holds at one revision.
+pub struct Snapshot {
     pub revision: usize,
     pub head: String,
-    /// The id of each sandbox and the name it was reported under.
+    /// The name of each sandbox that is not known to be deleted, by its id.
     pub sandboxes: BTreeMap<String, String>,
 }
 
-fn gone(names: &Names, turn: &mut Turn, id: &str) -> Result<Option<usize>> {
-    let Some((sandbox, alone)) = names.bound(id) else {
-        return Ok(None);
+/// Records an event that is not about one sandbox. The revision it has.
+pub(super) fn record_for_fleet(transaction: &mut Transaction, event: Event) -> Result<usize> {
+    let basis = Basis {
+        node: transaction.catalog().fleet().to_string(),
+        sandbox_name: String::new(),
+        event,
     };
-    let id = id.to_string();
-    let record = Record {
-        node: names.node(sandbox),
-        sandbox: sandbox.to_string(),
-        event: match alone {
-            true => Event::Deleted { id },
-            false => Event::Gone { id },
-        },
-    };
-    if alone {
-        return retire(turn, &record);
-    }
-    turn.note(&record.node, &record.basis())?;
-    Ok(None)
+    transaction.record_event(&basis.node, &basis.to_value())
 }
 
-/// A policy with what the sandbox's providers add to it.
-fn provided(
+fn record_deletion(
+    state: &GatewayState,
+    transaction: &mut Transaction,
+    id: String,
+) -> Result<Option<usize>> {
+    let Some(name) = state.name_of(&id) else {
+        return Ok(None);
+    };
+    let name_shared = state.is_shared(name);
+    let basis = Basis {
+        node: state.node(name),
+        sandbox_name: name.to_string(),
+        event: Event::SandboxDeleted { id, name_shared },
+    };
+    if name_shared {
+        transaction.record_event(&basis.node, &basis.to_value())?;
+        return Ok(None);
+    }
+    end_node(transaction, &basis)
+}
+
+/// Ends a node, whose sandbox is gone. The revision that ended its grants, or none if it had
+/// none. Its end is recorded either way.
+pub(super) fn end_node(transaction: &mut Transaction, basis: &Basis) -> Result<Option<usize>> {
+    let ended = transaction.end_grants(&basis.node, &basis.to_value())?;
+    if ended.is_none() {
+        transaction.record_event(&basis.node, &basis.to_value())?;
+    }
+    Ok(ended)
+}
+
+/// A policy with the endpoints its providers may add.
+fn with_provider_endpoints(
     catalog: &Catalog,
-    names: &Names,
+    state: &GatewayState,
     node: &str,
     policy: &Policy,
-) -> std::result::Result<Policy, String> {
+) -> Result<Policy> {
     let mut whole = policy.clone();
     for provider in &policy.providers {
-        let reached = names.providers.reach(provider)?;
-        let added = Policy::of(reached.iter().map(Reached::endpoint).collect());
-        // Said here, where it is known that it is not the policy that names the endpoint.
-        if let Err(Failure::Unresolved(reason) | Failure::Invalid(reason)) =
-            edges(catalog, node, &added)
-        {
-            return Err(format!(
+        let endpoints = state.providers.endpoints_of(provider)?;
+        let endpoints = endpoints.iter().map(RecordedEndpoint::to_endpoint);
+        let added = Policy::from_endpoints(endpoints.collect());
+        // Checked for each provider alone, so that the message can say which one it is.
+        edges(catalog, node, &added).map_err(|reason| {
+            error::Error::unresolved(format!(
                 "its provider {provider} may add what its profile was once allowed: {reason}"
-            ));
-        }
+            ))
+        })?;
         whole.endpoints.extend(added.endpoints);
     }
     Ok(whole)

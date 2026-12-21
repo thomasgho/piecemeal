@@ -1,27 +1,30 @@
 //! What is decided about an operation, and what is recorded of it.
 
 use crate::support::gateway::{
-    self, create, created, deleted, gate, policy, revision, update, with_catalog,
+    self, adapter, create, created, deleted, policy, revision, update, with_catalog,
 };
 use crate::support::{
     CATALOG, COLLECTOR, CUSTOMERS, DOCS, kernel, scratch_ledger, strings, verified,
 };
-use piecemeal::admission::Ruling;
 use piecemeal::catalog::Catalog;
+use piecemeal::decider::Ruling;
 use piecemeal::openshell::Adapter;
+use piecemeal::openshell::Caller;
 use serde_json::{Value, json};
 
 #[test]
 fn a_gateway_s_operations_are_decided_against_those_before_them() {
-    let ledger = scratch_ledger("gate");
-    let gate = gate(&ledger);
-    let decide = |method: &str, operation: Value| gate.decide(method, &operation, None).unwrap();
+    let ledger = scratch_ledger("adapter");
+    let adapter = adapter(&ledger);
+    let decide = |method: &str, operation: Value| {
+        adapter.decide(method, &operation, Caller::Person).unwrap()
+    };
 
     // What cannot be classified records nothing and adds no entry to the one that starts the ledger. A creation is
     // recorded whatever it grants: the name then stands for a sandbox.
     let unlisted = decide("CreateSandbox", create("probe", &["10.0.5.20"]));
     assert!(matches!(unlisted, Ruling::Unresolved(_)));
-    assert_eq!(revision(&gate), 1);
+    assert_eq!(revision(&adapter), 1);
     let idle = decide("CreateSandbox", create("idle", &[]));
     let recorded = |revision| Ruling::Approved {
         revision,
@@ -74,7 +77,9 @@ fn a_gateway_s_operations_are_decided_against_those_before_them() {
     assert!(matches!(early, Ruling::Unresolved(reason) if reason.contains("has not reported")));
     for (name, id) in [("writer", "w-1"), ("publisher", "p-1")] {
         assert_eq!(
-            gate.observe("CreateSandbox", &created(name, id)).unwrap(),
+            adapter
+                .observe("CreateSandbox", &created(name, id))
+                .unwrap(),
             None
         );
     }
@@ -157,7 +162,7 @@ fn a_gateway_s_operations_are_decided_against_those_before_them() {
         ),
         ("ExposeService", json!({}), "not an operation"),
     ] {
-        match gate.decide(method, &operation, None).unwrap() {
+        match adapter.decide(method, &operation, Caller::Person).unwrap() {
             Ruling::Unresolved(found) => assert!(found.contains(reason), "{found}"),
             other => panic!("{reason}: {other:?}"),
         }
@@ -180,9 +185,10 @@ fn a_gateway_s_operations_are_decided_against_those_before_them() {
 #[test]
 fn a_policy_that_was_refused_is_recorded_when_it_is_approved() {
     let ledger = scratch_ledger("refused");
-    let gate = gate(&ledger);
+    let adapter = adapter(&ledger);
     let create = |name: &str, hosts: &[&str]| {
-        gate.decide("CreateSandbox", &create(name, hosts), None)
+        adapter
+            .decide("CreateSandbox", &create(name, hosts), Caller::Person)
             .unwrap()
     };
     let gone = |id: &str| deleted(id, "DELETION_OUTCOME_COMPLETED");
@@ -192,21 +198,28 @@ fn a_policy_that_was_refused_is_recorded_when_it_is_approved() {
         create("relay", &[DOCS, COLLECTOR]),
         Ruling::Approved { .. }
     ));
-    gate.observe("CreateSandbox", &created("relay", "id-1"))
+    adapter
+        .observe("CreateSandbox", &created("relay", "id-1"))
         .unwrap();
     assert!(matches!(create("x", &[CUSTOMERS]), Ruling::Approved { .. }));
-    gate.observe("CreateSandbox", &created("x", "id-2"))
+    adapter
+        .observe("CreateSandbox", &created("x", "id-2"))
         .unwrap();
     let wider = update("x", json!({"policy": policy(&[CUSTOMERS, DOCS])}));
-    let refused = gate.decide("UpdateConfig", &wider, None).unwrap();
+    let refused = adapter
+        .decide("UpdateConfig", &wider, Caller::Person)
+        .unwrap();
     assert!(matches!(refused, Ruling::Rejected { .. }), "{refused:?}");
     // With the relay gone it may.
     assert!(
-        gate.observe("DeleteSandbox", &gone("id-1"))
+        adapter
+            .observe("DeleteSandbox", &gone("id-1"))
             .unwrap()
             .is_some()
     );
-    let approved = gate.decide("UpdateConfig", &wider, None).unwrap();
+    let approved = adapter
+        .decide("UpdateConfig", &wider, Caller::Person)
+        .unwrap();
     assert!(matches!(approved, Ruling::Approved { .. }), "{approved:?}");
     let history = verified(&ledger).0;
     assert!(history.entries.last().unwrap().basis.is_some());
@@ -217,15 +230,18 @@ fn a_policy_that_was_refused_is_recorded_when_it_is_approved() {
 #[test]
 fn a_policy_written_another_way_is_not_recorded_again() {
     let ledger = scratch_ledger("spelled");
-    let gate = gate(&ledger);
+    let adapter = adapter(&ledger);
     let hosts = ["one.example", "two.example", "three.example"];
-    let made = gate.decide("CreateSandbox", &create("a", &hosts), None);
+    let made = adapter.decide("CreateSandbox", &create("a", &hosts), Caller::Person);
     assert!(matches!(made, Ok(Ruling::Approved { revision: 2, .. })));
-    gate.observe("CreateSandbox", &created("a", "id-1"))
+    adapter
+        .observe("CreateSandbox", &created("a", "id-1"))
         .unwrap();
     let sync = |hosts: &[&str]| {
         let whole = update("a", json!({"policy": policy(hosts)}));
-        gate.decide("UpdateConfig", &whole, Some("id-1")).unwrap()
+        adapter
+            .decide("UpdateConfig", &whole, Caller::Sandbox("id-1"))
+            .unwrap()
     };
     for hosts in [
         &["three.example", "one.example", "two.example"][..],
@@ -242,7 +258,7 @@ fn a_policy_written_another_way_is_not_recorded_again() {
     );
     // What an entry holds is each place once, however often a policy names it.
     let twice = ["same.example", "SAME.example", "same.example"];
-    let made = gate.decide("CreateSandbox", &create("b", &twice), None);
+    let made = adapter.decide("CreateSandbox", &create("b", &twice), Caller::Person);
     assert!(matches!(made, Ok(Ruling::Approved { revision: 5, .. })));
     let history = verified(&ledger).0;
     let basis = history.entries[4].basis.as_ref().unwrap();
@@ -267,9 +283,10 @@ fn a_store_is_one_node_at_all_its_places() {
         &format!("{docs}\n    also: [https://api.internal.test]"),
     );
     let ledger = scratch_ledger("places");
-    let gate = with_catalog(&ledger, Catalog::read(listed.as_bytes()).unwrap());
+    let adapter = with_catalog(&ledger, Catalog::read(listed.as_bytes()).unwrap());
     let make = |name: &str, hosts: &[&str]| {
-        gate.decide("CreateSandbox", &create(name, hosts), None)
+        adapter
+            .decide("CreateSandbox", &create(name, hosts), Caller::Person)
             .unwrap()
     };
     assert!(matches!(
@@ -287,12 +304,12 @@ fn a_store_is_one_node_at_all_its_places() {
 #[test]
 fn a_decision_stays_quick_as_the_ledger_grows() {
     let ledger = scratch_ledger("growth");
-    let gate = gate(&ledger);
+    let adapter = adapter(&ledger);
     let timed = |range: std::ops::Range<usize>| {
         let started = std::time::Instant::now();
         for index in range.clone() {
             let name = format!("reader-{index}");
-            let ruling = gate.decide("CreateSandbox", &create(&name, &[DOCS]), None);
+            let ruling = adapter.decide("CreateSandbox", &create(&name, &[DOCS]), Caller::Person);
             assert!(matches!(ruling, Ok(Ruling::Approved { .. })), "{name}");
         }
         started.elapsed() / range.len() as u32
@@ -305,7 +322,7 @@ fn a_decision_stays_quick_as_the_ledger_grows() {
 
     // Opening it again decides the whole history once.
     let started = std::time::Instant::now();
-    let reopened = revision(&gateway::gate(&ledger));
+    let reopened = revision(&gateway::adapter(&ledger));
     let opening = started.elapsed();
     eprintln!("opening 2,000 entries took {opening:?}");
     assert!(opening < std::time::Duration::from_secs(10), "{opening:?}");

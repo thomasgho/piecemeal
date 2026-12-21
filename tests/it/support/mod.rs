@@ -6,7 +6,7 @@ pub mod random;
 pub mod served;
 
 use piecemeal::catalog::Catalog;
-use piecemeal::ledger::{self, History, Ledger};
+use piecemeal::ledger::{self, History, LedgerFile};
 use piecemeal::{Kernel, Outcome};
 use std::cell::RefCell;
 use std::fs;
@@ -72,7 +72,7 @@ pub fn scratch_ledger(name: &str) -> PathBuf {
 }
 
 pub fn kernel() -> Kernel {
-    Kernel::at(fs::canonicalize("dist/libexec/piecemeal/kernel").unwrap())
+    Kernel::at_path(fs::canonicalize("dist/libexec/piecemeal/kernel").unwrap())
 }
 
 pub fn catalog(text: &str) -> Catalog {
@@ -81,11 +81,11 @@ pub fn catalog(text: &str) -> Catalog {
 
 /// The history in a ledger and the state it leaves, as the kernel decides it again.
 pub fn verified(path: &Path) -> (History, Outcome) {
-    let ledger = Ledger {
+    let ledger = LedgerFile {
         path: path.to_path_buf(),
-        head: None,
+        expected_head: None,
     };
-    ledger::verified(&kernel(), &ledger).unwrap()
+    ledger::read_verified(&kernel(), &ledger).unwrap()
 }
 
 pub fn strings(items: &[&str]) -> Vec<String> {

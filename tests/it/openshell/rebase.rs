@@ -1,12 +1,15 @@
 //! Putting another catalog to a recorded history.
 
-use crate::support::gateway::{self, create, created, deleted, gate, policy, update, with_catalog};
+use crate::support::gateway::{
+    self, adapter, create, created, deleted, policy, update, with_catalog,
+};
 use crate::support::{
     CATALOG, COLLECTOR, CUSTOMERS, DOCS, catalog, kernel, scratch_ledger, verified,
 };
-use piecemeal::admission::Ruling;
 use piecemeal::catalog::Catalog;
+use piecemeal::decider::Ruling;
 use piecemeal::ledger::{self};
+use piecemeal::openshell::Caller;
 use piecemeal::openshell::{self, Adapter};
 use serde_json::{Value, json};
 use std::fs;
@@ -17,9 +20,10 @@ use std::path::Path;
 #[test]
 fn a_history_is_decided_again_under_another_catalog() {
     let ledger = scratch_ledger("rebase");
-    let gate = gate(&ledger);
+    let adapter = adapter(&ledger);
     let create = |name: &str, hosts: &[&str]| {
-        gate.decide("CreateSandbox", &create(name, hosts), None)
+        adapter
+            .decide("CreateSandbox", &create(name, hosts), Caller::Person)
             .unwrap()
     };
     let approved =
@@ -31,13 +35,15 @@ fn a_history_is_decided_again_under_another_catalog() {
     assert!(matches!(secret, Ruling::Rejected { .. }));
     // A writer leaves the secret in the store and is deleted.
     approved(create("writer", &[CUSTOMERS, DOCS]));
-    gate.observe("CreateSandbox", &created("writer", "id-1"))
+    adapter
+        .observe("CreateSandbox", &created("writer", "id-1"))
         .unwrap();
-    gate.observe(
-        "DeleteSandbox",
-        &deleted("id-1", "DELETION_OUTCOME_COMPLETED"),
-    )
-    .unwrap();
+    adapter
+        .observe(
+            "DeleteSandbox",
+            &deleted("id-1", "DELETION_OUTCOME_COMPLETED"),
+        )
+        .unwrap();
     approved(create("sender", &["x.example", COLLECTOR]));
     let history = verified(&ledger).0;
     assert_eq!(history.entries.len(), 7);
@@ -53,12 +59,16 @@ fn a_history_is_decided_again_under_another_catalog() {
     );
     let rebased = with_catalog(&out, trusting());
     let both = gateway::create("agent", &["pypi.org", CUSTOMERS]);
-    approved(rebased.decide("CreateSandbox", &both, None).unwrap());
+    approved(
+        rebased
+            .decide("CreateSandbox", &both, Caller::Person)
+            .unwrap(),
+    );
     // What the deleted writer left in the store is still there.
     let publisher = rebased.decide(
         "CreateSandbox",
         &gateway::create("publisher", &[DOCS, COLLECTOR]),
-        None,
+        Caller::Person,
     );
     assert!(matches!(publisher, Ok(Ruling::Rejected { .. })));
     // The old ledger is as it was, and still refuses what it refused.
@@ -79,7 +89,7 @@ fn a_history_is_decided_again_under_another_catalog() {
     let expected =
         "under this catalog revision 7 would have been refused: more → default/sender → ";
     assert!(error.to_string().contains(expected), "{error}");
-    assert_eq!(error.kind(), piecemeal::Kind::Invalid);
+    assert_eq!(error.kind(), piecemeal::ErrorKind::Invalid);
     assert!(!refused.exists());
 
     let taken = openshell::rebase(kernel(), &history, trusting(), "operator", &out).unwrap_err();
@@ -97,9 +107,10 @@ fn a_stricter_catalog_is_put_to_grants_that_added_nothing() {
     let trusting = CATALOG.replace("trusted:", "trusted:\n  - https://pypi.org");
     let trusting = || Catalog::read(trusting.as_bytes()).unwrap();
     let strict = || catalog(CATALOG);
-    let gate = with_catalog(&ledger, trusting());
-    let create = |gate: &Adapter, name: &str, hosts: &[&str]| {
-        gate.decide("CreateSandbox", &create(name, hosts), None)
+    let adapter = with_catalog(&ledger, trusting());
+    let create = |adapter: &Adapter, name: &str, hosts: &[&str]| {
+        adapter
+            .decide("CreateSandbox", &create(name, hosts), Caller::Person)
             .unwrap()
     };
     let noted = |revision| Ruling::Approved {
@@ -110,15 +121,21 @@ fn a_stricter_catalog_is_put_to_grants_that_added_nothing() {
     // The index is trusted, so the agent is given no edge. Its policy is recorded all the
     // same, and not again when the sandbox sends it back.
     let whole = |name: &str, hosts: &[&str]| update(name, json!({"policy": policy(hosts)}));
-    let change = |operation: Value| gate.decide("UpdateConfig", &operation, None).unwrap();
-    assert_eq!(create(&gate, "agent", &["pypi.org"]), noted(2));
-    gate.observe("CreateSandbox", &created("agent", "id-1"))
+    let change = |operation: Value| {
+        adapter
+            .decide("UpdateConfig", &operation, Caller::Person)
+            .unwrap()
+    };
+    assert_eq!(create(&adapter, "agent", &["pypi.org"]), noted(2));
+    adapter
+        .observe("CreateSandbox", &created("agent", "id-1"))
         .unwrap();
     assert_eq!(change(whole("agent", &["pypi.org"])), Ruling::Unaffected);
     // So is a policy that names another host and gives edges that are in force already.
-    let reader = create(&gate, "reader", &[DOCS]);
+    let reader = create(&adapter, "reader", &[DOCS]);
     assert!(matches!(reader, Ruling::Approved { revision: 4, .. }));
-    gate.observe("CreateSandbox", &created("reader", "id-2"))
+    adapter
+        .observe("CreateSandbox", &created("reader", "id-2"))
         .unwrap();
     assert_eq!(change(whole("reader", &[DOCS, "pypi.org"])), noted(6));
     assert_eq!(
@@ -148,14 +165,14 @@ fn a_stricter_catalog_is_put_to_grants_that_added_nothing() {
         8
     );
     for rebased in [&stricter, &again] {
-        let gate = with_catalog(rebased, strict());
-        let secret = create(&gate, "agent", &[CUSTOMERS]);
+        let adapter = with_catalog(rebased, strict());
+        let secret = create(&adapter, "agent", &[CUSTOMERS]);
         let route = ["customer-data", "default/agent", "public"];
         assert!(matches!(secret, Ruling::Rejected { route: found, .. } if found == route));
     }
     // Under the trusting catalog it still can.
     assert!(matches!(
-        create(&gate, "agent", &[CUSTOMERS]),
+        create(&adapter, "agent", &[CUSTOMERS]),
         Ruling::Approved { .. }
     ));
 }
@@ -166,13 +183,17 @@ fn a_stricter_catalog_is_put_to_grants_that_added_nothing() {
 fn a_catalog_that_starts_to_serve_releases_is_held_to_its_rule() {
     const RELEASES: &str = "releases.internal.test";
     let ledger = scratch_ledger("serving");
-    let gate = gate(&ledger);
-    gate.decide("CreateSandbox", &create("a", &[DOCS]), None)
+    let adapter = adapter(&ledger);
+    adapter
+        .decide("CreateSandbox", &create("a", &[DOCS]), Caller::Person)
         .unwrap();
-    gate.observe("CreateSandbox", &created("a", "id-1"))
+    adapter
+        .observe("CreateSandbox", &created("a", "id-1"))
         .unwrap();
     let wider = update("a", json!({"policy": policy(&[RELEASES])}));
-    let wider = gate.decide("UpdateConfig", &wider, None).unwrap();
+    let wider = adapter
+        .decide("UpdateConfig", &wider, Caller::Person)
+        .unwrap();
     assert!(
         matches!(wider, Ruling::Approved { revision: 4, .. }),
         "{wider:?}"
@@ -198,12 +219,14 @@ fn another_catalog_does_not_loosen_what_was_released() {
         Catalog::read(CATALOG.replace(endpoint, &serving).as_bytes()).unwrap()
     };
     let ledger = scratch_ledger("moved");
-    let gate = with_catalog(&ledger, catalog(COLLECTOR, "rel.test", ""));
-    let decide = |method: &str, operation: Value| gate.decide(method, &operation, None).unwrap();
+    let adapter = with_catalog(&ledger, catalog(COLLECTOR, "rel.test", ""));
+    let decide = |method: &str, operation: Value| {
+        adapter.decide(method, &operation, Caller::Person).unwrap()
+    };
     let reader = decide("CreateSandbox", create("p", &["rel.test"]));
     assert!(matches!(reader, Ruling::Approved { .. }));
     let created = created("p", "id-1");
-    gate.observe("CreateSandbox", &created).unwrap();
+    adapter.observe("CreateSandbox", &created).unwrap();
     let rebase = |name: &str, catalog: Catalog| {
         let history = verified(&ledger).0;
         let out = ledger.with_file_name(name);
@@ -222,7 +245,7 @@ fn another_catalog_does_not_loosen_what_was_released() {
         by: "operator".into(),
         reason: "reviewed".into(),
     };
-    openshell::release(&gate, &release).unwrap();
+    openshell::release(&adapter, &release).unwrap();
     for (name, moved) in [
         ("unlisted", catalog(COLLECTOR, "rel2.test", "")),
         (
@@ -250,7 +273,7 @@ fn another_catalog_does_not_loosen_what_was_released() {
 
     // The bytes may still be served where they were, so a reader that is gone changes nothing.
     let gone = deleted("id-1", "DELETION_OUTCOME_COMPLETED");
-    assert!(gate.observe("DeleteSandbox", &gone).unwrap().is_some());
+    assert!(adapter.observe("DeleteSandbox", &gone).unwrap().is_some());
     rebase("moved", catalog(COLLECTOR, "rel2.test", "")).unwrap_err();
 }
 
@@ -259,9 +282,10 @@ fn another_catalog_does_not_loosen_what_was_released() {
 #[test]
 fn a_secret_that_moved_is_still_known_where_it_was_learned() {
     let ledger = scratch_ledger("moved-secret");
-    let serving = gate(&ledger);
-    let make = |gate: &Adapter, name: &str, hosts: &[&str]| {
-        gate.decide("CreateSandbox", &create(name, hosts), None)
+    let serving = adapter(&ledger);
+    let make = |adapter: &Adapter, name: &str, hosts: &[&str]| {
+        adapter
+            .decide("CreateSandbox", &create(name, hosts), Caller::Person)
             .unwrap()
     };
     make(&serving, "writer", &[CUSTOMERS, DOCS]);
@@ -294,8 +318,12 @@ fn a_secret_that_moved_is_still_known_where_it_was_learned() {
     // The new ledger says which one it was made from, and who made it.
     let last = after.entries.last().unwrap().basis.as_ref().unwrap();
     assert_eq!(
-        (&last["event"], &last["from"], &last["by"]),
-        (&json!("rebased"), &json!(history.head), &json!("operator"))
+        (&last["event"], &last["previous_head"], &last["by"]),
+        (
+            &json!("ledger_rebased"),
+            &json!(history.head),
+            &json!("operator")
+        )
     );
     let both = with_catalog(&out, Catalog::read(both.as_bytes()).unwrap());
     for hosts in [&["new.internal.test", COLLECTOR][..], &[DOCS, COLLECTOR]] {
@@ -313,7 +341,11 @@ fn no_catalog_makes_a_place_clean_that_may_hold_a_secret() {
     let ledger = scratch_ledger("places-kept");
     let serving = with_catalog(&ledger, Catalog::read(mirrored.as_bytes()).unwrap());
     let ruling = serving
-        .decide("CreateSandbox", &create("writer", &[CUSTOMERS, DOCS]), None)
+        .decide(
+            "CreateSandbox",
+            &create("writer", &[CUSTOMERS, DOCS]),
+            Caller::Person,
+        )
         .unwrap();
     assert!(matches!(ruling, Ruling::Approved { .. }));
     serving
@@ -363,11 +395,18 @@ fn no_catalog_makes_a_place_clean_that_may_hold_a_secret() {
     // A history that was exported is the same history.
     let agent = with_catalog(&ledger, Catalog::read(mirrored.as_bytes()).unwrap());
     let ruling = agent
-        .decide("CreateSandbox", &create("agent", &[CUSTOMERS]), None)
+        .decide(
+            "CreateSandbox",
+            &create("agent", &[CUSTOMERS]),
+            Caller::Person,
+        )
         .unwrap();
     assert!(matches!(ruling, Ruling::Approved { .. }));
     let live = history(&ledger);
     let read = ledger::History::read(serde_json::to_vec(&live).unwrap().as_slice()).unwrap();
-    assert_eq!(read.grants("default/agent"), live.grants("default/agent"));
-    assert!(!read.grants("default/agent").is_empty());
+    assert_eq!(
+        read.edges_in_force("default/agent"),
+        live.edges_in_force("default/agent")
+    );
+    assert!(!read.edges_in_force("default/agent").is_empty());
 }

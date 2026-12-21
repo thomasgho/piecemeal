@@ -31,7 +31,7 @@ pids() { # those recorded at start that are still alive
 
 interceptor() {
   : > "$run/interceptor.out"
-  "$piecemeal" serve --enforce "$@" --config "$catalog" --state "$run/piecemeal" \
+  "$piecemeal" serve --enforce "$@" --catalog "$catalog" --state "$run/piecemeal" \
     --trace "$run/trace.jsonl" > "$run/interceptor.out" 2>> "$run/interceptor.log" < /dev/null &
   echo $! | tee "$run/interceptor.pid" >> "$run/pids"
   for _ in $(seq 50); do
@@ -215,7 +215,7 @@ scenario() {
 
   # The gateway reports the deletion of a running sandbox as accepted, and says nothing when
   # it is done. It is asked instead, once it has shown that it asks this interceptor.
-  prune() { "$piecemeal" prune --gateway openshell --state "$run/piecemeal" --config "$catalog"; }
+  prune() { "$piecemeal" prune --gateway openshell --state "$run/piecemeal" --catalog "$catalog"; }
   prune | grep 'has 3 of the 3 sandboxes'
   for name in writer reader; do
     openshell sandbox delete "$name" > /dev/null 2>&1 || true

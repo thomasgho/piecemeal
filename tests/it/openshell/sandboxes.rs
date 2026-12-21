@@ -1,10 +1,11 @@
 //! Which sandbox a name stands for, as sandboxes are created and deleted under it.
 
-use crate::support::gateway::{create, created, deleted, gate, policy, update};
+use crate::support::gateway::{adapter, create, created, deleted, policy, update};
 use crate::support::{
     CATALOG, COLLECTOR, CUSTOMERS, DOCS, catalog, kernel, scratch_ledger, verified,
 };
-use piecemeal::admission::Ruling;
+use piecemeal::decider::Ruling;
+use piecemeal::openshell::Caller;
 use piecemeal::openshell::{self, Adapter, Mode};
 use serde_json::{Value, json};
 use std::thread;
@@ -15,12 +16,13 @@ use std::time::Duration;
 #[test]
 fn a_deleted_sandbox_loses_its_grants_and_frees_its_name() {
     let ledger = scratch_ledger("deleted");
-    let gate = gate(&ledger);
+    let adapter = adapter(&ledger);
     let create = |name: &str, hosts: &[&str]| {
-        gate.decide("CreateSandbox", &create(name, hosts), None)
+        adapter
+            .decide("CreateSandbox", &create(name, hosts), Caller::Person)
             .unwrap()
     };
-    let observe = |method: &str, response: Value| gate.observe(method, &response).unwrap();
+    let observe = |method: &str, response: Value| adapter.observe(method, &response).unwrap();
     let grants = || verified(&ledger).1.grants;
 
     assert!(matches!(
@@ -95,12 +97,13 @@ fn a_deleted_sandbox_loses_its_grants_and_frees_its_name() {
 #[test]
 fn a_deletion_ends_grants_and_nothing_else() {
     let ledger = scratch_ledger("ended");
-    let gate = gate(&ledger);
+    let adapter = adapter(&ledger);
     let create = |name: &str, hosts: &[&str]| {
-        gate.decide("CreateSandbox", &create(name, hosts), None)
+        adapter
+            .decide("CreateSandbox", &create(name, hosts), Caller::Person)
             .unwrap()
     };
-    let observe = |method: &str, response: Value| gate.observe(method, &response).unwrap();
+    let observe = |method: &str, response: Value| adapter.observe(method, &response).unwrap();
 
     assert!(matches!(
         create("writer", &[CUSTOMERS, DOCS]),
@@ -152,12 +155,13 @@ fn a_deletion_ends_grants_and_nothing_else() {
 #[test]
 fn a_deletion_ends_no_grants_a_sandbox_still_to_come_was_given() {
     let ledger = scratch_ledger("pending");
-    let gate = gate(&ledger);
+    let adapter = adapter(&ledger);
     let create = |name: &str, hosts: &[&str]| {
-        gate.decide("CreateSandbox", &create(name, hosts), None)
+        adapter
+            .decide("CreateSandbox", &create(name, hosts), Caller::Person)
             .unwrap()
     };
-    let observe = |method: &str, response: Value| gate.observe(method, &response).unwrap();
+    let observe = |method: &str, response: Value| adapter.observe(method, &response).unwrap();
     let gone = |id: &str| deleted(id, "DELETION_OUTCOME_COMPLETED");
 
     assert!(matches!(
@@ -215,9 +219,9 @@ fn a_deletion_ends_no_grants_a_sandbox_still_to_come_was_given() {
 #[test]
 fn a_sandbox_is_changed_once_the_gateway_reports_it() {
     let ledger = scratch_ledger("reported");
-    let gate = gate(&ledger);
-    let ask = |operation: &Value, asking: Option<&str>| {
-        gate.decide("UpdateConfig", operation, asking).unwrap()
+    let adapter = adapter(&ledger);
+    let ask = |operation: &Value, caller: Caller| {
+        adapter.decide("UpdateConfig", operation, caller).unwrap()
     };
     let unreported = |ruling: Ruling| match ruling {
         Ruling::Unresolved(reason) => assert!(reason.contains("has not reported"), "{reason}"),
@@ -225,32 +229,40 @@ fn a_sandbox_is_changed_once_the_gateway_reports_it() {
     };
     let whole = |name: &str, hosts: &[&str]| update(name, json!({"policy": policy(hosts)}));
 
-    let created_reader = gate.decide("CreateSandbox", &create("reader", &[DOCS]), None);
+    let created_reader =
+        adapter.decide("CreateSandbox", &create("reader", &[DOCS]), Caller::Person);
     assert!(matches!(
         created_reader,
         Ok(Ruling::Approved { revision: 2, .. })
     ));
     // Before the report nobody is known to speak for the name, even for what is in force.
-    unreported(ask(&whole("reader", &[DOCS]), Some("id-1")));
-    unreported(ask(&whole("reader", &[DOCS]), None));
-    unreported(ask(&whole("legacy", &[DOCS]), Some("id-0")));
+    unreported(ask(&whole("reader", &[DOCS]), Caller::Sandbox("id-1")));
+    unreported(ask(&whole("reader", &[DOCS]), Caller::Person));
+    unreported(ask(&whole("legacy", &[DOCS]), Caller::Sandbox("id-0")));
     // What grants nothing changes nothing.
-    assert_eq!(ask(&whole("reader", &[]), Some("id-1")), Ruling::Unaffected);
-
-    gate.observe("CreateSandbox", &created("reader", "id-1"))
-        .unwrap();
     assert_eq!(
-        ask(&whole("reader", &[DOCS]), Some("id-1")),
+        ask(&whole("reader", &[]), Caller::Sandbox("id-1")),
         Ruling::Unaffected
     );
-    let wider = ask(&whole("reader", &[DOCS, "example.com"]), Some("id-1"));
+
+    adapter
+        .observe("CreateSandbox", &created("reader", "id-1"))
+        .unwrap();
+    assert_eq!(
+        ask(&whole("reader", &[DOCS]), Caller::Sandbox("id-1")),
+        Ruling::Unaffected
+    );
+    let wider = ask(
+        &whole("reader", &[DOCS, "example.com"]),
+        Caller::Sandbox("id-1"),
+    );
     assert!(
         matches!(wider, Ruling::Approved { revision: 4, .. }),
         "{wider:?}"
     );
     // Another sandbox is not the one the name stands for.
-    unreported(ask(&whole("reader", &[DOCS]), Some("id-2")));
-    let widest = ask(&whole("reader", &[DOCS, COLLECTOR]), None);
+    unreported(ask(&whole("reader", &[DOCS]), Caller::Sandbox("id-2")));
+    let widest = ask(&whole("reader", &[DOCS, COLLECTOR]), Caller::Person);
     assert!(
         matches!(widest, Ruling::Approved { revision: 5, .. }),
         "{widest:?}"
@@ -263,9 +275,10 @@ fn a_sandbox_is_changed_once_the_gateway_reports_it() {
 fn an_advisory_adapter_counts_the_creations_it_would_have_denied() {
     let ledger = scratch_ledger("advisory");
     let catalog = catalog(CATALOG);
-    let gate = Adapter::start(kernel(), catalog, ledger.clone(), Mode::Advisory).unwrap();
+    let adapter = Adapter::start(kernel(), catalog, ledger.clone(), Mode::Advisory).unwrap();
     let create = |hosts: &[&str]| {
-        gate.decide("CreateSandbox", &create("a", hosts), None)
+        adapter
+            .decide("CreateSandbox", &create("a", hosts), Caller::Person)
             .unwrap()
     };
 
@@ -274,10 +287,11 @@ fn an_advisory_adapter_counts_the_creations_it_would_have_denied() {
         create(&[CUSTOMERS, COLLECTOR]),
         Ruling::Rejected { .. }
     ));
-    gate.observe("CreateSandbox", &created("a", "id-1"))
+    adapter
+        .observe("CreateSandbox", &created("a", "id-1"))
         .unwrap();
     let gone = deleted("id-1", "DELETION_OUTCOME_COMPLETED");
-    assert_eq!(gate.observe("DeleteSandbox", &gone).unwrap(), None);
+    assert_eq!(adapter.observe("DeleteSandbox", &gone).unwrap(), None);
 }
 
 /// Which node a name stands for, which sandbox was reported under it and how many
@@ -293,9 +307,10 @@ fn an_interceptor_that_starts_again_knows_the_names_from_the_ledger() {
         update(name, added)
     };
     {
-        let gate = gate(&ledger);
+        let adapter = adapter(&ledger);
         let create = |name: &str, hosts: &[&str]| {
-            gate.decide("CreateSandbox", &create(name, hosts), None)
+            adapter
+                .decide("CreateSandbox", &create(name, hosts), Caller::Person)
                 .unwrap()
         };
         // The first sandbox under the name reads the secret and is deleted.
@@ -303,10 +318,11 @@ fn an_interceptor_that_starts_again_knows_the_names_from_the_ledger() {
             create("a", &[CUSTOMERS]),
             Ruling::Approved { revision: 2, .. }
         ));
-        gate.observe("CreateSandbox", &created("a", "id-1"))
+        adapter
+            .observe("CreateSandbox", &created("a", "id-1"))
             .unwrap();
         assert_eq!(
-            gate.observe("DeleteSandbox", &gone("id-1")).unwrap(),
+            adapter.observe("DeleteSandbox", &gone("id-1")).unwrap(),
             Some(4)
         );
         // The second reads the store, and a third name awaits two sandboxes.
@@ -314,7 +330,8 @@ fn an_interceptor_that_starts_again_knows_the_names_from_the_ledger() {
             create("a", &[DOCS]),
             Ruling::Approved { revision: 5, .. }
         ));
-        gate.observe("CreateSandbox", &created("a", "id-2"))
+        adapter
+            .observe("CreateSandbox", &created("a", "id-2"))
             .unwrap();
         assert!(matches!(
             create("twice", &[DOCS]),
@@ -324,27 +341,35 @@ fn an_interceptor_that_starts_again_knows_the_names_from_the_ledger() {
             create("twice", &[DOCS]),
             Ruling::Approved { revision: 8, .. }
         ));
-        gate.observe("CreateSandbox", &created("twice", "id-3"))
+        adapter
+            .observe("CreateSandbox", &created("twice", "id-3"))
             .unwrap();
         // The gateway never asked to create this one. It is asked about, and reported.
-        let asked = gate.decide("UpdateConfig", &widen("old"), None);
+        let asked = adapter.decide("UpdateConfig", &widen("old"), Caller::Person);
         assert!(matches!(asked, Ok(Ruling::Unresolved(_))));
         assert_eq!(
-            gate.observe("CreateSandbox", &created("old", "id-0"))
+            adapter
+                .observe("CreateSandbox", &created("old", "id-0"))
                 .unwrap(),
             None
         );
     }
-    let gate = gate(&ledger);
-    let decide = |method: &str, operation: Value| gate.decide(method, &operation, None).unwrap();
+    let adapter = adapter(&ledger);
+    let decide = |method: &str, operation: Value| {
+        adapter.decide(method, &operation, Caller::Person).unwrap()
+    };
     // A report that comes again, of a sandbox that is gone, tells nothing, and one under
     // a name nothing was created under changes nothing.
     assert_eq!(
-        gate.observe("CreateSandbox", &created("a", "id-1"))
+        adapter
+            .observe("CreateSandbox", &created("a", "id-1"))
             .unwrap(),
         None
     );
-    assert_eq!(gate.observe("DeleteSandbox", &gone("id-1")).unwrap(), None);
+    assert_eq!(
+        adapter.observe("DeleteSandbox", &gone("id-1")).unwrap(),
+        None
+    );
     assert!(matches!(
         decide("UpdateConfig", widen("old")),
         Ruling::Unresolved(_)
@@ -366,24 +391,28 @@ fn an_interceptor_that_starts_again_knows_the_names_from_the_ledger() {
     ];
     assert!(matches!(writer, Ruling::Rejected { route: found, .. } if found == route));
     // A name that awaits two sandboxes keeps its node when one of them is gone.
-    assert_eq!(gate.observe("DeleteSandbox", &gone("id-3")).unwrap(), None);
+    assert_eq!(
+        adapter.observe("DeleteSandbox", &gone("id-3")).unwrap(),
+        None
+    );
     // The second sandbox's deletion still ends its grants.
     assert!(
-        gate.observe("DeleteSandbox", &gone("id-2"))
+        adapter
+            .observe("DeleteSandbox", &gone("id-2"))
             .unwrap()
             .is_some()
     );
     let (history, outcome) = verified(&ledger);
     let grants = outcome.grants;
-    assert!(history.grants("default/a:2").is_empty());
-    assert!(!history.grants("default/twice").is_empty());
+    assert!(history.edges_in_force("default/a:2").is_empty());
+    assert!(!history.edges_in_force("default/twice").is_empty());
     // A command that reads the ledger takes the name for the same node.
     for (name, node) in [
         ("default/a", "default/a:3"),
         ("default/twice", "default/twice"),
         ("default/z", "default/z"),
     ] {
-        assert_eq!(openshell::node(&history, name).unwrap(), node);
+        assert_eq!(openshell::current_node(&history, name).unwrap(), node);
     }
     assert!(
         grants
@@ -398,29 +427,38 @@ fn an_interceptor_that_starts_again_knows_the_names_from_the_ledger() {
 #[test]
 fn a_late_report_does_not_take_a_name_from_a_living_sandbox() {
     let ledger = scratch_ledger("late");
-    let gate = gate(&ledger);
-    let make = |asking: Option<&str>| {
-        gate.decide("CreateSandbox", &create("a", &[DOCS]), asking)
+    let adapter = adapter(&ledger);
+    let make = |caller: Caller| {
+        adapter
+            .decide("CreateSandbox", &create("a", &[DOCS]), caller)
             .unwrap()
     };
     let sync = |id: &str| {
         let whole = update("a", json!({"policy": policy(&[DOCS])}));
-        gate.decide("UpdateConfig", &whole, Some(id)).unwrap()
+        adapter
+            .decide("UpdateConfig", &whole, Caller::Sandbox(id))
+            .unwrap()
     };
-    match make(Some("id-9")) {
+    match make(Caller::Sandbox("id-9")) {
         Ruling::Unresolved(reason) => assert!(reason.contains("may not create"), "{reason}"),
         other => panic!("{other:?}"),
     }
-    assert!(matches!(make(None), Ruling::Approved { revision: 2, .. }));
-    assert!(matches!(make(None), Ruling::Approved { revision: 3, .. }));
+    assert!(matches!(
+        make(Caller::Person),
+        Ruling::Approved { revision: 2, .. }
+    ));
+    assert!(matches!(
+        make(Caller::Person),
+        Ruling::Approved { revision: 3, .. }
+    ));
     for id in ["id-2", "id-1", "id-2", "id-1"] {
-        gate.observe("CreateSandbox", &created("a", id)).unwrap();
+        adapter.observe("CreateSandbox", &created("a", id)).unwrap();
     }
     assert_eq!(sync("id-2"), Ruling::Unaffected);
     assert_eq!(sync("id-1"), Ruling::Unaffected);
     assert!(matches!(sync("id-9"), Ruling::Unresolved(_)));
     // A report without an id names no sandbox.
-    gate.observe("CreateSandbox", &created("a", "")).unwrap();
+    adapter.observe("CreateSandbox", &created("a", "")).unwrap();
     assert!(matches!(sync(""), Ruling::Unresolved(_)));
     // Each was recorded once, however often it was reported.
     assert_eq!(verified(&ledger).0.entries.len(), 5);
@@ -431,21 +469,21 @@ fn a_late_report_does_not_take_a_name_from_a_living_sandbox() {
 #[test]
 fn a_decision_is_for_the_sandbox_a_name_stands_for_when_it_is_recorded() {
     let ledger = scratch_ledger("interleaved");
-    let serving = gate(&ledger);
+    let serving = adapter(&ledger);
     let make = |name: &str| {
-        let made = serving.decide("CreateSandbox", &create(name, &[DOCS]), None);
+        let made = serving.decide("CreateSandbox", &create(name, &[DOCS]), Caller::Person);
         assert!(matches!(made.unwrap(), Ruling::Approved { .. }));
     };
     // The end comes first in a third of the rounds, the creation in another, and in the rest
     // they race.
-    let ending = gate(&ledger);
+    let ending = adapter(&ledger);
     for round in 0..200 {
         let (name, id) = (format!("n{round}"), format!("id-{round}"));
         make(&name);
         serving
             .observe("CreateSandbox", &created(&name, &id))
             .unwrap();
-        let end = || ending.gone(&id).map(drop).unwrap();
+        let end = || ending.sandbox_deleted(&id).map(drop).unwrap();
         match round % 3 {
             0 => (end(), make(&name)),
             1 => (make(&name), end()),
@@ -462,15 +500,15 @@ fn a_decision_is_for_the_sandbox_a_name_stands_for_when_it_is_recorded() {
     let mut after = 0;
     for entry in &history.entries[1..] {
         let basis = entry.basis.as_ref().unwrap();
-        let record = openshell::Record::read(basis).unwrap();
-        let node = match ended.contains(&record.sandbox) {
-            true => format!("{}:2", record.sandbox),
-            false => record.sandbox.clone(),
+        let record = openshell::Basis::read(basis).unwrap();
+        let node = match ended.contains(&record.sandbox_name) {
+            true => format!("{}:2", record.sandbox_name),
+            false => record.sandbox_name.clone(),
         };
         assert_eq!(record.node, node);
-        after += usize::from(node != record.sandbox);
-        if basis["event"] == "deleted" {
-            ended.insert(record.sandbox);
+        after += usize::from(node != record.sandbox_name);
+        if basis["event"] == "sandbox_deleted" {
+            ended.insert(record.sandbox_name);
         }
     }
     assert!((67..=133).contains(&after), "{after} of 200 came after");
@@ -481,11 +519,11 @@ fn a_decision_is_for_the_sandbox_a_name_stands_for_when_it_is_recorded() {
 #[test]
 fn a_change_on_its_way_does_not_reach_the_next_sandbox_of_the_name() {
     let ledger = scratch_ledger("settling");
-    let open = |settles| gate(&ledger).settling_in(settles);
+    let open = |settles| adapter(&ledger).with_time_to_carry_out(settles);
     let serving = open(Duration::from_secs(60));
     let make = |serving: &Adapter, hosts: &[&str]| {
         serving
-            .decide("CreateSandbox", &create("a", hosts), None)
+            .decide("CreateSandbox", &create("a", hosts), Caller::Person)
             .unwrap()
     };
     let rests = |ruling: Ruling| match ruling {
@@ -518,7 +556,9 @@ fn a_change_on_its_way_does_not_reach_the_next_sandbox_of_the_name() {
         .unwrap();
     // The gateway holds a sandbox that asks to its own id, so its changes do not count.
     let same = update("a", json!({"policy": policy(&[CUSTOMERS])}));
-    let own = serving.decide("UpdateConfig", &same, Some("id-2")).unwrap();
+    let own = serving
+        .decide("UpdateConfig", &same, Caller::Sandbox("id-2"))
+        .unwrap();
     assert_eq!(own, Ruling::Unaffected);
     end(&serving, "id-2");
     approved(make(&serving, &[CUSTOMERS]));
@@ -526,7 +566,9 @@ fn a_change_on_its_way_does_not_reach_the_next_sandbox_of_the_name() {
         .observe("CreateSandbox", &created("a", "id-3"))
         .unwrap();
     // A person's change may be on its way though it tells nothing new.
-    let again = serving.decide("UpdateConfig", &same, None).unwrap();
+    let again = serving
+        .decide("UpdateConfig", &same, Caller::Person)
+        .unwrap();
     assert_eq!(again, Ruling::Unaffected);
     end(&serving, "id-3");
     rests(make(&serving, &[DOCS]));

@@ -9,7 +9,7 @@ use std::path::Path;
 use std::time::Duration;
 
 /// An adapter on the ledger at a path, which is started if there is none.
-pub fn gate(ledger: &Path) -> Adapter {
+pub fn adapter(ledger: &Path) -> Adapter {
     with_catalog(ledger, catalog(CATALOG))
 }
 
@@ -19,7 +19,7 @@ pub fn with_catalog(ledger: &Path, catalog: Catalog) -> Adapter {
         true => Adapter::open(kernel(), catalog, path),
         false => Adapter::start(kernel(), catalog, path, Mode::Enforcing),
     };
-    adapter.unwrap().settling_in(Duration::ZERO)
+    adapter.unwrap().with_time_to_carry_out(Duration::ZERO)
 }
 
 pub fn policy(hosts: &[&str]) -> Value {
@@ -59,7 +59,7 @@ pub fn profile(id: &str, hosts: &[&str]) -> Value {
     json!({"id": id, "endpoints": endpoints})
 }
 
-pub fn revision(gate: &Adapter) -> usize {
+pub fn revision(adapter: &Adapter) -> usize {
     let entries = |history: &History| history.entries.len();
-    gate.gate().history(entries).unwrap()
+    adapter.read_history(entries).unwrap()
 }

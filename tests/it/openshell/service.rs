@@ -1,5 +1,6 @@
 //! The installed command as an interceptor, asked over its socket as a gateway would.
 
+use crate::support::command::installed;
 use crate::support::gateway::create;
 use crate::support::served::{Served, structure};
 use crate::support::{COLLECTOR, CUSTOMERS, DOCS, scratch_ledger};
@@ -19,9 +20,14 @@ use std::time::{Duration, Instant};
 /// What `serve --enforce` says when it refuses to start. One that starts instead is
 /// stopped, so that a fault fails the test and does not hang it.
 fn refuses_to_serve(state: &Path, catalog: &str) -> String {
-    let mut child = Command::new("dist/bin/piecemeal")
-        .args(["serve", "--enforce", "--config", catalog, "--state"])
+    refuses_with(state, &["--enforce", "--catalog", catalog])
+}
+
+fn refuses_with(state: &Path, flags: &[&str]) -> String {
+    let mut child = Command::new(installed())
+        .args(["serve", "--state"])
         .arg(state)
+        .args(flags)
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
@@ -132,7 +138,7 @@ fn an_import_is_labelled_and_a_probe_answered() {
         "profiles": [{"profile": {"id": "git", "annotations": {"own": "1"}}}]});
     let refused = served.evaluate("ImportProviderProfiles", "user", import.clone());
     assert!(
-        !refused.allowed && refused.reason.contains("is not labelled"),
+        !refused.allowed && refused.reason.contains("lacks its annotation"),
         "{refused:?}"
     );
     let modified = served.modify("ImportProviderProfiles", import.clone());
@@ -337,6 +343,40 @@ fn what_an_interceptor_keeps_is_its_owners_alone() {
     assert!(message.contains("open to other users"), "{message}");
 }
 
+/// A ledger that was lost, cut to nothing or put back as it was does not pass for the one that
+/// was served.
+#[test]
+fn an_interceptor_notices_that_its_ledger_is_not_the_one_it_kept() {
+    let served = Served::start("kept", &["--enforce"]);
+    let made = |served: &Served, name: &str| {
+        served.evaluate("CreateSandbox", "user", create(name, &[DOCS]))
+    };
+    assert!(made(&served, "a").allowed);
+    let catalog = "examples/release/piecemeal.yaml";
+    let state = served.stop();
+    let ledger = state.join("ledger.sqlite");
+    let older = fs::read(&ledger).unwrap();
+
+    let flags = ["--enforce", "--catalog", catalog, "--expected-head"];
+    let expecting = |head: &str| [&flags[..], &[head]].concat().join(" ");
+    let first = head(&state);
+    let served = Served::resume(state, &expecting(&first).split(' ').collect::<Vec<_>>());
+    assert!(made(&served, "b").allowed);
+    let state = served.stop();
+    let second = head(&state);
+    fs::write(&ledger, older).unwrap();
+    let message = refuses_with(&state, &expecting(&second).split(' ').collect::<Vec<_>>());
+    assert!(message.contains("not the expected one"), "{message}");
+
+    // A ledger that was being created when the process was killed is an empty file.
+    fs::write(&ledger, "").unwrap();
+    let lost = refuses_to_serve(&state, catalog);
+    assert!(lost.contains("there is no history here"), "{lost}");
+    let served = Served::resume(state, &["--create", "--enforce", "--catalog", catalog]);
+    assert!(made(&served, "a").allowed);
+    served.stop();
+}
+
 #[test]
 fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
     let trace = scratch_ledger("trace").with_file_name("trace.jsonl");
@@ -377,14 +417,14 @@ fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
     assert!(lost.contains("there is no history here"), "{lost}");
     fs::rename(state.join("kept"), &ledger).unwrap();
     let again = Command::new("dist/bin/piecemeal")
-        .args(["serve", "--create", "--config", catalog, "--state"])
+        .args(["serve", "--create", "--catalog", catalog, "--state"])
         .arg(&state)
         .output()
         .unwrap();
     assert_eq!(again.status.code(), Some(2));
     // What was recorded while nothing was enforced knows less than the fleet does.
     let message = refuses_to_serve(&state, "examples/release/piecemeal.yaml");
-    assert!(message.contains("started without enforcing"), "{message}");
+    assert!(message.contains("started in advisory mode"), "{message}");
     let traced: Vec<Value> = fs::read_to_string(&trace)
         .unwrap()
         .lines()
@@ -475,7 +515,7 @@ fn a_served_ledger_is_decided_again_under_another_catalog() {
 
     let again = Served::resume(
         state,
-        &["--enforce", "--config", trusting.to_str().unwrap()],
+        &["--enforce", "--catalog", trusting.to_str().unwrap()],
     );
     assert!(agent(&again, &["pypi.org", CUSTOMERS]).allowed);
     // The record of names followed the ledger, so the reader's deletion ends its grants.

@@ -6,8 +6,9 @@
 use crate::support::random::Random;
 use crate::support::{CATALOG, Scratch, catalog, kernel};
 use piecemeal::Decision;
-use piecemeal::admission::Ruling;
-use piecemeal::openshell::{self, Adapter, Mode, Record, request};
+use piecemeal::decider::Ruling;
+use piecemeal::openshell::Caller;
+use piecemeal::openshell::{self, Adapter, Basis, Mode};
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
@@ -239,12 +240,12 @@ fn operation(random: &mut Random, workspace: &str) -> (&'static str, Value) {
 
 /// What the ledger holds for the sandbox a name stands for: its node, the places of every
 /// grant that was let through and the edges in force.
-fn held(gate: &Adapter, sandbox: &str) -> (String, BTreeSet<Place>, BTreeSet<[String; 2]>) {
+fn held(adapter: &Adapter, sandbox: &str) -> (String, BTreeSet<Place>, BTreeSet<[String; 2]>) {
     let read = |history: &piecemeal::ledger::History| {
-        let node = openshell::node(history, sandbox).unwrap();
+        let node = openshell::current_node(history, sandbox).unwrap();
         let entries = history.entries.iter();
         let approved = entries.filter(|entry| matches!(entry.decision, Decision::Approve(_)));
-        let records = approved.filter_map(|entry| entry.basis.as_ref().and_then(Record::read));
+        let records = approved.filter_map(|entry| entry.basis.as_ref().and_then(Basis::read));
         let own = records.filter(|record| record.node == node);
         let mut places = BTreeSet::new();
         for reached in own.flat_map(|record| record.endpoints().to_vec()) {
@@ -255,10 +256,10 @@ fn held(gate: &Adapter, sandbox: &str) -> (String, BTreeSet<Place>, BTreeSet<[St
                     .map(|port| (reached.host.clone(), *port)),
             );
         }
-        let grants = history.grants(&node);
+        let grants = history.edges_in_force(&node);
         (node, places, grants)
     };
-    gate.gate().history(read).unwrap()
+    adapter.read_history(read).unwrap()
 }
 
 /// Plays one gateway. How many sandboxes got a provider and how many were deleted.
@@ -272,9 +273,9 @@ fn play(seed: u64, steps: usize) -> [usize; 2] {
             true => Adapter::open(kernel(), catalog, ledger),
             false => Adapter::start(kernel(), catalog, ledger, Mode::Enforcing),
         };
-        adapter.unwrap().settling_in(Duration::ZERO)
+        adapter.unwrap().with_time_to_carry_out(Duration::ZERO)
     };
-    let mut gate = open();
+    let mut adapter = open();
     let mut gateway = Gateway::default();
     // Some of what there is was there before the interceptor.
     for _ in 0..random.below(4) {
@@ -304,14 +305,14 @@ fn play(seed: u64, steps: usize) -> [usize; 2] {
                         let done = "DELETION_OUTCOME_COMPLETED";
                         let response = json!({"sandboxId": id, "outcome": done});
                         if random.below(3) > 0 {
-                            gate.observe("DeleteSandbox", &response).unwrap();
+                            adapter.observe("DeleteSandbox", &response).unwrap();
                         }
                         sent.push(("DeleteSandbox", response));
                         deleted += 1;
                     }
                 }
             }
-            1 => gate = open(),
+            1 => adapter = open(),
             // The gateway goes on with what was let through before, in any order.
             2..6 if !waiting.is_empty() => {
                 let (method, operation) = waiting.swap_remove(random.below(waiting.len()));
@@ -323,7 +324,7 @@ fn play(seed: u64, steps: usize) -> [usize; 2] {
                     0 => {}
                     1 => sent.push((method, response)),
                     _ => {
-                        gate.observe(method, &response).unwrap();
+                        adapter.observe(method, &response).unwrap();
                         sent.push((method, response));
                     }
                 }
@@ -331,15 +332,15 @@ fn play(seed: u64, steps: usize) -> [usize; 2] {
             // A report comes late, or again.
             6 if !sent.is_empty() => {
                 let (method, response) = &sent[random.below(sent.len())];
-                gate.observe(method, response).unwrap();
+                adapter.observe(method, response).unwrap();
             }
             _ => {
                 let (method, mut operation) = operation(&mut random, workspace);
-                let labels = request::labels(&operation).unwrap_or_default();
+                let labels = openshell::import_annotations(&operation).unwrap_or_default();
                 for (index, annotations) in labels.into_iter().enumerate() {
                     operation["profiles"][index]["profile"]["annotations"] = annotations;
                 }
-                let ruling = gate.decide(method, &operation, None).unwrap();
+                let ruling = adapter.decide(method, &operation, Caller::Person).unwrap();
                 if matches!(ruling, Ruling::Approved { .. } | Ruling::Unaffected) {
                     waiting.push((method, operation));
                 }
@@ -347,7 +348,7 @@ fn play(seed: u64, steps: usize) -> [usize; 2] {
         }
         for (workspace, sandbox) in gateway.sandboxes.keys() {
             let reached = gateway.reach(workspace, sandbox);
-            let (node, places, grants) = held(&gate, &format!("{workspace}/{sandbox}"));
+            let (node, places, grants) = held(&adapter, &format!("{workspace}/{sandbox}"));
             let context = format!("seed {seed}, step {step}: {node} reaches {reached:?}");
             assert!(reached.is_subset(&places), "{context}, not {places:?}");
             let edges = reached.iter().flat_map(|place| expected(&node, place));
@@ -356,7 +357,7 @@ fn play(seed: u64, steps: usize) -> [usize; 2] {
             }
         }
     }
-    drop(gate);
+    drop(adapter);
     [given, deleted]
 }
 

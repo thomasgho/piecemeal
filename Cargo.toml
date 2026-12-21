@@ -13,7 +13,7 @@ unsafe_code = "forbid"
 # into grants. The core builds without any adapter, which make check verifies.
 [features]
 default = ["openshell"]
-openshell = ["dep:prost", "dep:prost-types", "dep:tokio", "dep:tonic", "dep:tonic-prost"]
+openshell = ["dep:clap", "dep:prost", "dep:prost-types", "dep:tokio", "dep:tonic", "dep:tonic-prost"]
 
 [[bin]]
 name = "piecemeal"
@@ -21,6 +21,7 @@ path = "src/main.rs"
 required-features = ["openshell"]
 
 [dependencies]
+clap = { version = "4", default-features = false, features = ["std", "help", "usage", "error-context", "suggestions", "derive"], optional = true }
 prost = { version = "0.14", optional = true }
 prost-types = { version = "0.14", optional = true }
 rusqlite = { version = "0.40", features = ["bundled"] }

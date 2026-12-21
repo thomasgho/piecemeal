@@ -65,7 +65,7 @@ fn a_ledger_that_was_altered_is_refused() {
     }
     let out = scratch.file("out.pma");
     let export = on_ledger(
-        &["audit", "export", "--out", out.to_str().unwrap()],
+        &["audit", "save", "--out", out.to_str().unwrap()],
         &ledger,
         "",
     );
@@ -220,7 +220,7 @@ fn a_recorded_name_that_would_be_read_as_something_else_is_refused() {
         fs::write(&file, bundle.to_string()).unwrap();
         let args = [
             "audit",
-            "replay",
+            "verify",
             file.to_str().unwrap(),
             "--expected-head",
             &head,

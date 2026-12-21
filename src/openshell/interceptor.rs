@@ -1,35 +1,62 @@
-//! The service an OpenShell gateway asks before it commits an operation.
+//! Answers what an OpenShell gateway asks its interceptor about an operation.
+//!
+//! The gateway asks in up to three phases: `modify_operation`, in which the interceptor may
+//! change the operation, `validate`, in which it may refuse it, and `post_commit`, in which
+//! it is told the response after the operation was carried out.
 
 use super::wire::{
     DescribeRequest, InterceptorBinding, InterceptorEvaluation, InterceptorManifest,
     InterceptorResult, InterceptorSelector, JsonPatch, MODIFY, POST_COMMIT, PeerMetadata, Phase,
-    ProtocolVersion, SERVICE, VALIDATE, json, value,
+    ProtocolVersion, VALIDATE, json, value,
 };
-use super::{Adapter, Mode};
-use super::{prune, request, routes};
-use crate::admission::Ruling;
+use super::{Adapter, Caller, Mode, Snapshot, operations, prune, requests};
 use crate::catalog::PUBLIC;
+use crate::decider::{Ruling, UNSAFE_FLOW};
 use crate::error;
+use serde_json::Value;
 use std::collections::BTreeMap;
-use std::fs::{self, File};
+use std::fs::File;
 use std::io::Write;
-use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
-use std::pin::Pin;
-use std::sync::{Arc, Mutex, PoisonError};
-use tokio::net::{UnixListener, UnixStream as Connection};
-use tokio::signal::unix::{SignalKind, signal};
-use tonic::codegen::tokio_stream::Stream;
-use tonic::codegen::{Body, BoxFuture, Context, Poll, StdError, http};
-use tonic::server::{NamedService, UnaryService};
+use std::sync::{Mutex, PoisonError};
 
-/// The service whose operations are decided.
-const DECIDED: &str = "openshell.v1.OpenShell";
+/// The only gRPC service with operations this version decides.
+const OPENSHELL_SERVICE: &str = "openshell.v1.OpenShell";
 const CONTRACT: &str = "openshell.gateway-interceptor.contract";
-/// How many profiles one import may bring: each is labelled by a patch.
-const MAX_PATCHES: usize = 256;
-const UNSAFE_FLOW: &str = "PM001";
+/// The code of a refusal because the operation cannot be decided.
 const UNRESOLVED: &str = "PM002";
+
+/// What was done with an evaluation, as the log, the trace and the gateway's log name it.
+#[derive(Clone, Copy)]
+enum Outcome {
+    Approve,
+    Reject,
+    Unresolved,
+    /// Nothing the ledger does not hold already.
+    Unaffected,
+    /// A report of the gateway was read.
+    Observed,
+    /// The profiles of an import were annotated.
+    Annotated,
+    /// A probe of `piecemeal prune` was answered.
+    Probed,
+    /// The gateway asked about something the manifest does not ask for.
+    NotAsked,
+}
+
+impl Outcome {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Approve => "approve",
+            Self::Reject => "reject",
+            Self::Unresolved => "unresolved",
+            Self::Unaffected => "unaffected",
+            Self::Observed => "observed",
+            Self::Annotated => "annotated",
+            Self::Probed => "probed",
+            Self::NotAsked => "not-asked",
+        }
+    }
+}
 
 pub struct Interceptor {
     adapter: Adapter,
@@ -37,7 +64,8 @@ pub struct Interceptor {
 }
 
 impl Interceptor {
-    /// With a trace, every evaluation and its answer is appended to it as a line of JSON.
+    /// If there is a trace file, every evaluation and its answer is added to it as a line of
+    /// JSON.
     pub fn new(adapter: Adapter, trace: Option<File>) -> Self {
         Self {
             adapter,
@@ -45,63 +73,12 @@ impl Interceptor {
         }
     }
 
-    /// Notes what was asked and answered: a line for the operator, and the whole of it in
-    /// the trace, where an operation that was not understood can be read.
-    fn note(&self, evaluation: &InterceptorEvaluation, result: &error::Result<InterceptorResult>) {
-        let (decision, detail) = match result {
-            Ok(answer) => {
-                let noted = &answer.log_annotations;
-                let reason = noted.get("piecemeal.reason").cloned().unwrap_or_default();
-                (noted["piecemeal.decision"].clone(), reason)
-            }
-            Err(error) => ("failed".to_string(), error.to_string()),
-        };
-        eprintln!("piecemeal: {} {decision} {detail}", evaluation.method);
-        let Some(trace) = &self.trace else { return };
-        let (phase, operation) = match &evaluation.phase {
-            Some(Phase::Validate(asked)) => ("validate", asked.proposed_operation.as_ref()),
-            Some(Phase::ModifyOperation(asked)) => {
-                ("modify_operation", asked.proposed_operation.as_ref())
-            }
-            Some(Phase::PostCommit(seen)) => ("post_commit", seen.committed_response.as_ref()),
-            None => ("", None),
-        };
-        let line = serde_json::json!({
-            "service": evaluation.service,
-            "method": evaluation.method,
-            "principal": evaluation.principal,
-            "phase": phase,
-            "operation": operation.map(json),
-            "decision": decision,
-            "detail": detail,
-            "allowed": result.as_ref().map(|answer| answer.allowed).ok(),
-        });
-        let mut trace = trace.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Err(error) = writeln!(trace, "{line}") {
-            eprintln!("piecemeal: cannot write the trace: {error}");
-        }
+    pub fn snapshot(&self) -> error::Result<Snapshot> {
+        self.adapter.snapshot()
     }
 
-    /// A route as the caller of an operation on one sandbox may see it. The sandboxes of
-    /// other workspaces are not the caller's to know of. The ledger names them, under the
-    /// revision the caller is given.
-    fn shown(&self, asked: &str, route: &[String]) -> Vec<String> {
-        let catalog = self.adapter.gate().catalog();
-        let mut listed = [catalog.sources(), catalog.nodes(), catalog.sinks()].concat();
-        listed.push(PUBLIC.to_string());
-        let workspace = asked
-            .split_once('/')
-            .map_or(asked, |(workspace, _)| workspace);
-        let own = format!("{workspace}/");
-        let shown = |node: &String| match listed.contains(node) || node.starts_with(&own) {
-            true => node.clone(),
-            false => "a sandbox of another workspace".to_string(),
-        };
-        route.iter().map(shown).collect()
-    }
-
-    /// The manifest, for a gateway this interceptor can serve: one that speaks the first
-    /// version of the contract and needs nothing of it that is not offered.
+    /// The manifest, if the gateway speaks version 1 of the contract and requires nothing that
+    /// is not offered.
     pub fn describe(
         &self,
         request: &DescribeRequest,
@@ -109,15 +86,13 @@ impl Interceptor {
         let Some(gateway) = &request.gateway else {
             return Ok(self.manifest());
         };
-        let major = gateway
-            .protocol_version
-            .as_ref()
-            .map_or(1, |version| version.major);
-        let unmet = (gateway.required_capabilities.iter()).find(|needed| *needed != CONTRACT);
-        match (major, unmet) {
+        let version = gateway.protocol_version.as_ref();
+        let major = version.map_or(1, |version| version.major);
+        let mut required = gateway.required_capabilities.iter();
+        match (major, required.find(|required| *required != CONTRACT)) {
             (1, None) => Ok(self.manifest()),
-            (1, Some(needed)) => Err(tonic::Status::failed_precondition(format!(
-                "the gateway requires {needed}, which this interceptor does not offer"
+            (1, Some(missing)) => Err(tonic::Status::failed_precondition(format!(
+                "the gateway requires {missing}, which this interceptor does not offer"
             ))),
             _ => Err(tonic::Status::failed_precondition(format!(
                 "the gateway speaks version {major} of the contract and this interceptor version 1"
@@ -125,39 +100,49 @@ impl Interceptor {
         }
     }
 
-    pub fn manifest(&self) -> InterceptorManifest {
-        let failure_policy = self.adapter.mode().failure_policy().to_string();
-        // The gateway takes one binding for each operation. Its own configuration says
-        // which of the phases named here each of its two registrations uses.
-        let bound: Vec<&str> = routes::bound().collect();
-        let mut named = bound.clone();
-        for route in routes::OBSERVED {
-            if !named.contains(&route) {
-                named.push(route);
-            }
-        }
-        let binding = |route: &&str| {
-            let labelled = (*route == routes::LABELLED).then_some(MODIFY);
-            let asked = bound.contains(route).then_some(VALIDATE);
-            let told = routes::OBSERVED.contains(route).then_some(POST_COMMIT);
+    /// Which operations to ask about, and in which phases.
+    fn manifest(&self) -> InterceptorManifest {
+        let asked_about: Vec<&str> = operations::asked_about().collect();
+        let only_reported = operations::REPORTED
+            .iter()
+            .filter(|operation| !asked_about.contains(operation));
+        // The gateway takes one binding for an operation, with all of its phases. Its own
+        // configuration says which of them each of the two registrations uses.
+        let binding = |operation: &&str| {
+            let is_asked_about = asked_about.contains(operation);
+            let modify = (*operation == operations::IMPORT_PROFILES).then_some(MODIFY);
+            let validate = is_asked_about.then_some(VALIDATE);
+            let post_commit = operations::REPORTED
+                .contains(operation)
+                .then_some(POST_COMMIT);
             InterceptorBinding {
-                id: route.rsplit('/').next().unwrap_or(route).to_string(),
+                id: operation
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(operation)
+                    .to_string(),
                 selector: Some(InterceptorSelector {
-                    rpc: route.to_string(),
+                    rpc: operation.to_string(),
                 }),
-                phases: labelled.into_iter().chain(asked).chain(told).collect(),
-                // An observation alone cannot refuse what is already committed.
-                failure_policy: match asked {
-                    Some(_) => failure_policy.clone(),
-                    None => "fail_open".into(),
+                phases: [modify, validate, post_commit]
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+                failure_policy: match is_asked_about {
+                    true => self.adapter.mode().failure_policy().into(),
+                    // A report comes too late to refuse anything.
+                    false => "fail_open".into(),
                 },
             }
         };
-        let bindings = named.iter().map(binding).collect();
         InterceptorManifest {
             name: "piecemeal".into(),
-            bindings,
-            failure_policy: failure_policy.clone(),
+            bindings: asked_about
+                .iter()
+                .chain(only_reported)
+                .map(binding)
+                .collect(),
+            failure_policy: self.adapter.mode().failure_policy().into(),
             extension: Some(PeerMetadata {
                 protocol_version: Some(ProtocolVersion { major: 1, minor: 0 }),
                 implementation_name: "piecemeal".into(),
@@ -168,365 +153,262 @@ impl Interceptor {
         }
     }
 
-    /// Answers one evaluation. An error means no decision could be made, which the gateway
-    /// treats by its failure policy.
+    /// Answers one evaluation, and logs it. An error means that no decision could be made. The
+    /// gateway then goes by the failure policy.
     pub fn evaluate(&self, evaluation: &InterceptorEvaluation) -> error::Result<InterceptorResult> {
+        let (phase, body) = match &evaluation.phase {
+            Some(Phase::ModifyOperation(phase)) => {
+                ("modify_operation", phase.proposed_operation.as_ref())
+            }
+            Some(Phase::Validate(phase)) => ("validate", phase.proposed_operation.as_ref()),
+            Some(Phase::PostCommit(phase)) => ("post_commit", phase.committed_response.as_ref()),
+            None => ("", None),
+        };
+        let body = body.map_or_else(|| serde_json::json!({}), json);
+        let result = self.answer(evaluation, &body);
+        self.log(evaluation, phase, &body, &result);
+        result
+    }
+
+    fn answer(
+        &self,
+        evaluation: &InterceptorEvaluation,
+        body: &Value,
+    ) -> error::Result<InterceptorResult> {
         let (service, method) = (evaluation.service.as_str(), evaluation.method.as_str());
-        if let Some(answer) = self.probed(evaluation)? {
-            return Ok(answer);
+        let is_import = format!("{service}/{method}") == operations::IMPORT_PROFILES;
+        match &evaluation.phase {
+            Some(Phase::ModifyOperation(_) | Phase::Validate(_)) if is_import => {
+                if let Some(revision) = prune::probed_revision(body) {
+                    return self.answer_probe(revision);
+                }
+            }
+            _ => {}
         }
-        let asked = match &evaluation.phase {
-            Some(Phase::Validate(asked)) => asked,
-            Some(Phase::PostCommit(seen)) if service == DECIDED => {
-                let response = seen.committed_response.clone().unwrap_or_default();
-                let revision = self.adapter.observe(method, &json(&response))?;
-                return Ok(self.answer("observed", revision, None));
+        match &evaluation.phase {
+            Some(Phase::Validate(_)) => self.decide(service, method, body, &evaluation.principal),
+            Some(Phase::ModifyOperation(_)) if is_import => Ok(self.annotate_import(body)),
+            Some(Phase::PostCommit(_)) if service == OPENSHELL_SERVICE => {
+                let revision = self.adapter.observe(method, body)?;
+                Ok(self.allow(Outcome::Observed, revision))
             }
-            // A report of something else changes nothing here.
-            Some(Phase::PostCommit(_)) => return Ok(self.answer("not-asked", None, None)),
-            Some(Phase::ModifyOperation(asked))
-                if routes::LABELLED == format!("{service}/{method}") =>
-            {
-                let operation = asked.proposed_operation.clone().unwrap_or_default();
-                return Ok(self.labelled(&json(&operation)));
-            }
-            // No other phase is bound. A gateway that asks in one all the same is not
-            // answered while enforcing, so that its failure policy applies.
-            _ if self.adapter.mode() == Mode::Enforcing => {
-                return error::invalid("this phase of the operation is not answered");
-            }
-            _ => return Ok(self.answer("not-asked", None, None)),
+            Some(Phase::PostCommit(_)) => Ok(self.allow(Outcome::NotAsked, None)),
+            _ if self.adapter.mode() == Mode::Advisory => Ok(self.allow(Outcome::NotAsked, None)),
+            // An error, so that a gateway that expects a decision here does not go on.
+            _ => error::invalid("this interceptor does not answer in this phase"),
+        }
+    }
+
+    fn decide(
+        &self,
+        service: &str,
+        method: &str,
+        operation: &Value,
+        principal: &BTreeMap<String, String>,
+    ) -> error::Result<InterceptorResult> {
+        let field = |name: &str| principal.get(name).map_or("", String::as_str);
+        let caller = match field("kind") {
+            "user" | "operator" => Caller::Person,
+            _ => Caller::Sandbox(field("sandbox_id")),
         };
-        // A sandbox that asks is known by the id the gateway gave it. Whoever is not known to
-        // be a person, such as a supervisor, is taken for a sandbox, without an id for none.
-        let principal = &evaluation.principal;
-        let kind = principal.get("kind").map_or("", String::as_str);
-        let by_sandbox = !["user", "operator"].contains(&kind);
-        let id = principal.get("sandbox_id").map_or("", String::as_str);
-        let asking = by_sandbox.then_some(id);
-        let ruling = match routes::unresolved(service, method) {
-            Some(reason) => Ruling::Unresolved(reason.to_string()),
-            None if service == DECIDED => {
-                let operation = asked.proposed_operation.clone().unwrap_or_default();
-                self.adapter.decide(method, &json(&operation), asking)?
-            }
-            None => Ruling::Unresolved(format!("{service} is not a service this version decides")),
+        let ruling = if let Some(reason) = operations::never_approved(service, method) {
+            Ruling::Unresolved(reason.to_string())
+        } else if service == OPENSHELL_SERVICE {
+            self.adapter.decide(method, operation, caller)?
+        } else {
+            Ruling::Unresolved(format!("{service} is not a service this version decides"))
         };
-        // A sandbox asking about itself learns that it was refused, not what else exists.
-        let detailed = !by_sandbox;
         Ok(match ruling {
-            Ruling::Unaffected => self.answer("unaffected", None, None),
-            Ruling::Approved { revision, .. } => self.answer("approve", Some(revision), None),
+            Ruling::Unaffected => self.allow(Outcome::Unaffected, None),
+            Ruling::Approved { revision, .. } => self.allow(Outcome::Approve, Some(revision)),
             Ruling::Rejected { revision, route } => {
-                let reason = match (detailed, route.as_slice()) {
-                    (true, [source, .., last, sink]) => {
-                        // Where the sandbox asked about is the one that reaches public,
-                        // the caller is told which of its destinations nobody listed.
-                        let operation = asked.proposed_operation.clone().unwrap_or_default();
-                        let (asked, hosts) = (self.adapter)
-                            .unlisted(method, &json(&operation))
-                            .unwrap_or_default();
-                        let public = match sink == PUBLIC && asked == *last {
-                            true => format!(". {PUBLIC} here is {}", hosts.join(", ")),
-                            false => String::new(),
-                        };
-                        let route = self.shown(&asked, &route).join(" → ");
-                        format!(
-                            "{UNSAFE_FLOW}: this would let {source} reach {sink}: {route}{public}"
-                        )
-                    }
-                    _ => format!("{UNSAFE_FLOW}: refused by the fleet's information-flow rules"),
+                let explanation = match caller {
+                    Caller::Person => self.explain_route(method, operation, &route),
+                    // A sandbox is not told what else there is.
+                    Caller::Sandbox(_) => "refused by the fleet's information-flow rules".into(),
                 };
-                self.answer(
-                    "reject",
-                    Some(revision),
-                    Some(("PERMISSION_DENIED", reason)),
-                )
+                let reason = format!("{UNSAFE_FLOW}: {explanation}");
+                self.refuse(Outcome::Reject, Some(revision), "PERMISSION_DENIED", reason)
             }
             Ruling::Unresolved(reason) => {
-                let reason = match detailed {
-                    true => format!("{UNRESOLVED}: {reason}"),
-                    false => format!("{UNRESOLVED}: the change cannot be classified"),
+                let explanation = match caller {
+                    Caller::Person => reason,
+                    Caller::Sandbox(_) => "the change cannot be classified".into(),
                 };
-                self.answer("unresolved", None, Some(("FAILED_PRECONDITION", reason)))
+                let reason = format!("{UNRESOLVED}: {explanation}");
+                self.refuse(Outcome::Unresolved, None, "FAILED_PRECONDITION", reason)
             }
         })
     }
 
-    /// Answers a probe, which asks whether this interceptor is the one of a ledger. It is
-    /// refused in either mode, as the gateway itself would refuse it.
-    fn probed(
-        &self,
-        evaluation: &InterceptorEvaluation,
-    ) -> error::Result<Option<InterceptorResult>> {
-        let operation = match &evaluation.phase {
-            Some(Phase::ModifyOperation(asked)) => &asked.proposed_operation,
-            Some(Phase::Validate(asked)) => &asked.proposed_operation,
-            _ => return Ok(None),
+    /// Why an operation is rejected, for the person who asked for it.
+    fn explain_route(&self, method: &str, operation: &Value, route: &[String]) -> String {
+        let [source, .., last, sink] = route else {
+            return "refused by the fleet's information-flow rules".into();
         };
-        let route = format!("{}/{}", evaluation.service, evaluation.method);
-        let operation = operation.as_ref().filter(|_| route == routes::LABELLED);
-        let Some(revision) = operation.and_then(|operation| prune::probed(&json(operation))) else {
-            return Ok(None);
+        let found = self.adapter.unlisted_destinations(method, operation);
+        let (node, unlisted) = found.unwrap_or_default();
+        // If the sandbox itself reaches `public`, say by which of its destinations.
+        let public = match sink == PUBLIC && node == *last {
+            true => format!(". {PUBLIC} here is {}", unlisted.join(", ")),
+            false => String::new(),
         };
-        let head = self.adapter.head_at(revision)?;
-        let head = head.unwrap_or_else(|| "of another ledger".to_string());
-        Ok(Some(InterceptorResult {
-            allowed: false,
-            reason: prune::answer(revision, &head),
-            status_code: "ABORTED".into(),
-            ..self.answer("probed", None, None)
-        }))
+        let route = self.redact_route(&node, route).join(" → ");
+        format!("this would let {source} reach {sink}: {route}{public}")
     }
 
-    /// Has an import name the profiles it is of. The gateway reports it back.
-    fn labelled(&self, operation: &serde_json::Value) -> InterceptorResult {
-        let labels = request::labels(operation).unwrap_or_default();
-        let patch = |(index, annotations): (usize, serde_json::Value)| JsonPatch {
+    /// The route without the names of sandboxes in other workspaces than that of `node`, which
+    /// the caller may not know about. The ledger has them, at the revision the caller is told.
+    fn redact_route(&self, node: &str, route: &[String]) -> Vec<String> {
+        let catalog = self.adapter.catalog();
+        let listed = [catalog.sources(), catalog.nodes(), catalog.sinks()].concat();
+        let workspace = node
+            .split_once('/')
+            .map_or(node, |(workspace, _)| workspace);
+        let prefix = format!("{workspace}/");
+        let redact = |node: &String| {
+            let may_be_named = listed.contains(node) || node == PUBLIC || node.starts_with(&prefix);
+            match may_be_named {
+                true => node.clone(),
+                false => "a sandbox of another workspace".to_string(),
+            }
+        };
+        route.iter().map(redact).collect()
+    }
+
+    /// Refused in either mode. The gateway would refuse a probe itself, since the profile's id
+    /// is not valid.
+    fn answer_probe(&self, revision: usize) -> error::Result<InterceptorResult> {
+        let head = self.adapter.head_at(revision)?;
+        let head = head.unwrap_or_else(|| "of another ledger".to_string());
+        Ok(InterceptorResult {
+            allowed: false,
+            reason: prune::probe_reply(revision, &head),
+            status_code: "ABORTED".into(),
+            ..self.allow(Outcome::Probed, None)
+        })
+    }
+
+    fn annotate_import(&self, operation: &Value) -> InterceptorResult {
+        let annotations = requests::import_annotations(operation).unwrap_or_default();
+        let patch = |(index, annotations): (usize, Value)| JsonPatch {
             op: "add".into(),
             path: format!("/profiles/{index}/profile/annotations"),
             value: Some(value(&annotations)),
         };
         InterceptorResult {
-            patches: labels.into_iter().enumerate().map(patch).collect(),
-            ..self.answer("labelled", None, None)
+            patches: annotations.into_iter().enumerate().map(patch).collect(),
+            ..self.allow(Outcome::Annotated, None)
         }
     }
 
-    fn answer(
-        &self,
-        decision: &str,
-        revision: Option<usize>,
-        refusal: Option<(&str, String)>,
-    ) -> InterceptorResult {
+    fn allow(&self, outcome: Outcome, revision: Option<usize>) -> InterceptorResult {
+        let mode = self.adapter.mode().name();
         let mut log_annotations = BTreeMap::from([
-            ("piecemeal.decision".to_string(), decision.to_string()),
-            (
-                "piecemeal.mode".to_string(),
-                self.adapter.mode().name().to_string(),
-            ),
+            ("piecemeal.decision".to_string(), outcome.name().to_string()),
+            ("piecemeal.mode".to_string(), mode.to_string()),
         ]);
         if let Some(revision) = revision {
             log_annotations.insert("piecemeal.revision".into(), revision.to_string());
         }
-        let (status_code, reason) = refusal.unwrap_or_default();
-        let allowed = reason.is_empty() || self.adapter.mode() == Mode::Advisory;
-        if !reason.is_empty() {
-            log_annotations.insert("piecemeal.reason".into(), reason.clone());
-        }
         InterceptorResult {
-            allowed,
-            // The gateway shows these to the caller only with a denial.
-            reason: if allowed { String::new() } else { reason },
-            status_code: if allowed {
-                String::new()
-            } else {
-                status_code.to_string()
-            },
+            allowed: true,
+            reason: String::new(),
+            status_code: String::new(),
             patches: Vec::new(),
             log_annotations,
         }
     }
-}
 
-struct Describe(Arc<Interceptor>);
-
-impl UnaryService<DescribeRequest> for Describe {
-    type Response = InterceptorManifest;
-    type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
-
-    fn call(&mut self, request: tonic::Request<DescribeRequest>) -> Self::Future {
-        let described = self.0.describe(request.get_ref());
-        Box::pin(async move { described.map(tonic::Response::new) })
-    }
-}
-
-struct Evaluate(Arc<Interceptor>);
-
-impl UnaryService<InterceptorEvaluation> for Evaluate {
-    type Response = InterceptorResult;
-    type Future = BoxFuture<tonic::Response<Self::Response>, tonic::Status>;
-
-    fn call(&mut self, request: tonic::Request<InterceptorEvaluation>) -> Self::Future {
-        let interceptor = Arc::clone(&self.0);
-        Box::pin(async move {
-            // A decision runs the kernel and writes the ledger, neither of which may hold
-            // up the other connections.
-            let deciding = tokio::task::spawn_blocking(move || {
-                let evaluation = request.into_inner();
-                let result = interceptor.evaluate(&evaluation);
-                interceptor.note(&evaluation, &result);
-                result
-            });
-            match deciding.await {
-                Ok(Ok(answer)) => Ok(tonic::Response::new(answer)),
-                Ok(Err(error)) => Err(status(&error)),
-                Err(_) => Err(tonic::Status::internal("the decision was abandoned")),
-            }
-        })
-    }
-}
-
-/// What the gateway is told when no decision could be made, by what went wrong.
-fn status(error: &error::Error) -> tonic::Status {
-    match error.kind() {
-        error::Kind::Invalid => tonic::Status::invalid_argument(error.to_string()),
-        error::Kind::Unresolved => tonic::Status::failed_precondition(error.to_string()),
-        error::Kind::Ledger => tonic::Status::data_loss(error.to_string()),
-        error::Kind::Kernel => tonic::Status::unavailable(error.to_string()),
-    }
-}
-
-/// Routes the two calls of the interceptor contract, as generated code for it would.
-#[derive(Clone)]
-struct Service(Arc<Interceptor>);
-
-impl NamedService for Service {
-    const NAME: &'static str = SERVICE;
-}
-
-impl<B> tonic::codegen::Service<http::Request<B>> for Service
-where
-    B: Body + Send + 'static,
-    B::Error: Into<StdError> + Send + 'static,
-{
-    type Response = http::Response<tonic::body::Body>;
-    type Error = std::convert::Infallible;
-    type Future = BoxFuture<Self::Response, Self::Error>;
-
-    fn poll_ready(&mut self, _context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        Poll::Ready(Ok(()))
+    /// Refuses an operation. In advisory mode it is allowed, and only the logs say why it
+    /// would have been refused.
+    fn refuse(
+        &self,
+        outcome: Outcome,
+        revision: Option<usize>,
+        status_code: &str,
+        reason: String,
+    ) -> InterceptorResult {
+        let mut result = self.allow(outcome, revision);
+        result
+            .log_annotations
+            .insert("piecemeal.reason".into(), reason.clone());
+        if self.adapter.mode() == Mode::Enforcing {
+            result.allowed = false;
+            result.status_code = status_code.to_string();
+            result.reason = reason;
+        }
+        result
     }
 
-    fn call(&mut self, request: http::Request<B>) -> Self::Future {
-        let interceptor = Arc::clone(&self.0);
-        let call = request.uri().path().strip_prefix('/').and_then(|path| {
-            let (service, method) = path.split_once('/')?;
-            (service == SERVICE).then(|| method.to_string())
-        });
-        Box::pin(async move {
-            Ok(match call.as_deref() {
-                Some("Describe") => {
-                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
-                    grpc.unary(Describe(interceptor), request).await
-                }
-                Some("Evaluate") => {
-                    let mut grpc = tonic::server::Grpc::new(tonic_prost::ProstCodec::default());
-                    grpc.unary(Evaluate(interceptor), request).await
-                }
-                _ => {
-                    let mut response = http::Response::new(tonic::body::Body::default());
-                    let headers = response.headers_mut();
-                    let unimplemented = tonic::Code::Unimplemented as i32;
-                    headers.insert(tonic::Status::GRPC_STATUS, unimplemented.into());
-                    headers.insert(
-                        http::header::CONTENT_TYPE,
-                        tonic::metadata::GRPC_CONTENT_TYPE,
-                    );
-                    response
-                }
-            })
-        })
-    }
-}
-
-/// What an operator adds to the gateway's configuration: one registration to be asked
-/// before an operation is committed, and one to be told once it is. The gateway takes one
-/// failure policy for each, and being told cannot be allowed to fail an operation.
-pub fn registration(socket: &Path, mode: Mode) -> String {
-    let service = |name: &str, failure_policy: &str| {
-        format!(
-            "[[openshell.gateway.interceptors]]\n\
-             name = \"{name}\"\n\
-             grpc_endpoint = \"unix://{}\"\n\
-             failure_policy = \"{failure_policy}\"\n\
-             binding_policy = \"allowlist\"\n\
-             max_patches = {MAX_PATCHES}\n\
-             timeout = \"2s\"\n",
-            socket.display()
-        )
-    };
-    let binding = |route: &str, phases: &str| {
-        format!(
-            "\n[[openshell.gateway.interceptors.bindings]]\n\
-             rpc = \"{route}\"\n\
-             phases = [{phases}]\n"
-        )
-    };
-    let asked: String = routes::bound()
-        .map(|route| match route == routes::LABELLED {
-            true => binding(route, "\"modify_operation\", \"validate\""),
-            false => binding(route, "\"validate\""),
-        })
-        .collect();
-    let told: String = routes::OBSERVED
-        .map(|route| binding(route, "\"post_commit\""))
-        .concat();
-    let asking = service("piecemeal", mode.failure_policy());
-    let observing = service("piecemeal-observer", "fail_open");
-    format!("{asking}{asked}\n{observing}{told}")
-}
-
-/// The connections a Unix socket accepts.
-struct Incoming(UnixListener);
-
-impl Stream for Incoming {
-    type Item = std::io::Result<Connection>;
-
-    fn poll_next(self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Option<Self::Item>> {
-        let accepted = self.0.poll_accept(context);
-        accepted.map(|result| Some(result.map(|(connection, _)| connection)))
-    }
-}
-
-/// Serves the interceptor on a Unix socket until the process is told to stop. `ready` runs
-/// once the socket accepts connections.
-pub fn serve(interceptor: Interceptor, socket: &Path, ready: impl FnOnce()) -> error::Result<()> {
-    let named =
-        |error: std::io::Error| error::Error::ledger(format!("{}: {error}", socket.display()));
-    // Whoever serves a state holds it alone, so a socket file here is left over from a run
-    // that was killed.
-    match fs::remove_file(socket) {
-        Err(error) if error.kind() != std::io::ErrorKind::NotFound => return Err(named(error)),
-        _ => {}
-    }
-    let runtime = tokio::runtime::Builder::new_multi_thread()
-        .enable_all()
-        .build()
-        .map_err(error::Error::ledger)?;
-    let served = runtime.block_on(async {
-        let listener = UnixListener::bind(socket).map_err(named)?;
-        // Whoever can reach the socket can ask for decisions and so write to the ledger.
-        fs::set_permissions(socket, fs::Permissions::from_mode(0o600)).map_err(named)?;
-        let mut interrupt = signal(SignalKind::interrupt()).map_err(named)?;
-        let mut terminate = signal(SignalKind::terminate()).map_err(named)?;
-        let stop = async move {
-            tokio::select! {
-                _ = interrupt.recv() => {}
-                _ = terminate.recv() => {}
-            }
+    /// Prints a line for the operator and adds the whole evaluation to the trace.
+    fn log(
+        &self,
+        evaluation: &InterceptorEvaluation,
+        phase: &str,
+        body: &Value,
+        result: &error::Result<InterceptorResult>,
+    ) {
+        let noted = result.as_ref().map(|result| &result.log_annotations);
+        let annotation = |name: &str| {
+            let found = noted.as_ref().ok().and_then(|noted| noted.get(name));
+            found.map_or("", String::as_str)
         };
-        ready();
-        tonic::transport::Server::builder()
-            .add_service(Service(Arc::new(interceptor)))
-            .serve_with_incoming_shutdown(Incoming(listener), stop)
-            .await
-            .map_err(error::Error::ledger)
-    });
-    let _ = fs::remove_file(socket);
-    served
+        let error = result.as_ref().err().map(ToString::to_string);
+        let decision = match error {
+            Some(_) => "failed",
+            None => annotation("piecemeal.decision"),
+        };
+        let reason = error.as_deref().unwrap_or(annotation("piecemeal.reason"));
+        let revision = match annotation("piecemeal.revision") {
+            "" => String::new(),
+            revision => format!("revision {revision}"),
+        };
+        let parts = [
+            "piecemeal:",
+            &evaluation.method,
+            decision,
+            &subject(body),
+            &revision,
+            reason,
+        ];
+        let parts: Vec<&str> = parts.into_iter().filter(|part| !part.is_empty()).collect();
+        eprintln!("{}", parts.join(" "));
+
+        let Some(trace) = &self.trace else { return };
+        let line = serde_json::json!({
+            "service": evaluation.service,
+            "method": evaluation.method,
+            "principal": evaluation.principal,
+            "phase": phase,
+            "operation": body,
+            "decision": decision,
+            "detail": reason,
+            "allowed": result.as_ref().map(|result| result.allowed).ok(),
+        });
+        let mut trace = trace.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Err(error) = writeln!(trace, "{line}") {
+            eprintln!("piecemeal: cannot write the trace: {error}");
+        }
+    }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Mode, registration};
-    use std::path::Path;
-
-    /// The example an operator can copy is what `serve` prints.
-    #[test]
-    fn the_example_registration_is_the_one_printed() {
-        let example = include_str!("../../integrations/openshell/v0.1.12/gateway.toml");
-        let socket = Path::new("/var/lib/piecemeal/interceptor.sock");
-        assert_eq!(registration(socket, Mode::Enforcing), example);
-    }
+/// `WORKSPACE/NAME` of the sandbox a request or response is about, for the log. Empty if it
+/// does not name one plainly.
+fn subject(body: &Value) -> String {
+    let created = &body["sandbox"]["metadata"];
+    let candidates = [
+        (&body["workspaceScope"]["workspace"], &body["sandbox"]),
+        (&body["workspaceScope"]["workspace"], &body["name"]),
+        (&created["workspace"], &created["name"]),
+    ];
+    let plain = |text: &str| {
+        let allowed = |c: u8| c.is_ascii_alphanumeric() || c == b'-';
+        !text.is_empty() && text.bytes().all(allowed)
+    };
+    let found = candidates.iter().find_map(|(workspace, name)| {
+        let (workspace, name) = (workspace.as_str()?, name.as_str()?);
+        (plain(workspace) && plain(name)).then(|| format!("{workspace}/{name}"))
+    });
+    found.unwrap_or_default()
 }

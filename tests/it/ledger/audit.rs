@@ -16,7 +16,7 @@ fn an_exported_history_verifies_only_against_its_own_head() {
     let out = scratch.file("fleet.pma");
     let path = out.to_str().unwrap();
 
-    let export = on_ledger(&["audit", "export", "--out", path], &ledger, "");
+    let export = on_ledger(&["audit", "save", "--out", path], &ledger, "");
     assert_eq!(export.status.code(), Some(0));
     for private in [&ledger, &out] {
         let mode =
@@ -24,13 +24,13 @@ fn an_exported_history_verifies_only_against_its_own_head() {
         assert_eq!(mode & 0o777, 0o600, "{}", private.display());
     }
     assert!(String::from_utf8_lossy(&export.stdout).contains(&head));
-    let again = on_ledger(&["audit", "export", "--out", path], &ledger, "");
+    let again = on_ledger(&["audit", "save", "--out", path], &ledger, "");
     refused(&again, "exists");
 
     let replay = |file: &Path, expected: &str| {
         let args = [
             "audit",
-            "replay",
+            "verify",
             file.to_str().unwrap(),
             "--expected-head",
             expected,
@@ -60,7 +60,7 @@ fn an_exported_history_verifies_only_against_its_own_head() {
     let forged = chain(&approved);
     approved["head"] = json!(forged);
     mismatch(&approved, &forged, "revision 4 was recorded as");
-    mismatch(&approved, &head, "the bundle has head");
+    mismatch(&approved, &head, "the file has head");
 
     let mut shorter = bundle.clone();
     shorter["entries"].as_array_mut().unwrap().pop();
@@ -94,7 +94,7 @@ fn a_history_is_chained_to_its_catalog_and_its_policies() {
     let exported = scratch.file("policies.pma");
     let out = exported.to_str().unwrap();
     assert!(
-        on_ledger(&["audit", "export", "--out", out], &ledger, "")
+        on_ledger(&["audit", "save", "--out", out], &ledger, "")
             .status
             .success()
     );
@@ -103,7 +103,7 @@ fn a_history_is_chained_to_its_catalog_and_its_policies() {
         on_ledger(
             &[
                 "audit",
-                "replay",
+                "verify",
                 file.to_str().unwrap(),
                 "--expected-head",
                 &head,

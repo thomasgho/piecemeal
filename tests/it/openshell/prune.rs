@@ -1,10 +1,11 @@
 //! Ending the grants of sandboxes the gateway no longer has.
 
-use crate::support::gateway::{create, created, gate, revision};
+use crate::support::gateway::{adapter, create, created, revision};
 use crate::support::{CATALOG, DOCS, catalog, kernel, scratch_ledger};
-use piecemeal::admission::Ruling;
+use piecemeal::decider::Ruling;
 use piecemeal::ledger::{self};
 use piecemeal::openshell::{self, Adapter};
+use piecemeal::openshell::{Caller, PruneReport};
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -67,9 +68,9 @@ fn openshell_that_turns(
 fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
     let ledger = scratch_ledger("prune");
     let state = ledger.parent().unwrap();
-    let serving = gate(&ledger);
+    let serving = adapter(&ledger);
     let make = |name: &str, id: &str| {
-        let made = serving.decide("CreateSandbox", &create(name, &[DOCS]), None);
+        let made = serving.decide("CreateSandbox", &create(name, &[DOCS]), Caller::Person);
         assert!(matches!(made.unwrap(), Ruling::Approved { .. }));
         if !id.is_empty() {
             serving
@@ -80,21 +81,27 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
     let catalog = catalog(CATALOG);
     let pruning = Adapter::open(kernel(), catalog, ledger.clone()).unwrap();
     let prune = |command: &Path| {
-        let openshell = openshell::Openshell {
-            command,
+        let openshell = openshell::OpenshellCommand {
+            path: command,
             gateway: "ours",
         };
         openshell::prune(&pruning, &openshell, state)
     };
     // Nothing is asked where the ledger holds no sandbox.
     let missing = state.join("missing");
-    assert_eq!(prune(&missing).unwrap(), (0, vec![]));
+    assert_eq!(
+        prune(&missing).unwrap(),
+        PruneReport {
+            known: 0,
+            deleted: vec![]
+        }
+    );
 
     make("stays", "id-1");
     make("leaves", "id-2");
     make("twice", "id-3");
     make("twice", "");
-    let standing = pruning.standing().unwrap();
+    let standing = pruning.snapshot().unwrap();
     assert_eq!(standing.sandboxes.len(), 3);
     assert_eq!(standing.revision, revision(&serving));
     assert_eq!(
@@ -122,10 +129,7 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
     // Another gateway has none of these sandboxes, whether or not it asks an interceptor.
     let empty: &[(&str, &[&str])] = &[("", &[])];
     let elsewhere = openshell_with(state, "id is not a valid profile id", empty);
-    refuses(
-        &elsewhere,
-        "did not answer as one that asks the interceptor",
-    );
+    refuses(&elsewhere, "does not ask the interceptor of this ledger");
     let said =
         |revision: usize, head: &str| format!("PM003: revision {revision} has the head {head}");
     let zeros = "0".repeat(64);
@@ -136,7 +140,10 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
         // The ledger's own head, in a message that is not the interceptor's answer.
         said(standing.revision, &standing.head).replace("PM003: ", "previous "),
     ] {
-        refuses(&openshell_with(state, &other, empty), "did not answer");
+        refuses(
+            &openshell_with(state, &other, empty),
+            "does not ask the interceptor",
+        );
     }
 
     // The answer as the command prints it, broken over lines behind a border.
@@ -157,21 +164,22 @@ fn grants_end_for_sandboxes_the_right_gateway_no_longer_has() {
 
     let pages: &[(&str, &[&str])] = &[("", &["id-9"]), ("next", &["id-1"])];
     let circle: &[(&str, &[&str])] = &[("", &["id-1"]), ("next", &["id-2"]), ("next", &[])];
-    refuses(&openshell_with(state, &answer, circle), "in a circle");
+    refuses(&openshell_with(state, &answer, circle), "repeats a page");
     // The name is given to another gateway while the sandboxes are listed.
     let turned = openshell_that_turns(state, [&answer, "id is not valid"], pages);
-    refuses(&turned, "did not answer");
-    let (held, gone) = prune(&openshell_with(state, &answer, pages)).unwrap();
-    assert_eq!(held, 3);
-    let told: Vec<_> = gone
+    refuses(&turned, "does not ask the interceptor");
+    let report = prune(&openshell_with(state, &answer, pages)).unwrap();
+    assert_eq!(report.known, 3);
+    let told: Vec<_> = report
+        .deleted
         .iter()
-        .map(|gone| (gone.sandbox.as_str(), gone.ended.is_some()))
+        .map(|sandbox| (sandbox.name.as_str(), sandbox.grants_ended_at.is_some()))
         .collect();
     // A second creation under a name may still be to come, so it keeps its grants.
     assert_eq!(told, [("default/leaves", true), ("default/twice", false)]);
     let grants = |node: &str| {
-        let read = |history: &ledger::History| history.grants(node).len();
-        serving.gate().history(read).unwrap()
+        let read = |history: &ledger::History| history.edges_in_force(node).len();
+        serving.read_history(read).unwrap()
     };
     assert_eq!((grants("default/stays"), grants("default/leaves")), (2, 0));
     assert_eq!(grants("default/twice"), 2);

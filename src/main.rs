@@ -1,13 +1,12 @@
 mod cli;
 
-use piecemeal::Kind;
-use std::env;
+use piecemeal::ErrorKind;
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    match cli::run(env::args_os().skip(1)) {
+    match cli::run() {
         Ok(code) => code,
-        Err(error) if error.kind() == Kind::Unresolved => {
+        Err(error) if error.kind() == ErrorKind::Unresolved => {
             eprintln!("piecemeal: unresolved: {error}");
             ExitCode::from(3)
         }

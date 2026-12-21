@@ -1,11 +1,13 @@
-//! Asking the gateway which sandboxes it still has. It reports the deletion of a running
-//! sandbox as accepted and says nothing once the sandbox is gone. Upstream has whoever needs
-//! to know look for the sandbox's id until it is there no longer.
+//! Asks the gateway which sandboxes exist and ends the grants of the others.
 //!
-//! A gateway that is not the one the ledger is of has none of its sandboxes, and believing
-//! it would end every grant. A gateway has no name of its own to tell it by. So it is first
-//! asked for something every gateway refuses, an import of a profile whose id is not one,
-//! and only the interceptor of this ledger can refuse it with a head the ledger had.
+//! When a running sandbox is deleted, the gateway reports only that the deletion was
+//! accepted. It does not report when the sandbox is gone. Upstream has whoever needs to know
+//! list the sandboxes until its id is missing.
+//!
+//! Asking the wrong gateway would end every grant, as it has none of the sandboxes. A
+//! gateway has no identity to compare, so it is probed: it is asked to import a profile with
+//! an id that is not valid. Its interceptor sees the request first and refuses it with the
+//! head of its own ledger, which no other interceptor knows.
 
 use super::adapter::Adapter;
 use crate::error::{self, Error, Result};
@@ -15,108 +17,100 @@ use std::fs;
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
-/// What the id of a probe starts with. No profile's does: a colon is not in one.
-const PROBE: &str = "piecemeal:";
+/// A profile id with a colon is not valid, so no real import starts with this.
+const PROBE_PREFIX: &str = "piecemeal:";
 
-/// The revision a probe asks the head of, if the operation is one.
-pub fn probed(operation: &Value) -> Option<usize> {
+/// The revision a probe asks the head of, if the operation is a probe.
+pub fn probed_revision(operation: &Value) -> Option<usize> {
     let [item] = operation["profiles"].as_array()?.as_slice() else {
         return None;
     };
     let id = item["profile"]["id"].as_str()?;
-    id.strip_prefix(PROBE)?.parse().ok()
+    id.strip_prefix(PROBE_PREFIX)?.parse().ok()
 }
 
-/// A sandbox the gateway no longer has.
-#[derive(Debug, PartialEq, Eq)]
-pub struct Gone {
-    pub id: String,
-    pub sandbox: String,
-    /// The revision that ended its grants. None if its name may stand for another sandbox,
-    /// if it had none, or if they were ended meanwhile.
-    pub ended: Option<usize>,
+/// The interceptor's reply to a probe. It begins with a code of its own, so that no other
+/// message that mentions the head passes for it.
+pub fn probe_reply(revision: usize, head: &str) -> String {
+    format!("PM003: revision {revision} has the head {head}")
 }
 
-/// The gateway's own command, held to one gateway. It knows where that is and who asks.
-pub struct Openshell<'a> {
-    pub command: &'a Path,
-    /// The name the gateway is registered under. Which one is active could change between
-    /// two calls.
+/// The `openshell` command and the gateway it is to use, by the name that is registered with
+/// `openshell gateway`. The name is always passed, since the active gateway could change
+/// between two calls.
+pub struct OpenshellCommand<'a> {
+    pub path: &'a Path,
     pub gateway: &'a str,
 }
 
-impl Openshell<'_> {
+impl OpenshellCommand<'_> {
     fn run(&self, args: &[&str]) -> Result<Output> {
-        let mut command = Command::new(self.command);
+        let mut command = Command::new(self.path);
         command.args(["--gateway", self.gateway]).args(args);
-        let ran = command.stdin(Stdio::null()).output();
-        ran.map_err(|error| Error::invalid(format!("{}: {error}", self.command.display())))
+        let output = command.stdin(Stdio::null()).output();
+        output.map_err(|error| Error::invalid(format!("{}: {error}", self.path.display())))
     }
 
-    /// Fails unless the gateway asks the interceptor of the ledger that had this head at this
+    /// Fails unless the gateway asks the interceptor of the ledger that has this head at this
     /// revision.
-    fn answers_for(&self, revision: usize, head: &str, scratch: &Path) -> Result<()> {
-        let profile = format!("id: \"{PROBE}{revision}\"\ndisplay_name: Piecemeal\n");
+    fn check_interceptor(&self, revision: usize, head: &str, scratch: &Path) -> Result<()> {
+        let profile = format!("id: \"{PROBE_PREFIX}{revision}\"\ndisplay_name: Piecemeal\n");
         let file = scratch.join(format!(".probe-{}.yaml", std::process::id()));
         fs::write(&file, profile)
             .map_err(|error| Error::invalid(format!("{}: {error}", file.display())))?;
-        let ran = self.run(&[
-            "provider",
-            "profile",
-            "import",
-            "-f",
-            &file.to_string_lossy(),
-        ]);
+        let path = file.to_string_lossy();
+        let output = self.run(&["provider", "profile", "import", "-f", &path]);
         let _ = fs::remove_file(&file);
-        let ran = ran?;
-        // The command breaks long lines and draws a border before each. A head has one length,
-        // so no longer one can begin with it.
+        let output = output?;
+        // The command breaks long lines and draws a border before each, so only letters and
+        // digits are compared. All heads are equally long, so none begins with another.
         let plain =
             |text: &str| -> String { text.chars().filter(char::is_ascii_alphanumeric).collect() };
-        let said = plain(&String::from_utf8_lossy(&ran.stderr));
-        if !ran.status.success() && said.contains(&plain(&answer(revision, head))) {
+        let message = plain(&String::from_utf8_lossy(&output.stderr));
+        if !output.status.success() && message.contains(&plain(&probe_reply(revision, head))) {
             return Ok(());
         }
         error::invalid(format!(
-            "the gateway {} did not answer as one that asks the interceptor of this ledger, so \
-             what it has says nothing. Nothing was changed. Check that it is the right gateway \
-             and that piecemeal serve is running",
+            "the gateway {} does not ask the interceptor of this ledger, so nothing was \
+             changed. Check that it is the right gateway and that piecemeal serve is running",
             self.gateway
         ))
     }
 
-    /// The ids of every sandbox the gateway has, in all workspaces. The gateway lists those
-    /// for a platform administrator only, and refuses anyone else.
-    fn sandboxes(&self) -> Result<BTreeSet<String>> {
+    /// The ids of all sandboxes in all workspaces. The gateway lists those for a platform
+    /// administrator only.
+    fn sandbox_ids(&self) -> Result<BTreeSet<String>> {
         let mut ids = BTreeSet::new();
-        let mut pages = BTreeSet::from([String::new()]);
-        let mut page = String::new();
+        let mut seen_tokens = BTreeSet::from([String::new()]);
+        let mut token = String::new();
         loop {
             let mut args = vec!["sandbox", "list", "--all-workspaces", "--output", "json"];
             args.extend(["--page-size", "1000"]);
-            if !page.is_empty() {
-                args.extend(["--page-token", &page]);
+            if !token.is_empty() {
+                args.extend(["--page-token", &token]);
             }
-            let ran = self.run(&args)?;
-            if !ran.status.success() {
-                let said = String::from_utf8_lossy(&ran.stderr);
-                return error::invalid(format!("the sandboxes were not listed: {}", said.trim()));
+            let output = self.run(&args)?;
+            if !output.status.success() {
+                let message = String::from_utf8_lossy(&output.stderr);
+                return error::invalid(format!(
+                    "the sandboxes were not listed: {}",
+                    message.trim()
+                ));
             }
-            // A list that is not understood whole would make sandboxes look gone.
-            let unread = || Error::invalid("the list of sandboxes is not one this version reads");
-            let listed: Value = serde_json::from_slice(&ran.stdout).map_err(|_| unread())?;
-            for sandbox in listed["sandboxes"].as_array().ok_or_else(unread)? {
+            // A page that is only partly understood would make sandboxes look deleted.
+            let unknown = || Error::invalid("the list of sandboxes is not one this version reads");
+            let page: Value = serde_json::from_slice(&output.stdout).map_err(|_| unknown())?;
+            for sandbox in page["sandboxes"].as_array().ok_or_else(unknown)? {
                 let id = sandbox["id"].as_str().filter(|id| is_id(id));
-                ids.insert(id.ok_or_else(unread)?.to_string());
+                ids.insert(id.ok_or_else(unknown)?.to_string());
             }
-            let next = listed["next_page_token"].as_str().ok_or_else(unread)?;
-            if next.is_empty() {
+            token = page["next_page_token"].as_str().ok_or_else(unknown)?.into();
+            if token.is_empty() {
                 return Ok(ids);
             }
-            if !pages.insert(next.to_string()) {
-                return error::invalid("the gateway lists its sandboxes in a circle");
+            if !seen_tokens.insert(token.clone()) {
+                return error::invalid("the gateway repeats a page of its list of sandboxes");
             }
-            page = next.to_string();
         }
     }
 }
@@ -125,44 +119,58 @@ fn is_id(id: &str) -> bool {
     !id.is_empty() && id.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-')
 }
 
-/// What the interceptor of a ledger says to a probe. The code is part of it, so that no
-/// other message about the ledger passes for the answer.
-pub fn answer(revision: usize, head: &str) -> String {
-    format!("PM003: revision {revision} has the head {head}")
+#[derive(Debug, PartialEq, Eq)]
+pub struct PruneReport {
+    /// How many sandboxes the ledger held.
+    pub known: usize,
+    /// Those of them that no longer exist.
+    pub deleted: Vec<DeletedSandbox>,
 }
 
-/// Ends the grants of the sandboxes the gateway no longer has. How many the ledger held, and
-/// those that are gone. `scratch` is a directory only the caller can write to.
+#[derive(Debug, PartialEq, Eq)]
+pub struct DeletedSandbox {
+    pub id: String,
+    pub name: String,
+    /// The revision that ended its grants. None if it had none, if another sandbox may have
+    /// its name, or if its deletion was recorded meanwhile.
+    pub grants_ended_at: Option<usize>,
+}
+
+/// Records the deletion of every sandbox the ledger holds and the gateway does not have.
+/// `scratch` is a directory only the caller can write to.
 pub fn prune(
     adapter: &Adapter,
-    openshell: &Openshell,
+    openshell: &OpenshellCommand,
     scratch: &Path,
-) -> Result<(usize, Vec<Gone>)> {
-    // Only what was reported before the list is looked for in it. An id is given once, so
-    // one that is not there now will not be there again.
-    let standing = adapter.standing()?;
-    let held = standing.sandboxes.len();
-    if held == 0 {
-        return Ok((0, Vec::new()));
-    }
-    let ours = || openshell.answers_for(standing.revision, &standing.head, scratch);
-    ours()?;
-    let there = openshell.sandboxes()?;
-    // The name may have been given to another gateway meanwhile.
-    ours()?;
-    let mut gone = Vec::new();
-    for (id, sandbox) in standing.sandboxes {
-        if !there.contains(&id) {
-            let ended = adapter.gone(&id)?;
-            gone.push(Gone { id, sandbox, ended });
+) -> Result<PruneReport> {
+    // Read before the gateway is asked: a sandbox created in between is not looked for. The
+    // gateway never uses an id twice, so one that is missing stays missing.
+    let snapshot = adapter.snapshot()?;
+    let known = snapshot.sandboxes.len();
+    let mut deleted = Vec::new();
+    if known > 0 {
+        let check = || openshell.check_interceptor(snapshot.revision, &snapshot.head, scratch);
+        check()?;
+        let existing = openshell.sandbox_ids()?;
+        // Once more, since the name may have been registered for another gateway meanwhile.
+        check()?;
+        for (id, name) in snapshot.sandboxes {
+            if !existing.contains(&id) {
+                let grants_ended_at = adapter.sandbox_deleted(&id)?;
+                deleted.push(DeletedSandbox {
+                    id,
+                    name,
+                    grants_ended_at,
+                });
+            }
         }
     }
-    Ok((held, gone))
+    Ok(PruneReport { known, deleted })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::probed;
+    use super::probed_revision;
     use serde_json::json;
 
     #[test]
@@ -171,11 +179,11 @@ mod tests {
             let item = |id: &&str| json!({"profile": {"id": id}});
             json!({"profiles": ids.iter().map(item).collect::<Vec<_>>()})
         };
-        assert_eq!(probed(&import(&["piecemeal:12"])), Some(12));
+        assert_eq!(probed_revision(&import(&["piecemeal:12"])), Some(12));
         for ids in [&["git"][..], &["piecemeal:"], &["piecemeal:x"], &[]] {
-            assert_eq!(probed(&import(ids)), None, "{ids:?}");
+            assert_eq!(probed_revision(&import(ids)), None, "{ids:?}");
         }
-        assert_eq!(probed(&import(&["piecemeal:12", "git"])), None);
-        assert_eq!(probed(&json!({})), None);
+        assert_eq!(probed_revision(&import(&["piecemeal:12", "git"])), None);
+        assert_eq!(probed_revision(&json!({})), None);
     }
 }

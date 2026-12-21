@@ -3,7 +3,7 @@
 //! field there is an error. What lies inside a field that is not read is not checked.
 
 use crate::error;
-use crate::yaml::{self, Text, counted, counted_map};
+use crate::yaml::{self, PlainString, limited_list, limited_map};
 use serde::Deserialize;
 use serde::de::{Deserializer, Error, IgnoredAny, MapAccess, Visitor};
 use std::collections::BTreeMap;
@@ -12,37 +12,27 @@ use std::io::Read;
 
 const MAX_INPUT: u64 = 4 * 1024 * 1024;
 
-/// Why a policy was not turned into a grant.
-#[derive(Debug, PartialEq, Eq)]
-pub enum Failure {
-    /// The policy is not one this version reads.
-    Invalid(String),
-    /// The policy reaches something the catalog cannot classify. Nothing is assumed.
-    Unresolved(String),
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Policy {
     pub(super) endpoints: Vec<Endpoint>,
     /// The providers whose endpoints the sandbox gets as well, by workspace and name.
     pub(super) providers: Vec<String>,
-    /// Why the policy reaches further than its endpoints show, if it does.
-    pub(super) unmodelled: Option<String>,
+    /// Why the policy may reach more than its endpoints, if it may.
+    pub(super) unknown_reach: Option<String>,
 }
 
-/// The part of an endpoint that says where it leads. The rest limits what may be sent
-/// there, which is not relied on.
+/// A host and its ports, as a policy names them.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct Endpoint {
     pub(crate) host: String,
     pub(crate) ports: Vec<u16>,
-    /// Whether `allowed_ips` is set, which lets the name resolve to private addresses.
-    pub(crate) addresses: bool,
+    /// Whether `allowed_ips` is set, which lets the name resolve to private sets_allowed_ips.
+    pub(crate) sets_allowed_ips: bool,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
+struct PolicyFile {
     version: u32,
     #[serde(default, rename = "filesystem_policy")]
     _filesystem_policy: IgnoredAny,
@@ -50,11 +40,11 @@ struct Document {
     _landlock: IgnoredAny,
     #[serde(default, rename = "process")]
     _process: IgnoredAny,
-    #[serde(default, deserialize_with = "counted_map")]
+    #[serde(default, deserialize_with = "limited_map")]
     network_policies: BTreeMap<String, Rule>,
-    #[serde(default, deserialize_with = "counted_map")]
+    #[serde(default, deserialize_with = "limited_map")]
     network_middlewares: BTreeMap<String, IgnoredAny>,
-    #[serde(default, deserialize_with = "counted")]
+    #[serde(default, deserialize_with = "limited_list")]
     endpoint_settings: Vec<IgnoredAny>,
 }
 
@@ -63,14 +53,16 @@ struct Document {
 struct Rule {
     #[serde(default, rename = "name")]
     _name: IgnoredAny,
-    #[serde(default, deserialize_with = "counted")]
+    #[serde(default, deserialize_with = "limited_list")]
     endpoints: Vec<Endpoint>,
-    // A rule applies to the binaries it lists. It is counted for the whole sandbox.
+    // A rule applies to the binaries it lists. It is limited_list for the whole sandbox.
     #[serde(default, rename = "binaries")]
     _binaries: IgnoredAny,
 }
 
-const LIMITING: [&str; 20] = [
+/// Fields that limit what may be sent to an endpoint. That is not relied on: an endpoint
+/// counts as if everything could be sent and received.
+const IGNORED_FIELDS: [&str; 20] = [
     "path",
     "protocol",
     "tls",
@@ -98,10 +90,10 @@ impl<'de> Deserialize<'de> for Endpoint {
         struct Fields;
 
         #[derive(Deserialize)]
-        struct Ports(#[serde(deserialize_with = "counted")] Vec<u16>);
+        struct Ports(#[serde(deserialize_with = "limited_list")] Vec<u16>);
 
         #[derive(Deserialize)]
-        struct Addresses(#[serde(deserialize_with = "counted")] Vec<IgnoredAny>);
+        struct Addresses(#[serde(deserialize_with = "limited_list")] Vec<IgnoredAny>);
 
         impl<'de> Visitor<'de> for Fields {
             type Value = Endpoint;
@@ -114,7 +106,7 @@ impl<'de> Deserialize<'de> for Endpoint {
                 let mut endpoint = Endpoint {
                     host: String::new(),
                     ports: Vec::new(),
-                    addresses: false,
+                    sets_allowed_ips: false,
                 };
                 let mut seen = Vec::new();
                 while let Some(key) = map.next_key::<String>()? {
@@ -122,14 +114,15 @@ impl<'de> Deserialize<'de> for Endpoint {
                         return Err(A::Error::custom(format!("{key} appears twice")));
                     }
                     match key.as_str() {
-                        "host" => endpoint.host = map.next_value::<Text>()?.0,
-                        // OpenShell reads `ports` when both are set. Both are counted here.
+                        "host" => endpoint.host = map.next_value::<PlainString>()?.0,
+                        // OpenShell reads `ports` when both are set. Both are limited_list here.
                         "port" => endpoint.ports.push(map.next_value()?),
                         "ports" => endpoint.ports.extend(map.next_value::<Ports>()?.0),
                         "allowed_ips" => {
-                            endpoint.addresses = !map.next_value::<Addresses>()?.0.is_empty();
+                            endpoint.sets_allowed_ips =
+                                !map.next_value::<Addresses>()?.0.is_empty();
                         }
-                        key if LIMITING.contains(&key) => {
+                        key if IGNORED_FIELDS.contains(&key) => {
                             map.next_value::<IgnoredAny>()?;
                         }
                         _ => return Err(A::Error::custom(format!("unknown field `{key}`"))),
@@ -151,16 +144,21 @@ impl<'de> Deserialize<'de> for Endpoint {
 }
 
 impl Policy {
-    pub(super) fn of(endpoints: Vec<Endpoint>) -> Self {
+    pub(super) fn from_endpoints(endpoints: Vec<Endpoint>) -> Self {
         Self {
             endpoints,
             providers: Vec::new(),
-            unmodelled: None,
+            unknown_reach: None,
         }
     }
 
+    /// Whether the policy reaches nothing, under any catalog.
+    pub fn is_empty(&self) -> bool {
+        self.endpoints.is_empty() && self.unknown_reach.is_none()
+    }
+
     pub fn read(input: impl Read) -> error::Result<Self> {
-        let document: Document = yaml::read(input, MAX_INPUT)?;
+        let document: PolicyFile = yaml::read(input, MAX_INPUT)?;
         if document.version != 1 {
             return error::invalid(format!("unsupported policy version {}", document.version));
         }
@@ -171,7 +169,7 @@ impl Policy {
         Ok(Self {
             endpoints: rules.flat_map(|rule| rule.endpoints).collect(),
             providers: Vec::new(),
-            unmodelled: (!document.network_middlewares.is_empty()).then(|| {
+            unknown_reach: (!document.network_middlewares.is_empty()).then(|| {
                 "network_middlewares can pass traffic on and are not modelled".to_string()
             }),
         })

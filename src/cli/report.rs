@@ -1,10 +1,9 @@
+use piecemeal::decider::UNSAFE_FLOW;
 use piecemeal::ledger::History;
-use piecemeal::openshell::Record;
+use piecemeal::openshell::Basis;
 use piecemeal::{Change, Decision, Edge, Outcome, PROTOCOL};
 use serde_json::{Value, json};
 use std::path::Path;
-
-const UNSAFE_FLOW: &str = "PM001";
 
 fn decision_text(step: usize, decision: &Decision) -> String {
     match decision {
@@ -15,8 +14,8 @@ fn decision_text(step: usize, decision: &Decision) -> String {
             let nodes = newly_exposed.join(", ");
             format!("{step}  APPROVE  Newly exposed: {nodes}")
         }
-        Decision::Reject(witness) => {
-            format!("{step}  REJECT   {UNSAFE_FLOW}  {}", witness.join(" → "))
+        Decision::Reject(route) => {
+            format!("{step}  REJECT   {UNSAFE_FLOW}  {}", route.join(" → "))
         }
     }
 }
@@ -26,8 +25,8 @@ fn decision_json(decision: &Decision) -> Value {
         Decision::Approve(newly_exposed) => {
             json!({"decision": "approve", "newly_exposed": newly_exposed})
         }
-        Decision::Reject(witness) => {
-            json!({"decision": "reject", "code": UNSAFE_FLOW, "witness": witness})
+        Decision::Reject(route) => {
+            json!({"decision": "reject", "code": UNSAFE_FLOW, "route": route})
         }
     }
 }
@@ -56,7 +55,7 @@ pub(super) fn steps_json(
     decisions: &[Decision],
 ) -> String {
     let steps: Vec<_> = decisions.iter().map(decision_json).collect();
-    let mut report = json!({"version": 1, "mode": "offline", "protocol": PROTOCOL, "steps": steps});
+    let mut report = json!({"version": 1, "protocol": PROTOCOL, "steps": steps});
     if let Some(baseline) = baseline {
         report["baseline"] = json!(baseline);
     }
@@ -102,8 +101,8 @@ pub(super) fn status_json(history: &History, outcome: &Outcome) -> String {
 
 /// What an entry was decided from, in the words of the adapter that recorded it.
 fn basis_text(basis: &Value) -> String {
-    match Record::read(basis) {
-        Some(record) => record.to_string(),
+    match Basis::read(basis) {
+        Some(basis) => basis.to_string(),
         None => basis.to_string(),
     }
 }
@@ -113,7 +112,7 @@ fn route_text(revision: usize, route: &[(Edge, usize)]) -> Vec<String> {
     let step = |(index, ([from, to], granted)): (usize, &(Edge, usize))| {
         let label = if index == 0 { "Route   " } else { "        " };
         let origin = match *granted == revision {
-            true => "asked for here".to_string(),
+            true => "requested here".to_string(),
             false => format!("granted at revision {granted}"),
         };
         format!("{label} {from} → {to}  {origin}")
@@ -138,7 +137,7 @@ pub(super) fn entry_text(revision: usize, file: &Path, history: &History) -> Str
         lines.push(format!("From     {}", basis_text(basis)));
     }
     lines.push(decision_text(revision, &entry.decision));
-    if let Some(route) = history.route(revision) {
+    if let Some(route) = history.route_with_revisions(revision) {
         lines.extend(route_text(revision, &route));
     }
     lines.join("\n")
@@ -147,7 +146,7 @@ pub(super) fn entry_text(revision: usize, file: &Path, history: &History) -> Str
 pub(super) fn entry_json(revision: usize, history: &History) -> String {
     let entry = &history.entries[revision - 1];
     let mut report = decision_json(&entry.decision);
-    if let Some(route) = history.route(revision) {
+    if let Some(route) = history.route_with_revisions(revision) {
         let step = |(edge, granted): &(Edge, usize)| json!({"edge": edge, "revision": granted});
         report["route"] = route.iter().map(step).collect();
     }

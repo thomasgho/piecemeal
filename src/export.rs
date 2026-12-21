@@ -61,8 +61,8 @@ impl Manifest {
     }
 }
 
-/// Runs git with no configuration but the repository's own, nothing taken from the
-/// caller's environment, and nothing to prompt for.
+/// Runs git with only the configuration of the repository, without the settings of the user,
+/// and without asking the user anything.
 fn git(args: &[&OsStr]) -> Result<Vec<u8>> {
     let mut command = Command::new("git");
     let inherited = std::env::vars_os().map(|(name, _)| name);
@@ -83,15 +83,14 @@ fn git(args: &[&OsStr]) -> Result<Vec<u8>> {
     }
 }
 
-fn within(repository: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let place = [OsStr::new("--git-dir"), repository.as_os_str()];
+fn git_in(repository: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let git_dir = [OsStr::new("--git-dir"), repository.as_os_str()];
     let args = args.iter().map(OsStr::new);
-    git(&place.into_iter().chain(args).collect::<Vec<_>>())
+    git(&git_dir.into_iter().chain(args).collect::<Vec<_>>())
 }
 
-/// A path inside a repository as it is taken into an export: relative, and made of plain
-/// names only.
-fn plain(path: &str) -> Result<&Path> {
+/// The path, if it is relative and does not lead out of its directory.
+fn relative_path(path: &str) -> Result<&Path> {
     let given = Path::new(path);
     let named = |part: Component| matches!(part, Component::Normal(_));
     match !path.is_empty() && given.components().all(named) {
@@ -102,9 +101,9 @@ fn plain(path: &str) -> Result<&Path> {
 
 /// Reads one file of a commit. Only a regular file is taken: a symbolic link or a
 /// submodule names bytes that are somewhere else.
-fn blob(repository: &Path, commit: &str, path: &str) -> Result<Vec<u8>> {
-    plain(path)?;
-    let listed = within(repository, &["ls-tree", "-z", commit, "--", path])?;
+fn read_committed_file(repository: &Path, commit: &str, path: &str) -> Result<Vec<u8>> {
+    relative_path(path)?;
+    let listed = git_in(repository, &["ls-tree", "-z", commit, "--", path])?;
     let listed = String::from_utf8_lossy(&listed);
     let entry = listed.trim_end_matches('\0');
     let regular = ["100644 blob ", "100755 blob "];
@@ -115,7 +114,7 @@ fn blob(repository: &Path, commit: &str, path: &str) -> Result<Vec<u8>> {
     if name != path {
         return error::invalid(format!("{path} is not a regular file of {commit}"));
     }
-    within(repository, &["cat-file", "blob", object])
+    git_in(repository, &["cat-file", "blob", object])
 }
 
 fn is_object_id(text: &str) -> bool {
@@ -125,9 +124,8 @@ fn is_object_id(text: &str) -> bool {
     hex && [40, 64].contains(&text.len())
 }
 
-/// Puts bytes at a path so that they are there whole or not at all, and nothing that was
-/// there before is left.
-fn place(path: &Path, bytes: &[u8]) -> Result<()> {
+/// Writes a file whole or not at all, replacing one that is there.
+fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
     let parent = path.parent().unwrap_or(Path::new("."));
     let unfinished = parent.join(format!(".unfinished-{}", std::process::id()));
     let written = fs::create_dir_all(parent).and_then(|()| {
@@ -176,11 +174,11 @@ pub fn prepare(
     ];
     let mut cloning: Vec<&OsStr> = cloning.iter().map(OsStr::new).collect();
     cloning.push(copy.as_os_str());
-    let read = git(&cloning).and_then(|_| collect(&copy, store, repository, commit, paths));
+    let read = git(&cloning).and_then(|_| read_files(&copy, store, repository, commit, paths));
     let _ = fs::remove_dir_all(&copy);
     let (manifest, contents) = read?;
-    let home = exports.join(manifest.id());
-    if home.join(MANIFEST).exists() {
+    let directory = exports.join(manifest.id());
+    if directory.join(MANIFEST).exists() {
         let there = inspect(exports, &manifest.id())?;
         return match there == manifest {
             true => Ok(manifest),
@@ -189,20 +187,20 @@ pub fn prepare(
     }
     // The manifest comes last. Without one there is no export yet.
     for (file, content) in manifest.files.iter().zip(&contents) {
-        place(&home.join(FILES).join(&file.path), content)?;
+        write_atomically(&directory.join(FILES).join(&file.path), content)?;
     }
-    place(&home.join(MANIFEST), manifest.text().as_bytes())?;
+    write_atomically(&directory.join(MANIFEST), manifest.text().as_bytes())?;
     Ok(manifest)
 }
 
-fn collect(
+fn read_files(
     repository: &Path,
     store: &str,
     origin: &str,
     commit: &str,
     paths: &[String],
 ) -> Result<(Manifest, Vec<Vec<u8>>)> {
-    within(
+    git_in(
         repository,
         &["cat-file", "-e", &format!("{commit}^{{commit}}")],
     )
@@ -213,7 +211,7 @@ fn collect(
     let mut files = Vec::new();
     let mut contents = Vec::new();
     for path in paths {
-        let content = blob(repository, commit, &path)?;
+        let content = read_committed_file(repository, commit, &path)?;
         files.push(File {
             size: content.len() as u64,
             sha256: sha256(&content),
@@ -232,14 +230,14 @@ fn collect(
 }
 
 /// Where an export's file is kept.
-fn file(exports: &Path, id: &str, file: &File) -> PathBuf {
+fn path_of(exports: &Path, id: &str, file: &File) -> PathBuf {
     exports.join(id).join(FILES).join(&file.path)
 }
 
 /// Reads an export's file, which must still be what the manifest says.
-fn content(exports: &Path, id: &str, listed: &File) -> Result<Vec<u8>> {
-    plain(&listed.path)?;
-    let content = fs::read(file(exports, id, listed)).map_err(Error::ledger)?;
+fn read_unchanged(exports: &Path, id: &str, listed: &File) -> Result<Vec<u8>> {
+    relative_path(&listed.path)?;
+    let content = fs::read(path_of(exports, id, listed)).map_err(Error::ledger)?;
     if content.len() as u64 != listed.size || sha256(&content) != listed.sha256 {
         return error::ledger(format!(
             "{} of {id} is not the file that was exported",
@@ -252,12 +250,12 @@ fn content(exports: &Path, id: &str, listed: &File) -> Result<Vec<u8>> {
 /// Reads an export's manifest and checks that it is the export of that name and that
 /// every file is still what the manifest says.
 pub fn inspect(exports: &Path, id: &str) -> Result<Manifest> {
-    let named = id.strip_prefix("exp_").is_some_and(is_plain_name);
+    let named = id.strip_prefix("exp_").is_some_and(is_alphanumeric);
     if !named {
         return error::invalid(format!("{id} is not the name of an export"));
     }
-    let home = exports.join(id);
-    let text = fs::read(home.join(MANIFEST))
+    let directory = exports.join(id);
+    let text = fs::read(directory.join(MANIFEST))
         .map_err(|_| Error::invalid(format!("there is no export {id}")))?;
     let manifest: Manifest = serde_json::from_slice(&text).map_err(|error| {
         Error::ledger(format!("{id} has no manifest that can be read: {error}"))
@@ -266,18 +264,18 @@ pub fn inspect(exports: &Path, id: &str) -> Result<Manifest> {
         return error::ledger(format!("{id} holds the manifest of {}", manifest.id()));
     }
     for listed in &manifest.files {
-        content(exports, id, listed)?;
+        read_unchanged(exports, id, listed)?;
     }
     Ok(manifest)
 }
 
-fn is_plain_name(text: &str) -> bool {
+fn is_alphanumeric(text: &str) -> bool {
     !text.is_empty() && text.bytes().all(|c| c.is_ascii_alphanumeric())
 }
 
 /// The regular files under a directory, by their paths in it. None if there is anything else
 /// but directories, such as a link, which would serve what is somewhere else.
-fn regular(directory: &Path) -> std::io::Result<Option<BTreeSet<PathBuf>>> {
+fn list_regular_files(directory: &Path) -> std::io::Result<Option<BTreeSet<PathBuf>>> {
     let (mut found, mut open) = (BTreeSet::new(), vec![PathBuf::new()]);
     while let Some(inner) = open.pop() {
         // Joined with nothing, the path would end in a slash and follow a link.
@@ -302,7 +300,7 @@ fn regular(directory: &Path) -> std::io::Result<Option<BTreeSet<PathBuf>>> {
 }
 
 /// Whether a directory holds the files of an export and nothing else.
-fn holds(directory: &Path, manifest: &Manifest) -> bool {
+fn holds_exactly(directory: &Path, manifest: &Manifest) -> bool {
     let listed: BTreeSet<PathBuf> = manifest
         .files
         .iter()
@@ -312,12 +310,12 @@ fn holds(directory: &Path, manifest: &Manifest) -> bool {
         let there = fs::read(directory.join(&file.path));
         there.is_ok_and(|bytes| sha256(&bytes) == file.sha256)
     };
-    matches!(regular(directory), Ok(Some(found)) if found == listed)
+    matches!(list_regular_files(directory), Ok(Some(found)) if found == listed)
         && manifest.files.iter().all(same)
 }
 
 /// Removes whatever is at a path, and not what a link there leads to.
-fn clear(path: &Path) -> std::io::Result<()> {
+fn remove_any(path: &Path) -> std::io::Result<()> {
     match fs::symlink_metadata(path) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(error) => Err(error),
@@ -357,32 +355,32 @@ pub fn publish(exports: &Path, id: &str, digest: &str, released: &Path) -> Resul
     if manifest.digest() != digest {
         return error::invalid(format!("{digest} is not the digest of {id}"));
     }
-    let home = released.join(id);
-    let failed = |error: std::io::Error| Error::ledger(format!("{}: {error}", home.display()));
+    let directory = released.join(id);
+    let failed = |error: std::io::Error| Error::ledger(format!("{}: {error}", directory.display()));
     let synced = || fs::File::open(released)?.sync_all();
     let beside = released.parent().unwrap_or(released);
     let (ready, replaced) = (beside.join(".ready"), beside.join(".replaced"));
     // What an earlier run left, before anything else.
-    clear(&ready)
-        .and_then(|()| clear(&replaced))
+    remove_any(&ready)
+        .and_then(|()| remove_any(&replaced))
         .map_err(failed)?;
-    if holds(&home, &manifest) {
+    if holds_exactly(&directory, &manifest) {
         return synced().map_err(failed);
     }
     fs::create_dir_all(released).map_err(failed)?;
     for listed in &manifest.files {
-        let content = content(exports, id, listed)?;
-        place(&ready.join(&listed.path), &content)?;
+        let content = read_unchanged(exports, id, listed)?;
+        write_atomically(&ready.join(&listed.path), &content)?;
     }
-    let aside = match fs::rename(&home, &replaced) {
+    let aside = match fs::rename(&directory, &replaced) {
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
         moved => moved,
     };
     aside
-        .and_then(|()| fs::rename(&ready, &home))
+        .and_then(|()| fs::rename(&ready, &directory))
         .and_then(|()| synced())
         .map_err(failed)?;
-    clear(&replaced).map_err(failed)
+    remove_any(&replaced).map_err(failed)
 }
 
 #[cfg(test)]
@@ -486,13 +484,13 @@ mod tests {
         publish(&exports, &id, &digest, &released).unwrap();
         assert!(fs::symlink_metadata(&served).unwrap().is_file());
         // So does one in the place of the whole export, or a file there.
-        let home = released.join(&id);
-        fs::rename(&home, scratch.join("elsewhere")).unwrap();
-        std::os::unix::fs::symlink(scratch.join("elsewhere"), &home).unwrap();
+        let directory = released.join(&id);
+        fs::rename(&directory, scratch.join("elsewhere")).unwrap();
+        std::os::unix::fs::symlink(scratch.join("elsewhere"), &directory).unwrap();
         publish(&exports, &id, &digest, &released).unwrap();
-        assert!(fs::symlink_metadata(&home).unwrap().is_dir());
-        fs::remove_dir_all(&home).unwrap();
-        fs::write(&home, "canary\n").unwrap();
+        assert!(fs::symlink_metadata(&directory).unwrap().is_dir());
+        fs::remove_dir_all(&directory).unwrap();
+        fs::write(&directory, "canary\n").unwrap();
         publish(&exports, &id, &digest, &released).unwrap();
         assert_eq!(fs::read_to_string(&served).unwrap(), "release notes\n");
         assert!(!scratch.join(".ready").exists() && !scratch.join(".replaced").exists());

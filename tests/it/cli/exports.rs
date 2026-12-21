@@ -61,8 +61,17 @@ fn a_reviewed_export_is_released_for_one_sink() {
     let from = work.to_str().unwrap();
     let prepare = |store: &str, path: &str| {
         run(&[
-            "export", "prepare", store, "--from", from, "--at", &commit, "--path", path,
-            "--config", config,
+            "export",
+            "prepare",
+            store,
+            "--from",
+            from,
+            "--at",
+            &commit,
+            "--path",
+            path,
+            "--catalog",
+            config,
         ])
     };
     refused(&prepare("wiki", "notes.md"), "wiki is not a store");
@@ -83,9 +92,10 @@ fn a_reviewed_export_is_released_for_one_sink() {
         "there is no export",
     );
 
-    let declassify = |digest: &str, sink: &str| {
+    let release = |digest: &str, sink: &str| {
         run(&[
-            "declassify",
+            "export",
+            "release",
             &id,
             "--digest",
             digest,
@@ -93,30 +103,32 @@ fn a_reviewed_export_is_released_for_one_sink() {
             sink,
             "--reason",
             "public notes",
-            "--config",
+            "--catalog",
             config,
         ])
     };
     // A release does not start a ledger: one that is missing was lost.
     let ledger = state.join("ledger.sqlite");
     refused(
-        &declassify(&digest, "release-collector"),
+        &release(&digest, "release-collector"),
         "there is no ledger here",
     );
     assert!(!ledger.exists());
     let listed = Catalog::read(fs::File::open(&catalog).unwrap()).unwrap();
     Adapter::start(kernel(), listed, ledger.clone(), Mode::Enforcing).unwrap();
     refused(
-        &declassify("sha256:00", "release-collector"),
+        &release("sha256:00", "release-collector"),
         "is not the digest of",
     );
     refused(
-        &declassify(&digest, "public"),
+        &release(&digest, "public"),
         "not a sink the catalog says releases are served for",
     );
     let unsaid = ["", "  ", "two\nlines"].map(|reason| {
-        let to = ["--to", "release-collector", "--config", config];
-        let args = ["declassify", &id, "--digest", &digest, "--reason", reason];
+        let to = ["--to", "release-collector", "--catalog", config];
+        let args = [
+            "export", "release", &id, "--digest", &digest, "--reason", reason,
+        ];
         run(&[&args[..], &to].concat())
     });
     for unsaid in &unsaid {
@@ -128,7 +140,7 @@ fn a_reviewed_export_is_released_for_one_sink() {
     let link = released.join("release-collector");
     std::os::unix::fs::symlink(released.join("other"), &link).unwrap();
     refused(
-        &declassify(&digest, "release-collector"),
+        &release(&digest, "release-collector"),
         "this is not a directory",
     );
     assert_eq!(status(&ledger)["revision"], 1);
@@ -136,12 +148,12 @@ fn a_reviewed_export_is_released_for_one_sink() {
     let mode =
         std::os::unix::fs::PermissionsExt::mode(&fs::metadata(&state).unwrap().permissions());
     assert_eq!(mode & 0o777, 0o700);
-    let released = said(&declassify(&digest, "release-collector"));
+    let released = said(&release(&digest, "release-collector"));
     assert!(
         released.contains(&format!("Released {id} for release-collector · revision 2")),
         "{released}"
     );
-    assert!(said(&declassify(&digest, "release-collector")).contains("it was released before"));
+    assert!(said(&release(&digest, "release-collector")).contains("it was released before"));
 
     // The files are where releases for the sink are served from, and only those.
     let served = state.join("released/release-collector").join(&id);

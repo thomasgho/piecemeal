@@ -2,7 +2,8 @@
 
 use crate::support::gateway::{create, revision};
 use crate::support::{CATALOG, COLLECTOR, CUSTOMERS, catalog, kernel, scratch_ledger, verified};
-use piecemeal::admission::{Gate, Ruling, Turn};
+use piecemeal::decider::{Decider, Ruling, Transaction};
+use piecemeal::openshell::Caller;
 use piecemeal::openshell::{self, Adapter, Mode};
 use serde_json::json;
 use std::fs;
@@ -36,13 +37,15 @@ fn a_ledger_keeps_to_the_mode_it_was_started_in() {
     let ledger = scratch_ledger("advisory-refused");
     let advised = start(&ledger, Mode::Advisory).unwrap();
     let leaky = create("a", &[CUSTOMERS, COLLECTOR]);
-    let ruling = advised.decide("CreateSandbox", &leaky, None).unwrap();
+    let ruling = advised
+        .decide("CreateSandbox", &leaky, Caller::Person)
+        .unwrap();
     assert!(matches!(ruling, Ruling::Rejected { revision: 2, .. }));
     let history = verified(&ledger).0;
     let out = ledger.with_file_name("again.sqlite");
     let error = openshell::rebase(kernel(), &history, catalog(), "operator", &out).unwrap_err();
     assert!(
-        error.to_string().contains("started without enforcing"),
+        error.to_string().contains("started in advisory mode"),
         "{error}"
     );
     assert!(!out.exists());
@@ -54,10 +57,10 @@ fn a_ledger_keeps_to_the_mode_it_was_started_in() {
 fn an_entry_that_says_more_than_is_read_stops_the_interceptor() {
     let catalog = || catalog(CATALOG);
     let ledger = scratch_ledger("more");
-    let more = json!({"node": "default/a", "sandbox": "default/a", "event": "granted",
+    let more = json!({"node": "default/a", "sandbox_name": "default/a", "event": "access_requested",
         "creating": true, "endpoints": [], "advisory": true});
-    let first = |turn: &mut Turn| turn.note("default/a", &more);
-    drop(Gate::create(kernel(), catalog(), ledger.clone(), first).unwrap());
+    let first = |transaction: &mut Transaction| transaction.record_event("default/a", &more);
+    drop(Decider::create(kernel(), catalog(), ledger.clone(), first).unwrap());
     let error = Adapter::open(kernel(), catalog(), ledger);
     let error = error.err().unwrap().to_string();
     assert!(error.contains("revision 1 was not recorded by"), "{error}");

@@ -1,6 +1,8 @@
-use crate::catalog::Released;
+//! Changes to a fleet: plans written by hand, and plans made from a grant.
+
+use crate::catalog::ReleasePoint;
 use crate::error::{self, Result};
-use crate::yaml::{self, counted};
+use crate::yaml::{self, limited_list};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -15,36 +17,36 @@ pub struct Plan {
     pub(crate) sources: Vec<String>,
     pub(crate) sinks: Vec<String>,
     pub(crate) steps: Vec<Change>,
-    pub(crate) origin: Option<Origin>,
+    pub(crate) context: Option<GrantContext>,
 }
 
-/// Where a plan made from a grant came from. A ledger holds its history to it.
+/// What a ledger checks before it decides a plan that was made from a grant.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Origin {
+pub struct GrantContext {
     /// The text of the catalog that gave the grant's destinations their names.
     pub(crate) catalog: String,
-    /// What the catalog says was released, which the ledger holds the node to over all it
-    /// was ever given.
-    pub(crate) released: Vec<Released>,
+    /// The catalog's release points. The subject's edges, old and new together, must respect
+    /// them.
+    pub(crate) release_points: Vec<ReleasePoint>,
     /// The node the grant is for.
     pub subject: String,
-    pub presence: Presence,
-    /// Whether a person typed the subject's name. One that could be mistaken for a recorded
-    /// name is then refused. A name another system keeps is taken exactly.
-    pub typed: bool,
-    /// What the grant was decided from, which is recorded with its entry.
+    pub expected_node: ExpectedNode,
+    /// Whether a person typed the subject's name. If so, a name that is similar to a recorded
+    /// one is refused as a likely mistake.
+    pub typed_by_person: bool,
+    /// See `Entry::basis`.
     pub basis: Option<serde_json::Value>,
 }
 
-/// What the ledger must already hold of a grant's subject.
+/// Whether the caller expects the ledger to hold a grant's subject already.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Presence {
-    /// No approved entry names it. A name with a history is not a new node.
+pub enum ExpectedNode {
+    /// No approved entry names it.
     New,
-    /// An approved entry names it. A misspelt name is not a node with no history.
-    Known,
-    /// Either. A name with a history keeps it, which can only reject more.
-    Any,
+    /// An approved entry names it. This finds a misspelt name.
+    Existing,
+    /// The caller does not know.
+    Either,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,31 +58,31 @@ pub enum Change {
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
+struct PlanFile {
     version: u32,
-    #[serde(deserialize_with = "counted")]
+    #[serde(deserialize_with = "limited_list")]
     sources: Vec<String>,
-    #[serde(deserialize_with = "counted")]
+    #[serde(deserialize_with = "limited_list")]
     sinks: Vec<String>,
-    #[serde(default, deserialize_with = "counted")]
+    #[serde(default, deserialize_with = "limited_list")]
     nodes: Vec<String>,
-    #[serde(deserialize_with = "counted")]
+    #[serde(deserialize_with = "limited_list")]
     steps: Vec<Step>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Step {
-    #[serde(default, deserialize_with = "counted")]
+    #[serde(default, deserialize_with = "limited_list")]
     add: Vec<Edge>,
-    #[serde(default, deserialize_with = "counted")]
+    #[serde(default, deserialize_with = "limited_list")]
     remove: Vec<Edge>,
 }
 
 impl Plan {
     /// A source or sink that no step mentions. In a plan that stands alone that is a
     /// mistake, most often a name spelt differently where it is used.
-    pub fn unused_endpoint(&self) -> Option<&str> {
+    pub fn unused_source_or_sink(&self) -> Option<&str> {
         let used: BTreeSet<&str> = self.names().collect();
         let endpoints = self.sources.iter().chain(&self.sinks);
         endpoints
@@ -97,13 +99,14 @@ impl Plan {
         added.flatten().cloned().collect()
     }
 
-    /// What the plan was decided from, if it was made from a grant.
     pub(crate) fn basis(&self) -> Option<serde_json::Value> {
-        self.origin.as_ref().and_then(|origin| origin.basis.clone())
+        self.context
+            .as_ref()
+            .and_then(|origin| origin.basis.clone())
     }
 
-    pub fn origin(&self) -> Option<&Origin> {
-        self.origin.as_ref()
+    pub fn context(&self) -> Option<&GrantContext> {
+        self.context.as_ref()
     }
 
     pub(crate) fn names(&self) -> impl Iterator<Item = &str> {
@@ -114,18 +117,17 @@ impl Plan {
     }
 
     pub fn read(input: impl Read) -> Result<Self> {
-        yaml::read::<Document>(input, MAX_INPUT)?.validate(false)
+        yaml::read::<PlanFile>(input, MAX_INPUT)?.validate(false)
     }
 
-    /// A plan of one change that the command builds for itself, held to the rules of one
-    /// that was read, but for this: it may add nothing. Such a change records what a grant
-    /// was decided from when the grant gave nothing new.
-    pub(crate) fn changing(
+    /// A plan of one change, checked like one that was read from a file, except that the
+    /// change may be empty. An empty change records an event.
+    pub(crate) fn from_change(
         sources: Vec<String>,
         sinks: Vec<String>,
         nodes: Vec<String>,
         change: Change,
-        origin: Origin,
+        origin: GrantContext,
     ) -> Result<Self> {
         let step = match change {
             Change::Add(add) => Step {
@@ -137,7 +139,7 @@ impl Plan {
                 remove,
             },
         };
-        let document = Document {
+        let document = PlanFile {
             version: 1,
             sources,
             sinks,
@@ -145,13 +147,13 @@ impl Plan {
             steps: vec![step],
         };
         let mut plan = document.validate(true)?;
-        plan.origin = Some(origin);
+        plan.context = Some(origin);
         Ok(plan)
     }
 }
 
-impl Document {
-    fn validate(self, may_add_nothing: bool) -> Result<Plan> {
+impl PlanFile {
+    fn validate(self, may_be_empty: bool) -> Result<Plan> {
         if self.version != 1 {
             return error::invalid(format!("unsupported plan version {}", self.version));
         }
@@ -167,7 +169,7 @@ impl Document {
             if !declared.insert(name.as_str()) {
                 return error::invalid(format!("{name} is declared twice"));
             }
-            if let Some(other) = folded.insert(alike(name), name) {
+            if let Some(other) = folded.insert(similarity_key(name), name) {
                 return error::invalid(format!(
                     "{other} and {name} differ only in case or punctuation"
                 ));
@@ -177,21 +179,21 @@ impl Document {
         let mut steps = Vec::with_capacity(self.steps.len());
         for (index, step) in self.steps.into_iter().enumerate() {
             let change = step
-                .validate(&declared, may_add_nothing)
-                .map_err(|error| error.within(format!("step {}", index + 1)))?;
+                .validate(&declared, may_be_empty)
+                .map_err(|error| error.context(format!("step {}", index + 1)))?;
             steps.push(change);
         }
         Ok(Plan {
             sources: self.sources,
             sinks: self.sinks,
             steps,
-            origin: None,
+            context: None,
         })
     }
 }
 
 impl Step {
-    fn validate(self, declared: &BTreeSet<&str>, may_add_nothing: bool) -> Result<Change> {
+    fn validate(self, declared: &BTreeSet<&str>, may_be_empty: bool) -> Result<Change> {
         for name in self.add.iter().chain(&self.remove).flatten() {
             validate_name(name)?;
             if !declared.contains(name.as_str()) {
@@ -203,15 +205,15 @@ impl Step {
         match (self.add.is_empty(), self.remove.is_empty()) {
             (false, true) => Ok(Change::Add(self.add)),
             (true, false) => Ok(Change::Remove(self.remove)),
-            (true, true) if may_add_nothing => Ok(Change::Add(Vec::new())),
+            (true, true) if may_be_empty => Ok(Change::Add(Vec::new())),
             _ => error::invalid("specify either add or remove with at least one edge"),
         }
     }
 }
 
-/// What two names share when they differ only in case or punctuation: their letters and
-/// digits, in order.
-pub(crate) fn alike(name: &str) -> String {
+/// The letters and digits of a name, in lower case. Names with the same key are easily
+/// mistaken for each other.
+pub(crate) fn similarity_key(name: &str) -> String {
     let kept = name.chars().filter(char::is_ascii_alphanumeric);
     kept.map(|c| c.to_ascii_lowercase()).collect()
 }
@@ -236,7 +238,10 @@ mod tests {
 
     #[test]
     fn names_with_other_letters_or_digits_are_told_apart() {
-        assert_eq!(super::alike("./My_Docs:1/"), super::alike("mydocs1"));
+        assert_eq!(
+            super::similarity_key("./My_Docs:1/"),
+            super::similarity_key("mydocs1")
+        );
         let plan = "version: 1\nsources: [data]\nsinks: [public]\n\
                     nodes: [v1.2, v13, v1, docs, docs2, a/b, b/a]\n\
                     steps: [{add: [[data, v1.2], [v1.2, public]]}]";

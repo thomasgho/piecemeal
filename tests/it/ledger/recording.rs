@@ -27,7 +27,7 @@ fn recording_continues_where_the_ledger_stopped() {
         "fresh-publisher",
         "public",
     ];
-    assert_eq!(preview["steps"][1]["witness"], json!(route));
+    assert_eq!(preview["steps"][1]["route"], json!(route));
     assert_eq!(status(&ledger)["revision"], 4);
 
     let second = report(&on_ledger(&["record", "-", "--json"], &ledger, NEXT_PLAN));
@@ -78,7 +78,7 @@ fn recording_continues_where_the_ledger_stopped() {
         "{told}"
     );
     assert!(
-        told.contains("         docs → fresh-publisher  asked for here"),
+        told.contains("         docs → fresh-publisher  requested here"),
         "{told}"
     );
     assert!(report(&on_ledger(&["explain", "5", "--json"], &ledger, ""))["route"].is_null());
@@ -171,7 +171,7 @@ fn a_ledger_is_always_a_file_with_the_name_given() {
             PLAN,
         )
     };
-    refused(&record(""), "the ledger needs a file name");
+    refused(&record(""), "a value is required for '--ledger <FILE>'");
     for name in [":memory:", "file:fleet.sqlite?mode=memory"] {
         assert_eq!(record(name).status.code(), Some(1), "{name}");
         assert_eq!(status(&scratch.file(name))["revision"], 4, "{name}");

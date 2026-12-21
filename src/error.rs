@@ -2,7 +2,7 @@ use std::fmt;
 
 /// What went wrong, by what can be done about it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Kind {
+pub enum ErrorKind {
     /// What was given cannot be used: a file, an argument, a name.
     Invalid,
     /// What was asked cannot be decided by the rules there are. Nothing is assumed.
@@ -16,7 +16,7 @@ pub enum Kind {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Error {
-    kind: Kind,
+    kind: ErrorKind,
     message: String,
 }
 
@@ -24,34 +24,34 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     pub fn invalid(message: impl ToString) -> Self {
-        Self::new(Kind::Invalid, message)
+        Self::new(ErrorKind::Invalid, message)
     }
 
     pub fn unresolved(message: impl ToString) -> Self {
-        Self::new(Kind::Unresolved, message)
+        Self::new(ErrorKind::Unresolved, message)
     }
 
     pub fn ledger(message: impl ToString) -> Self {
-        Self::new(Kind::Ledger, message)
+        Self::new(ErrorKind::Ledger, message)
     }
 
     pub fn kernel(message: impl ToString) -> Self {
-        Self::new(Kind::Kernel, message)
+        Self::new(ErrorKind::Kernel, message)
     }
 
-    fn new(kind: Kind, message: impl ToString) -> Self {
+    fn new(kind: ErrorKind, message: impl ToString) -> Self {
         Self {
             kind,
             message: message.to_string(),
         }
     }
 
-    pub fn kind(&self) -> Kind {
+    pub fn kind(&self) -> ErrorKind {
         self.kind
     }
 
     /// The same error, said of the file or the step it arose in.
-    pub fn within(self, context: impl fmt::Display) -> Self {
+    pub fn context(self, context: impl fmt::Display) -> Self {
         Self::new(self.kind, format!("{context}: {}", self.message))
     }
 }

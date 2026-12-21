@@ -1,6 +1,8 @@
+//! The catalog: which role each place has that a fleet can reach.
+
 use crate::error::{self, Error, Result};
-use crate::plan::{Edge, alike, validate_name};
-use crate::yaml::{self, Text, counted, counted_map};
+use crate::plan::{Edge, similarity_key, validate_name};
+use crate::yaml::{self, PlainString, limited_list, limited_map};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
@@ -8,89 +10,84 @@ use std::net::Ipv4Addr;
 
 const MAX_INPUT: u64 = 1024 * 1024;
 
-/// The sink that stands for every destination the catalog does not list.
+/// The sink that stands for every place the catalog does not list.
 pub const PUBLIC: &str = "public";
 
-/// What a listed host and port is, and for a node its name.
+/// A host name and a port.
+pub type Place = (String, u16);
+
+/// What a listed place is to the fleet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "is", rename_all = "snake_case")]
-pub enum Class {
-    Source {
-        node: String,
-    },
-    Store {
-        node: String,
-    },
-    Sink {
-        node: String,
-    },
-    /// Where what was released for a sink is served. It is a node of its own, exposed like
-    /// a store if someone who could have read a secret reaches it, since what a policy
-    /// calls reading may write. Who reads it may send to `sink` only.
-    Released {
-        node: String,
-        sink: String,
-    },
-    /// Approved to receive secrets and assumed to pass nothing on. Not a node.
+#[serde(tag = "role", rename_all = "snake_case")]
+pub enum Role {
+    /// Holds a secret.
+    Source { node: String },
+    /// Can be written and read back, so it passes on what it is sent.
+    Store { node: String },
+    /// Outside. No secret may reach it.
+    Sink { node: String },
+    /// Serves files that were released for `sink`. Whoever reads them may send to that sink
+    /// only. The place itself is treated as a store, since a policy that allows reading may
+    /// also allow writing.
+    ReleasePoint { node: String, sink: String },
+    /// May receive secrets and is assumed to pass nothing on. It is not a node.
     Trusted,
 }
 
-impl Class {
-    /// The node the place belongs to, if it is one.
+impl Role {
+    /// The node the place belongs to.
     pub fn node(&self) -> Option<&str> {
         match self {
             Self::Source { node }
             | Self::Store { node }
             | Self::Sink { node }
-            | Self::Released { node, .. } => Some(node),
+            | Self::ReleasePoint { node, .. } => Some(node),
             Self::Trusted => None,
         }
     }
 }
 
-/// A node that holds what was released, and the sink it was released for.
+/// The node of a place that serves released files, and the sink they were released for.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Released {
+pub struct ReleasePoint {
     pub node: String,
     pub sink: String,
 }
 
-/// What was released was reviewed for one sink. A node that reads it may send there and
-/// nowhere else: not to another sink, not to a store that others read, and not to where
-/// something was released for another sink. Why these edges would let it, if they would.
-/// The kernel cannot hold this, since to it what was released is a node like any other.
-pub fn beyond_release(released: &[Released], node: &str, edges: &BTreeSet<Edge>) -> Option<String> {
+/// Why a node with these edges could pass on released files to somewhere else than the sink
+/// they were reviewed for, if it could. The kernel does not check this: to it a release point
+/// is a store like any other.
+pub fn release_violation(
+    release_points: &[ReleasePoint],
+    node: &str,
+    edges: &BTreeSet<Edge>,
+) -> Option<String> {
     let reads = |from: &str| edges.contains(&[from.to_string(), node.to_string()]);
-    released
-        .iter()
-        .filter(|released| reads(&released.node))
-        .find_map(|read| {
-            let allowed = [&read.sink, &read.node];
-            let elsewhere = |[from, to]: &&Edge| from == node && !allowed.contains(&to);
-            let [_, other] = edges.iter().find(elsewhere)?;
-            Some(format!(
-                "a sandbox that reads what was released for {} may send to {} only, and with this \
-                 {node} could read it and reach {other}",
-                read.sink, read.sink
-            ))
-        })
+    let mut read = release_points.iter().filter(|point| reads(&point.node));
+    read.find_map(|point| {
+        let allowed = [&point.sink, &point.node];
+        let is_violation = |[from, to]: &&Edge| from == node && !allowed.contains(&to);
+        let [_, other] = edges.iter().find(is_violation)?;
+        Some(format!(
+            "a sandbox that reads what was released for {sink} may send to {sink} only, and with \
+             this {node} could read it and reach {other}",
+            sink = point.sink
+        ))
+    })
 }
 
-/// What each destination of a fleet is. A catalog grants nothing.
+/// The role of each place a fleet can reach. A catalog grants nothing.
 #[derive(Debug)]
 pub struct Catalog {
     fleet: String,
-    places: BTreeMap<Place, Class>,
+    places: BTreeMap<Place, Role>,
+    /// The same for the same content, however the file is laid out. A ledger keeps it.
     text: String,
 }
 
-/// A host name and a port.
-pub type Place = (String, u16);
-
-/// A catalog as a ledger keeps it: the same text for the same content, however the file it
-/// was read from is laid out.
+/// What `Catalog::text` is made from.
 #[derive(Serialize, Deserialize)]
-struct Recorded {
+struct RecordedCatalog {
     fleet: String,
     places: Vec<RecordedPlace>,
 }
@@ -100,58 +97,60 @@ struct RecordedPlace {
     host: String,
     port: u16,
     #[serde(flatten)]
-    class: Class,
+    role: Role,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Document {
+struct CatalogFile {
     version: u32,
-    fleet: Text,
-    #[serde(deserialize_with = "counted_map")]
-    secret: BTreeMap<String, Endpoint>,
-    #[serde(default, deserialize_with = "counted_map")]
-    stores: BTreeMap<String, Store>,
-    #[serde(default, deserialize_with = "counted_map")]
-    sinks: BTreeMap<String, Sink>,
-    #[serde(default, deserialize_with = "counted")]
-    trusted: Vec<Text>,
-    default: Text,
+    fleet: PlainString,
+    #[serde(deserialize_with = "limited_map")]
+    secret: BTreeMap<String, SecretEntry>,
+    #[serde(default, deserialize_with = "limited_map")]
+    stores: BTreeMap<String, StoreEntry>,
+    #[serde(default, deserialize_with = "limited_map")]
+    sinks: BTreeMap<String, SinkEntry>,
+    #[serde(default, deserialize_with = "limited_list")]
+    trusted: Vec<PlainString>,
+    default: PlainString,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Endpoint {
-    endpoint: Text,
-    /// Where else the same data is reached: another service before it, or where it was.
-    #[serde(default, deserialize_with = "counted")]
-    also: Vec<Text>,
+struct SecretEntry {
+    endpoint: PlainString,
+    /// Other places with the same data, such as a second service for it, or where it was
+    /// before.
+    #[serde(default, deserialize_with = "limited_list")]
+    also: Vec<PlainString>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Sink {
-    endpoint: Text,
-    /// Where exports that were released for this sink are served, if any are.
+struct SinkEntry {
+    endpoint: PlainString,
+    /// Where files that were released for this sink are served.
     #[serde(default)]
-    releases: Option<Text>,
+    releases: Option<PlainString>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Store {
-    kind: Text,
-    endpoint: Text,
-    #[serde(default, deserialize_with = "counted")]
-    also: Vec<Text>,
+struct StoreEntry {
+    kind: PlainString,
+    endpoint: PlainString,
+    #[serde(default, deserialize_with = "limited_list")]
+    also: Vec<PlainString>,
 }
 
-/// A host name in the one spelling it is compared in: lower case, without final dots.
-/// Anything but letters, digits, dots and hyphens is refused, and `*` only on request.
-pub fn hostname(text: &str, wildcard: bool) -> Option<String> {
+/// A host name in the spelling it is compared in: lower case, without final dots. None if it
+/// holds anything but letters, digits, dots, hyphens and, if allowed, `*`.
+pub fn normalize_host(text: &str, allow_wildcard: bool) -> Option<String> {
     let host = text.trim_end_matches('.').to_ascii_lowercase();
-    let allowed =
-        |c: u8| c.is_ascii_alphanumeric() || c == b'.' || c == b'-' || (wildcard && c == b'*');
+    let allowed = |c: u8| {
+        c.is_ascii_alphanumeric() || c == b'.' || c == b'-' || (allow_wildcard && c == b'*')
+    };
     (!host.is_empty() && host.bytes().all(allowed)).then_some(host)
 }
 
@@ -169,7 +168,7 @@ pub fn is_plain_address(host: &str) -> bool {
     host.parse::<Ipv4Addr>().is_ok()
 }
 
-impl Document {
+impl CatalogFile {
     fn check(&self) -> Result<()> {
         if self.version != 1 {
             return error::invalid(format!("unsupported catalog version {}", self.version));
@@ -189,7 +188,7 @@ impl Document {
         }
     }
 
-    /// The name of a sink that releases are served for also names a directory of them.
+    /// The name of a sink with releases is also the name of the directory they are put in.
     fn check_releases(&self) -> Result<()> {
         let serving = self
             .sinks
@@ -204,41 +203,41 @@ impl Document {
         }
     }
 
-    /// Every entry with what it is and each place it is at.
-    fn listed(self) -> impl Iterator<Item = (Class, Vec<String>)> {
-        let places = |first: Text, also: Vec<Text>| {
+    /// The role of every entry, with the URL of each of its places.
+    fn entries(self) -> impl Iterator<Item = (Role, Vec<String>)> {
+        let places = |first: PlainString, also: Vec<PlainString>| {
             let all = std::iter::once(first).chain(also);
-            all.map(|Text(url)| url).collect()
+            all.map(|PlainString(url)| url).collect()
         };
         let secrets = self.secret.into_iter();
         let stores = self.stores.into_iter();
         let trusted = self.trusted.into_iter();
         let sinks = self.sinks.into_iter().flat_map(|(name, at)| {
-            let released = at.releases.map(|Text(url)| {
+            let released = at.releases.map(|PlainString(url)| {
                 let node = format!("{name}.releases");
                 let sink = name.clone();
-                (Class::Released { node, sink }, vec![url])
+                (Role::ReleasePoint { node, sink }, vec![url])
             });
             [
-                Some((Class::Sink { node: name }, vec![at.endpoint.0])),
+                Some((Role::Sink { node: name }, vec![at.endpoint.0])),
                 released,
             ]
         });
-        (secrets
-            .map(move |(name, at)| (Class::Source { node: name }, places(at.endpoint, at.also))))
-        .chain(
-            stores
-                .map(move |(name, at)| (Class::Store { node: name }, places(at.endpoint, at.also))),
-        )
-        .chain(sinks.flatten())
-        .chain(trusted.map(|Text(url)| (Class::Trusted, vec![url])))
+        (secrets.map(move |(name, at)| (Role::Source { node: name }, places(at.endpoint, at.also))))
+            .chain(
+                stores.map(move |(name, at)| {
+                    (Role::Store { node: name }, places(at.endpoint, at.also))
+                }),
+            )
+            .chain(sinks.flatten())
+            .chain(trusted.map(|PlainString(url)| (Role::Trusted, vec![url])))
     }
 }
 
-/// Takes a node's name, refusing one that could be mistaken for a name already taken.
-fn claim(names: &mut BTreeMap<String, String>, name: &str) -> Result<()> {
+/// Adds a node's name, unless it is or could be mistaken for one that is in use.
+fn reserve_name(names: &mut BTreeMap<String, String>, name: &str) -> Result<()> {
     validate_name(name)?;
-    match names.insert(alike(name), name.to_string()) {
+    match names.insert(similarity_key(name), name.to_string()) {
         Some(other) if other == name => error::invalid(format!("{name} is listed twice")),
         Some(other) => error::invalid(format!(
             "{other} and {name} differ only in case or punctuation"
@@ -247,7 +246,7 @@ fn claim(names: &mut BTreeMap<String, String>, name: &str) -> Result<()> {
     }
 }
 
-fn origin(url: &str) -> Result<(String, u16)> {
+fn parse_endpoint(url: &str) -> Result<(String, u16)> {
     let (rest, default) = if let Some(rest) = url.strip_prefix("https://") {
         (rest, 443)
     } else if let Some(rest) = url.strip_prefix("http://") {
@@ -266,7 +265,7 @@ fn origin(url: &str) -> Result<(String, u16)> {
             )
         }
     };
-    let host = hostname(host, false)
+    let host = normalize_host(host, false)
         .ok_or_else(|| Error::invalid(format!("{url} must name one host and no path")))?;
     if is_address(&host) && !is_plain_address(&host) {
         return error::invalid(format!(
@@ -278,19 +277,19 @@ fn origin(url: &str) -> Result<(String, u16)> {
 
 impl Catalog {
     pub fn read(input: impl Read) -> Result<Self> {
-        let document: Document = yaml::read(input, MAX_INPUT)?;
+        let document: CatalogFile = yaml::read(input, MAX_INPUT)?;
         document.check()?;
         document.check_releases()?;
         let fleet = document.fleet.0.clone();
-        let mut names = BTreeMap::from([(alike(PUBLIC), PUBLIC.to_string())]);
+        let mut names = BTreeMap::from([(similarity_key(PUBLIC), PUBLIC.to_string())]);
         let mut places = BTreeMap::new();
-        for (class, urls) in document.listed() {
-            if let Some(name) = class.node() {
-                claim(&mut names, name)?;
+        for (role, urls) in document.entries() {
+            if let Some(name) = role.node() {
+                reserve_name(&mut names, name)?;
             }
             for url in urls {
-                let (host, port) = origin(&url)?;
-                if places.insert((host.clone(), port), class.clone()).is_some() {
+                let (host, port) = parse_endpoint(&url)?;
+                if places.insert((host.clone(), port), role.clone()).is_some() {
                     return error::invalid(format!("{host}:{port} is listed twice"));
                 }
             }
@@ -298,15 +297,15 @@ impl Catalog {
         Ok(Self::new(fleet, places))
     }
 
-    fn new(fleet: String, places: BTreeMap<Place, Class>) -> Self {
-        let recorded = Recorded {
+    fn new(fleet: String, places: BTreeMap<Place, Role>) -> Self {
+        let recorded = RecordedCatalog {
             fleet: fleet.clone(),
-            // A map keeps its entries in order.
+            // In the order of the map, which is by host and port.
             places: (places.iter())
-                .map(|((host, port), class)| RecordedPlace {
+                .map(|((host, port), role)| RecordedPlace {
                     host: host.clone(),
                     port: *port,
-                    class: class.clone(),
+                    role: role.clone(),
                 })
                 .collect(),
         };
@@ -318,13 +317,12 @@ impl Catalog {
         }
     }
 
-    /// The catalog a ledger was decided with. Text this version would not write could mean
-    /// something else.
+    /// Reads the text a ledger keeps. PlainString this version would not write is an error.
     pub fn from_recorded(text: &str) -> Result<Self> {
         let unknown = || Error::ledger("the ledger's catalog is not one this version reads");
-        let recorded: Recorded = serde_json::from_str(text).map_err(|_| unknown())?;
+        let recorded: RecordedCatalog = serde_json::from_str(text).map_err(|_| unknown())?;
         let places = recorded.places.into_iter();
-        let places = places.map(|place| ((place.host, place.port), place.class));
+        let places = places.map(|place| ((place.host, place.port), place.role));
         let catalog = Self::new(recorded.fleet, places.collect());
         match catalog.text == text {
             true => Ok(catalog),
@@ -336,16 +334,15 @@ impl Catalog {
         &self.fleet
     }
 
-    /// The fleet and what the catalog says each place is, as a ledger keeps it.
     pub fn text(&self) -> &str {
         &self.text
     }
 
-    pub fn places(&self) -> impl Iterator<Item = (&Place, &Class)> {
+    pub fn places(&self) -> impl Iterator<Item = (&Place, &Role)> {
         self.places.iter()
     }
 
-    pub fn find(&self, host: &str, port: u16) -> Option<&Class> {
+    pub fn role_of(&self, host: &str, port: u16) -> Option<&Role> {
         self.places.get(&(host.to_string(), port))
     }
 
@@ -353,35 +350,34 @@ impl Catalog {
         self.places.keys().map(|(host, _)| host.as_str())
     }
 
-    /// The host itself, once for each port it is listed on.
-    pub fn hosts_named<'a>(&'a self, host: &str) -> impl Iterator<Item = &'a str> {
+    /// The host, once for each port it is listed on. Empty if it is not listed.
+    pub fn entries_for_host<'a>(&'a self, host: &str) -> impl Iterator<Item = &'a str> {
         let ports = (host.to_string(), u16::MIN)..=(host.to_string(), u16::MAX);
         self.places.range(ports).map(|((host, _), _)| host.as_str())
     }
 
-    pub fn lists(&self, host: &str) -> bool {
-        self.hosts_named(host).next().is_some()
+    pub fn lists_host(&self, host: &str) -> bool {
+        self.entries_for_host(host).next().is_some()
     }
 
     /// The names of the catalog's nodes of one kind.
-    fn names(&self, kind: fn(&Class) -> bool) -> Vec<String> {
-        let of_kind = self.places.values().filter(|class| kind(class));
-        let names: BTreeSet<&str> = of_kind.filter_map(Class::node).collect();
+    fn names(&self, kind: fn(&Role) -> bool) -> Vec<String> {
+        let of_kind = self.places.values().filter(|role| kind(role));
+        let names: BTreeSet<&str> = of_kind.filter_map(Role::node).collect();
         names.into_iter().map(String::from).collect()
     }
 
     pub fn sources(&self) -> Vec<String> {
-        self.names(|class| matches!(class, Class::Source { .. }))
+        self.names(|role| matches!(role, Role::Source { .. }))
     }
 
     pub fn stores(&self) -> Vec<String> {
-        self.names(|class| matches!(class, Class::Store { .. }))
+        self.names(|role| matches!(role, Role::Store { .. }))
     }
 
-    /// The nodes that hold what was released, each with the sink it was released for.
-    pub fn released(&self) -> Vec<Released> {
-        let released = self.places.values().filter_map(|class| match class {
-            Class::Released { node, sink } => Some(Released {
+    pub fn release_points(&self) -> Vec<ReleasePoint> {
+        let released = self.places.values().filter_map(|role| match role {
+            Role::ReleasePoint { node, sink } => Some(ReleasePoint {
                 node: node.clone(),
                 sink: sink.clone(),
             }),
@@ -390,29 +386,33 @@ impl Catalog {
         released.collect()
     }
 
-    /// The nodes that are neither a source nor a sink: the stores and what was released.
+    /// The nodes that are neither a source nor a sink: the stores and release points.
     pub fn nodes(&self) -> Vec<String> {
         let mut nodes = self.stores();
-        nodes.extend(self.released().into_iter().map(|released| released.node));
+        nodes.extend(
+            self.release_points()
+                .into_iter()
+                .map(|released| released.node),
+        );
         nodes
     }
 
-    /// The host and port of a sink, or of where its releases are served. Each has one.
-    pub fn place(&self, node: &str) -> Option<String> {
+    /// `HOST:PORT` of a sink or release point, which have one place each.
+    pub fn address_of(&self, node: &str) -> Option<String> {
         let mut places = self.places.iter();
-        let ((host, port), _) = places.find(|(_, class)| class.node() == Some(node))?;
+        let ((host, port), _) = places.find(|(_, role)| role.node() == Some(node))?;
         Some(format!("{host}:{port}"))
     }
 
     /// The named sinks. `PUBLIC` is a sink besides.
     pub fn sinks(&self) -> Vec<String> {
-        self.names(|class| matches!(class, Class::Sink { .. }))
+        self.names(|role| matches!(role, Role::Sink { .. }))
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Catalog, Class, Released, is_address};
+    use super::{Catalog, ReleasePoint, Role, is_address};
 
     const RELEASE: &str = include_str!("../examples/release/piecemeal.yaml");
 
@@ -420,29 +420,29 @@ mod tests {
     fn the_release_catalog_is_read() {
         let catalog = Catalog::read(RELEASE.as_bytes()).unwrap();
         assert_eq!(catalog.fleet(), "release");
-        for (host, class) in [
+        for (host, role) in [
             (
                 "customers.internal.test",
-                Class::Source {
+                Role::Source {
                     node: "customer-data".into(),
                 },
             ),
             (
                 "docs.internal.test",
-                Class::Store {
+                Role::Store {
                     node: "docs".into(),
                 },
             ),
             (
                 "collector.public.test",
-                Class::Sink {
+                Role::Sink {
                     node: "release-collector".into(),
                 },
             ),
-            ("inference.internal.test", Class::Trusted),
+            ("inference.internal.test", Role::Trusted),
         ] {
-            assert_eq!(catalog.find(host, 443), Some(&class));
-            assert_eq!(catalog.find(host, 80), None);
+            assert_eq!(catalog.role_of(host, 443), Some(&role));
+            assert_eq!(catalog.role_of(host, 80), None);
         }
 
         // The text follows what the catalog says, not how the file is laid out.
@@ -473,26 +473,26 @@ mod tests {
     #[test]
     fn a_sink_may_say_where_what_was_released_for_it_is_served() {
         let plain = Catalog::read(RELEASE.as_bytes()).unwrap();
-        assert!(plain.released().is_empty());
+        assert!(plain.release_points().is_empty());
         assert_eq!(plain.nodes(), ["docs"]);
 
         let endpoint = "    endpoint: https://collector.public.test:443";
         let serving = format!("{endpoint}\n    releases: http://releases.internal.test:8080");
         let serving = RELEASE.replace(endpoint, &serving);
         let catalog = Catalog::read(serving.as_bytes()).unwrap();
-        let released = Class::Released {
+        let released = Role::ReleasePoint {
             node: "release-collector.releases".into(),
             sink: "release-collector".into(),
         };
         assert_eq!(
-            catalog.find("releases.internal.test", 8080),
+            catalog.role_of("releases.internal.test", 8080),
             Some(&released)
         );
-        let served = Released {
+        let served = ReleasePoint {
             node: "release-collector.releases".into(),
             sink: "release-collector".into(),
         };
-        assert_eq!(catalog.released(), [served]);
+        assert_eq!(catalog.release_points(), [served]);
         assert_eq!(catalog.nodes(), ["docs", "release-collector.releases"]);
         assert_eq!(catalog.sinks(), ["release-collector"]);
         assert_ne!(catalog.text(), plain.text());
@@ -602,8 +602,8 @@ mod tests {
         let address = RELEASE.replacen(docs, "https://10.0.5.20", 1);
         let catalog = Catalog::read(address.as_bytes()).unwrap();
         assert_eq!(
-            catalog.find("10.0.5.20", 443),
-            Some(&Class::Store {
+            catalog.role_of("10.0.5.20", 443),
+            Some(&Role::Store {
                 node: "docs".into()
             })
         );

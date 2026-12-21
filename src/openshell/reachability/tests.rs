@@ -1,13 +1,18 @@
-use super::super::{Failure, Policy};
+use super::super::Policy;
 use super::{edges, matches};
-use crate::admission::Grant;
-use crate::catalog::{Catalog, Class, PUBLIC};
-use crate::plan::{Edge, Origin, Plan, Presence};
+use crate::catalog::{Catalog, PUBLIC, Role};
+use crate::decider::Grant;
+use crate::error::{Error, ErrorKind, Result};
+use crate::plan::{Edge, ExpectedNode, GrantContext, Plan};
 use std::collections::BTreeSet;
 
 const CATALOG: &str = include_str!("../../../examples/release/piecemeal.yaml");
 const WRITER: &str = include_str!("../../../examples/release/writer.yaml");
 const PUBLISHER: &str = include_str!("../../../examples/release/publisher.yaml");
+
+fn is_unresolved(error: &Error) -> bool {
+    error.kind() == ErrorKind::Unresolved
+}
 
 fn catalog() -> Catalog {
     Catalog::read(CATALOG.as_bytes()).unwrap()
@@ -16,20 +21,18 @@ fn catalog() -> Catalog {
 fn plan(
     catalog: &Catalog,
     sandbox: &str,
-    presence: Presence,
+    expected_node: ExpectedNode,
     policy: &Policy,
-) -> Result<(Origin, Option<Plan>), Failure> {
+) -> Result<(GrantContext, Option<Plan>)> {
     let grant = Grant {
         subject: sandbox.to_string(),
-        presence,
-        typed: true,
+        expected_node,
+        typed_by_person: true,
         edges: edges(catalog, sandbox, policy)?.into_iter().collect(),
         basis: None,
-        news: false,
+        always_record: false,
     };
-    grant
-        .plan(catalog)
-        .map_err(|error| Failure::Invalid(error.to_string()))
+    grant.plan(catalog)
 }
 
 fn policy(endpoints: &str) -> Policy {
@@ -37,7 +40,7 @@ fn policy(endpoints: &str) -> Policy {
     Policy::read(text.as_bytes()).unwrap()
 }
 
-fn reached(endpoints: &str) -> Result<Vec<String>, Failure> {
+fn reached(endpoints: &str) -> Result<Vec<String>> {
     let edges = edges(&catalog(), "box", &policy(endpoints))?;
     Ok(edges
         .iter()
@@ -65,14 +68,20 @@ fn the_release_policies_become_the_edges_of_the_release_plan() {
             edge("publisher", "release-collector"),
         ])
     );
-    let (origin, built) = plan(&catalog(), "writer", Presence::New, &read(WRITER)).unwrap();
+    let (origin, built) = plan(&catalog(), "writer", ExpectedNode::New, &read(WRITER)).unwrap();
     let built = built.unwrap();
     assert_eq!(built.sources, ["customer-data"]);
     assert_eq!(built.sinks, ["release-collector", PUBLIC]);
-    assert_eq!(built.origin(), Some(&origin));
+    assert_eq!(built.context(), Some(&origin));
     assert_eq!(origin.subject, "writer");
     assert_eq!(origin.catalog, catalog().text());
-    let (_, idle) = plan(&catalog(), "idle", Presence::Known, &read("version: 1")).unwrap();
+    let (_, idle) = plan(
+        &catalog(),
+        "idle",
+        ExpectedNode::Existing,
+        &read("version: 1"),
+    )
+    .unwrap();
     assert!(idle.is_none());
 }
 
@@ -210,7 +219,9 @@ fn a_destination_that_cannot_be_classified_is_never_guessed() {
         ("{host: 'example.com/path', port: 443}", "is not understood"),
     ] {
         match reached(endpoints) {
-            Err(Failure::Unresolved(found)) => assert!(found.contains(reason), "{found}"),
+            Err(found) if is_unresolved(&found) => {
+                assert!(found.to_string().contains(reason), "{found}")
+            }
             other => panic!("{endpoints}: {other:?}"),
         }
     }
@@ -218,22 +229,22 @@ fn a_destination_that_cannot_be_classified_is_never_guessed() {
     let relayed = Policy::read(middleware.as_bytes()).unwrap();
     assert!(matches!(
         edges(&catalog(), "box", &relayed),
-        Err(Failure::Unresolved(_))
+        Err(error) if is_unresolved(&error)
     ));
     let anywhere = policy("{host: example.com, port: 443}");
     for name in ["docs", "Public", "customer_data", "customerdata", "a b"] {
-        let invalid = plan(&catalog(), name, Presence::New, &anywhere);
-        assert!(matches!(invalid, Err(Failure::Invalid(_))), "{name}");
+        let invalid = plan(&catalog(), name, ExpectedNode::New, &anywhere);
+        assert_eq!(invalid.err().unwrap().kind(), ErrorKind::Invalid, "{name}");
         let idle = Policy::read(&b"version: 1"[..]).unwrap();
-        let invalid = plan(&catalog(), name, Presence::New, &idle);
-        assert!(matches!(invalid, Err(Failure::Invalid(_))), "{name}");
+        let invalid = plan(&catalog(), name, ExpectedNode::New, &idle);
+        assert_eq!(invalid.err().unwrap().kind(), ErrorKind::Invalid, "{name}");
     }
 
     let wildcards: Vec<_> = (0..1001)
         .map(|n| format!("{{host: '*.w{n}.test', port: 443}}"))
         .collect();
     let many = edges(&catalog(), "box", &policy(&wildcards.join(", ")));
-    assert!(matches!(many, Err(Failure::Invalid(_))));
+    assert_eq!(many.unwrap_err().kind(), ErrorKind::Invalid);
 }
 
 /// What was released for a sink is a node that holds no secret. Who reads it may send to
@@ -274,7 +285,8 @@ fn a_reader_of_what_was_released_may_send_to_its_sink_only() {
         ("*.public.test", "reach"),
     ] {
         match reached(&["releases.internal.test", "collector.public.test", beyond]) {
-            Err(Failure::Unresolved(found)) => {
+            Err(found) if is_unresolved(&found) => {
+                let found = found.to_string();
                 assert!(
                     found.contains("may send to release-collector only"),
                     "{found}"
@@ -303,7 +315,7 @@ fn a_reader_of_what_was_released_may_send_to_its_sink_only() {
             .map(|host| format!("{{host: '{host}', port: 443}}"))
             .collect();
         let both = edges(&catalog, "box", &policy(&endpoints.join(", ")));
-        assert!(matches!(both, Err(Failure::Unresolved(_))), "{both:?}");
+        assert_eq!(both.unwrap_err().kind(), ErrorKind::Unresolved);
     }
 }
 
@@ -326,7 +338,7 @@ fn a_gateway_name_or_an_address_the_catalog_lists_is_classified() {
     let other = policy("{host: host.openshell.internal, port: 443}");
     assert!(matches!(
         edges(&catalog, "box", &other),
-        Err(Failure::Unresolved(_))
+        Err(error) if is_unresolved(&error)
     ));
 }
 
@@ -536,8 +548,10 @@ fn every_connection_a_policy_admits_is_covered_by_an_edge() {
             // port the catalog does not list.
             let cause = endpoints.iter().any(|(pattern, ports)| {
                 let unlisted = |host: &&str| {
-                    catalog.lists(host)
-                        && !ports.iter().all(|port| catalog.find(host, *port).is_some())
+                    catalog.lists_host(host)
+                        && !ports
+                            .iter()
+                            .all(|port| catalog.role_of(host, *port).is_some())
                 };
                 HOSTS
                     .iter()
@@ -553,16 +567,16 @@ fn every_connection_a_policy_admits_is_covered_by_an_edge() {
         for (pattern, ports) in &endpoints {
             for host in HOSTS.iter().filter(|host| admitted(pattern, host)) {
                 for port in ports {
-                    let needed = match catalog.find(host, *port) {
-                        Some(Class::Source { node: name }) => vec![edge(name, "box")],
-                        Some(Class::Sink { node: name }) => vec![edge("box", name)],
-                        Some(Class::Store { node: name }) => {
+                    let needed = match catalog.role_of(host, *port) {
+                        Some(Role::Source { node: name }) => vec![edge(name, "box")],
+                        Some(Role::Sink { node: name }) => vec![edge("box", name)],
+                        Some(Role::Store { node: name }) => {
                             vec![edge(name, "box"), edge("box", name)]
                         }
-                        Some(Class::Released { node, .. }) => {
+                        Some(Role::ReleasePoint { node, .. }) => {
                             vec![edge(node, "box"), edge("box", node)]
                         }
-                        Some(Class::Trusted) => vec![],
+                        Some(Role::Trusted) => vec![],
                         None => vec![edge("box", PUBLIC)],
                     };
                     for edge in needed {

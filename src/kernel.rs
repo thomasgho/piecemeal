@@ -66,7 +66,7 @@ pub struct Outcome {
 
 /// What the kernel answers when some steps already carry a recorded decision.
 #[derive(Debug, PartialEq, Eq)]
-pub enum Answer {
+pub enum ReplayAnswer {
     /// Every recorded decision is the one the kernel makes. Holds its decisions for the
     /// remaining steps and the state after the last.
     Decided(Outcome),
@@ -76,7 +76,7 @@ pub enum Answer {
 
 impl Kernel {
     /// The kernel at a path. A build that recorded its kernel's digest still runs no other.
-    pub fn at(path: PathBuf) -> Self {
+    pub fn at_path(path: PathBuf) -> Self {
         Self { path }
     }
 
@@ -130,18 +130,18 @@ impl Kernel {
     }
 
     /// Starts a kernel that decides the changes of one fleet as they are sent.
-    pub fn follow(&self, sources: &[String], sinks: &[String]) -> Result<Session> {
+    pub fn start_session(&self, sources: &[String], sinks: &[String]) -> Result<Session> {
         self.verify()?;
         Session::start(&self.path, sources, sinks)
     }
 
-    pub fn pinned() -> bool {
+    pub fn has_pinned_digest() -> bool {
         PINNED.is_some()
     }
 
     /// Checks that the program at the kernel's path speaks the protocol and refuses a known
     /// leak.
-    pub fn probe(&self) -> Result<&Path> {
+    pub fn self_test(&self) -> Result<&Path> {
         let output = self.run("--protocol", &[], process::TIMEOUT)?;
         if output != format!("{PROTOCOL}\n").as_bytes() {
             return error::kernel(format!("unexpected kernel response, expected {PROTOCOL}"));
@@ -160,14 +160,14 @@ impl Kernel {
 
     pub fn check(&self, plan: &Plan) -> Result<Outcome> {
         match self.replay(plan, &[])? {
-            Answer::Decided(outcome) => Ok(outcome),
-            Answer::Diverged { .. } => error::kernel("invalid kernel response"),
+            ReplayAnswer::Decided(outcome) => Ok(outcome),
+            ReplayAnswer::Diverged { .. } => error::kernel("invalid kernel response"),
         }
     }
 
     /// Decides the plan. The kernel compares its decisions for the first steps with the
     /// ones recorded for them, name by name.
-    pub fn replay(&self, plan: &Plan, recorded: &[Decision]) -> Result<Answer> {
+    pub fn replay(&self, plan: &Plan, recorded: &[Decision]) -> Result<ReplayAnswer> {
         let request = Request::new(plan, recorded)?;
         let steps = u32::try_from(plan.steps.len()).unwrap_or(u32::MAX);
         let timeout = process::TIMEOUT + STEP_ALLOWANCE.saturating_mul(steps);

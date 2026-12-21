@@ -1,14 +1,15 @@
 //! One ledger and several who write to it, in this process and in others.
 
 use crate::support::command::{on_ledger, report, status};
-use crate::support::gateway::{create, gate};
+use crate::support::gateway::{adapter, create};
 use crate::support::{
     CATALOG, COLLECTOR, CUSTOMERS, DOCS, NEXT_PLAN, PLAN, Scratch, catalog, kernel, scratch_ledger,
     verified,
 };
-use piecemeal::Presence;
-use piecemeal::admission::{Gate, Grant, Ruling};
+use piecemeal::ExpectedNode;
+use piecemeal::decider::{Decider, Grant, Ruling};
 use piecemeal::ledger::{self};
+use piecemeal::openshell::Caller;
 use piecemeal::openshell::{Adapter, Mode};
 use serde_json::json;
 use std::fs;
@@ -68,7 +69,7 @@ fn concurrent_writers_are_serialized() {
 #[test]
 fn operations_that_arrive_together_are_decided_one_after_another() {
     let ledger = scratch_ledger("together");
-    let gate = Arc::new(gate(&ledger));
+    let adapter = Arc::new(adapter(&ledger));
     // Each reader alone is fine. Whichever comes after the writer completes a route.
     let operations = [
         create("writer", &[CUSTOMERS, DOCS]),
@@ -79,8 +80,12 @@ fn operations_that_arrive_together_are_decided_one_after_another() {
     let deciding: Vec<_> = operations
         .into_iter()
         .map(|operation| {
-            let gate = Arc::clone(&gate);
-            thread::spawn(move || gate.decide("CreateSandbox", &operation, None).unwrap())
+            let adapter = Arc::clone(&adapter);
+            thread::spawn(move || {
+                adapter
+                    .decide("CreateSandbox", &operation, Caller::Person)
+                    .unwrap()
+            })
         })
         .collect();
     let rulings: Vec<_> = deciding
@@ -111,15 +116,16 @@ fn operations_that_arrive_together_are_decided_one_after_another() {
     assert_eq!(verified(&ledger).0.entries.len(), 5);
 }
 
-/// Two gates on one ledger, as when one interceptor takes over from another, each see what
+/// Two adapters on one ledger, as when one interceptor takes over from another, each see what
 /// the other recorded.
 #[test]
 fn two_gates_on_one_ledger_follow_each_other() {
     let ledger = scratch_ledger("shared");
-    let first = gate(&ledger);
-    let second = gate(&ledger);
-    let create = |gate: &Adapter, name: &str, hosts: &[&str]| {
-        gate.decide("CreateSandbox", &create(name, hosts), None)
+    let first = adapter(&ledger);
+    let second = adapter(&ledger);
+    let create = |adapter: &Adapter, name: &str, hosts: &[&str]| {
+        adapter
+            .decide("CreateSandbox", &create(name, hosts), Caller::Person)
             .unwrap()
     };
     assert!(matches!(
@@ -138,7 +144,7 @@ fn two_gates_on_one_ledger_follow_each_other() {
         create(&second, "sender", &[COLLECTOR]),
         Ruling::Approved { revision: 5, .. }
     ));
-    // The same creation through the other gate is one more sandbox the name may stand for.
+    // The same creation through the other adapter is one more sandbox the name may stand for.
     let again = create(&first, "sender", &[COLLECTOR]);
     assert!(
         matches!(again, Ruling::Approved { revision: 6, .. }),
@@ -157,14 +163,14 @@ fn two_gates_on_one_ledger_follow_each_other() {
             [start(), other.join().unwrap()]
         });
         assert_ne!(started[0], started[1], "round {round}");
-        let gates = [gate(&ledger), gate(&ledger)];
+        let adapters = [adapter(&ledger), adapter(&ledger)];
         let rulings: Vec<_> = thread::scope(|scope| {
-            let deciding: Vec<_> = gates
+            let deciding: Vec<_> = adapters
                 .iter()
                 .enumerate()
-                .map(|(index, gate)| {
+                .map(|(index, adapter)| {
                     let name = format!("reader-{index}");
-                    scope.spawn(move || create(gate, &name, &[DOCS]))
+                    scope.spawn(move || create(adapter, &name, &[DOCS]))
                 })
                 .collect();
             deciding
@@ -184,21 +190,21 @@ fn two_gates_on_one_ledger_follow_each_other() {
     }
 }
 
-/// A gate answers from the ledger as the file holds it now, also where it would not have
+/// A adapter answers from the ledger as the file holds it now, also where it would not have
 /// to ask the kernel.
 #[test]
 fn a_gate_does_not_answer_from_a_history_another_gate_moved_on() {
     let ledger = scratch_ledger("moved");
     let catalog = || catalog(CATALOG);
-    let (first, ()) = Gate::create(kernel(), catalog(), ledger.clone(), |_| Ok(())).unwrap();
-    let second = Gate::open(kernel(), catalog(), ledger.clone()).unwrap();
+    let (first, ()) = Decider::create(kernel(), catalog(), ledger.clone(), |_| Ok(())).unwrap();
+    let second = Decider::open(kernel(), catalog(), ledger.clone()).unwrap();
     let grant = |subject: &str, edges: &[[&str; 2]]| Grant {
         subject: subject.into(),
-        presence: Presence::Any,
-        typed: false,
+        expected_node: ExpectedNode::Either,
+        typed_by_person: false,
         edges: edges.iter().map(|edge| edge.map(String::from)).collect(),
         basis: None,
-        news: false,
+        always_record: false,
     };
     let sender = grant(
         "default/a",
@@ -210,7 +216,7 @@ fn a_gate_does_not_answer_from_a_history_another_gate_moved_on() {
     ));
     assert_eq!(
         second
-            .turn(|turn| turn.retire("default/a", &json!({})))
+            .transaction(|transaction| transaction.end_grants("default/a", &json!({})))
             .unwrap(),
         Some(2)
     );
@@ -231,7 +237,7 @@ fn a_gate_does_not_answer_from_a_history_another_gate_moved_on() {
     ));
     assert_eq!(
         second
-            .turn(|turn| turn.retire("default/a", &json!({})))
+            .transaction(|transaction| transaction.end_grants("default/a", &json!({})))
             .unwrap(),
         Some(5)
     );
@@ -241,14 +247,15 @@ fn a_gate_does_not_answer_from_a_history_another_gate_moved_on() {
     ));
 }
 
-/// A ledger that goes missing or is put back as it once was has forgotten grants. The gate
+/// A ledger that goes missing or is put back as it once was has forgotten grants. The adapter
 /// stops deciding and never starts a second ledger.
 #[test]
 fn a_ledger_that_is_removed_or_replaced_is_not_recorded_to() {
     let ledger = scratch_ledger("removed");
-    let gate = gate(&ledger);
-    let decide =
-        |name: &str, hosts: &[&str]| gate.decide("CreateSandbox", &create(name, hosts), None);
+    let adapter = adapter(&ledger);
+    let decide = |name: &str, hosts: &[&str]| {
+        adapter.decide("CreateSandbox", &create(name, hosts), Caller::Person)
+    };
     assert!(matches!(
         decide("writer", &[CUSTOMERS, DOCS]),
         Ok(Ruling::Approved { .. })
@@ -269,7 +276,7 @@ fn a_ledger_that_is_removed_or_replaced_is_not_recorded_to() {
             .contains("no longer holds what was recorded"),
         "{gone}"
     );
-    assert_eq!(gone.kind(), piecemeal::Kind::Ledger);
+    assert_eq!(gone.kind(), piecemeal::ErrorKind::Ledger);
     assert!(!ledger.exists());
 
     fs::copy(&earlier, &ledger).unwrap();
@@ -287,16 +294,16 @@ fn a_ledger_that_is_removed_or_replaced_is_not_recorded_to() {
 #[test]
 fn a_ledger_that_was_written_to_is_not_replaced() {
     let ledger = scratch_ledger("replaced");
-    let gate = gate(&ledger);
+    let adapter = adapter(&ledger);
     let make = |name: &str| {
         let made = create(name, &[DOCS]);
-        gate.decide("CreateSandbox", &made, None)
+        adapter.decide("CreateSandbox", &made, Caller::Person)
     };
     make("a").unwrap();
     let history = || verified(&ledger).0;
     let before = history();
     make("b").unwrap();
-    let error = ledger::while_at(&ledger, &before.head, || Ok(())).unwrap_err();
+    let error = ledger::with_lock_at_head(&ledger, &before.head, || Ok(())).unwrap_err();
     assert!(
         error.to_string().contains("written to meanwhile"),
         "{error}"
@@ -305,7 +312,7 @@ fn a_ledger_that_was_written_to_is_not_replaced() {
     let now = history();
     let copy = ledger.with_file_name("copy.sqlite");
     thread::scope(|scope| {
-        let waiting = ledger::while_at(&ledger, &now.head, || {
+        let waiting = ledger::with_lock_at_head(&ledger, &now.head, || {
             let waiting = scope.spawn(|| make("c"));
             thread::sleep(std::time::Duration::from_millis(200));
             fs::copy(&ledger, &copy).unwrap();

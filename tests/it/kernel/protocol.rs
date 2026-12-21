@@ -10,7 +10,7 @@ fn check(plan: &str) -> Output {
 }
 
 #[test]
-fn release_histories_match_every_decision_and_witness() {
+fn release_histories_match_every_decision_and_route() {
     let fixtures: Value =
         serde_yaml_ng::from_str(include_str!("../../../examples/release/traces.yaml")).unwrap();
     for case in fixtures["cases"].as_array().unwrap() {
@@ -19,7 +19,7 @@ fn release_histories_match_every_decision_and_witness() {
         for step in &mut changes {
             let change = step.as_object_mut().unwrap();
             change.remove("expect");
-            change.remove("witness");
+            change.remove("route");
         }
         let plan = json!({
             "version": fixtures["version"],
@@ -36,7 +36,7 @@ fn release_histories_match_every_decision_and_witness() {
         assert_eq!(outcomes.len(), steps.len());
         for (observed, expected) in outcomes.iter().zip(steps) {
             assert_eq!(observed["decision"], expected["expect"], "{case}");
-            assert_eq!(observed["witness"], expected["witness"], "{case}");
+            assert_eq!(observed["route"], expected["route"], "{case}");
         }
     }
 }
@@ -58,7 +58,7 @@ steps:
     let report: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(report["steps"][0]["newly_exposed"], json!(["a", "b"]));
     assert_eq!(
-        report["steps"][1]["witness"],
+        report["steps"][1]["route"],
         json!(["secret", "a", "b", "public"])
     );
     assert_eq!(report["steps"][2]["decision"], "approve");
@@ -79,7 +79,7 @@ steps:
     assert_eq!(result.status.code(), Some(1));
     let report: Value = serde_json::from_slice(&result.stdout).unwrap();
     assert_eq!(
-        report["steps"][0]["witness"],
+        report["steps"][0]["route"],
         json!(["s", "no", "1", "1.0", "null", "0x10", "True", "t"])
     );
     assert_eq!(

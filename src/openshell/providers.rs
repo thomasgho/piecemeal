@@ -1,125 +1,132 @@
-//! What a provider adds to a sandbox that has it. A provider is of a type, the type names a
-//! profile, and the sandbox reaches the profile's endpoints besides those of its policy. The
-//! request that creates the sandbox names the provider and says none of this.
+//! What providers add to the sandboxes they are attached to.
 //!
-//! So each is taken in as the gateway is asked for it. A profile counts for every endpoint
-//! it was ever allowed, and a provider for every type, since which of two changes the
-//! gateway made last is not known here. That covers all there is once the gateway reports
-//! an import or a creation, which it refuses while there is another under the name:
-//! whatever was there before the interceptor is gone by then.
+//! A provider is created with a type, the type names a provider profile, and the profile
+//! names endpoints. A sandbox with the provider reaches them besides those of its policy.
+//! The request that creates the sandbox names only the provider, so what profiles and
+//! providers hold has to be known before.
+//!
+//! The gateway does not say which of two changes it made last. So a profile counts for every
+//! endpoint it was ever allowed, and a provider for every profile. One that existed before
+//! the interceptor is not known at all. It becomes known when the gateway reports importing
+//! or creating it, which the gateway refuses to do while there is another of the same name.
 
-use super::record::{Event, Reached, places};
+use super::events::{Event, RecordedEndpoint, places};
+use crate::catalog::Place;
+use crate::error::{self, Result};
 use std::collections::{BTreeSet, HashMap, HashSet};
-
-type Place = (String, u16);
 
 #[derive(Debug, Default)]
 struct Profile {
-    endpoints: BTreeSet<Place>,
-    imported: bool,
+    allowed_places: BTreeSet<Place>,
+    is_imported: bool,
 }
 
 #[derive(Debug, Default)]
 struct Provider {
-    types: BTreeSet<String>,
-    created: bool,
+    allowed_profiles: BTreeSet<String>,
+    is_created: bool,
 }
 
-/// Profiles are named `WORKSPACE/ID`, or `ID` for one of the whole platform, and providers
-/// `WORKSPACE/NAME`.
+/// Profiles go by `WORKSPACE/ID`, or by `ID` if they are the platform's, for all workspaces.
+/// Providers go by `WORKSPACE/NAME`.
 #[derive(Debug, Default)]
 pub struct Providers {
     profiles: HashMap<String, Profile>,
     providers: HashMap<String, Provider>,
-    /// The nodes that have each provider.
-    holders: HashMap<String, HashSet<String>>,
+    /// The nodes each provider is attached to.
+    attached: HashMap<String, HashSet<String>>,
 }
 
-/// The profiles a type can stand for. The gateway looks in the workspace first, then on the
-/// platform.
-fn meant(kind: &str) -> impl Iterator<Item = &str> {
-    let platform = kind.split_once('/').map(|(_, id)| id);
-    [kind].into_iter().chain(platform)
+/// The profiles the gateway may use for a name: that of the workspace or, if there is none,
+/// the platform's with the same id.
+fn candidates(profile: &str) -> impl Iterator<Item = &str> {
+    let of_platform = profile.split_once('/').map(|(_, id)| id);
+    [profile].into_iter().chain(of_platform)
 }
 
 impl Providers {
-    pub fn take(&mut self, event: &Event) {
+    pub fn apply(&mut self, event: &Event) {
         match event {
-            Event::Profile { profile, endpoints } => {
-                let known = self.profiles.entry(profile.clone()).or_default();
-                known.endpoints.extend(places(endpoints));
+            Event::ProfileAllowed { profile, endpoints } => {
+                let profile = self.profiles.entry(profile.clone()).or_default();
+                profile.allowed_places.extend(places(endpoints));
             }
             Event::ProfileImported { profile } => {
-                self.profiles.entry(profile.clone()).or_default().imported = true;
+                let profile = self.profiles.entry(profile.clone()).or_default();
+                profile.is_imported = true;
             }
-            Event::Provider { provider, kind } => {
-                let known = self.providers.entry(provider.clone()).or_default();
-                known.types.insert(kind.clone());
+            Event::ProviderAllowed { provider, profile } => {
+                let provider = self.providers.entry(provider.clone()).or_default();
+                provider.allowed_profiles.insert(profile.clone());
             }
             Event::ProviderCreated { provider } => {
-                self.providers.entry(provider.clone()).or_default().created = true;
+                let provider = self.providers.entry(provider.clone()).or_default();
+                provider.is_created = true;
             }
             _ => {}
         }
     }
 
-    pub fn give(&mut self, node: &str, providers: &[String]) {
+    pub fn attach(&mut self, node: &str, providers: &[String]) {
         for provider in providers {
-            let holders = self.holders.entry(provider.clone()).or_default();
-            holders.insert(node.to_string());
+            let nodes = self.attached.entry(provider.clone()).or_default();
+            nodes.insert(node.to_string());
         }
     }
 
-    pub fn has(&self, node: &str, provider: &str) -> bool {
-        let holders = self.holders.get(provider);
-        holders.is_some_and(|holders| holders.contains(node))
-    }
-
-    /// Takes a sandbox that is gone from those that have a provider.
-    pub fn free(&mut self, node: &str) {
-        self.holders.retain(|_, holders| {
-            holders.remove(node);
-            !holders.is_empty()
+    /// Detaches every provider from a node that has ended.
+    pub fn detach_all(&mut self, node: &str) {
+        self.attached.retain(|_, nodes| {
+            nodes.remove(node);
+            !nodes.is_empty()
         });
     }
 
-    /// Every endpoint a provider can add to a sandbox that has it.
-    pub fn reach(&self, provider: &str) -> Result<Vec<Reached>, String> {
-        let known = self.providers.get(provider).filter(|known| known.created);
-        let Some(known) = known else {
-            return Err(format!(
+    pub fn is_attached(&self, node: &str, provider: &str) -> bool {
+        let nodes = self.attached.get(provider);
+        nodes.is_some_and(|nodes| nodes.contains(node))
+    }
+
+    /// Every endpoint a provider may add to a sandbox.
+    pub fn endpoints_of(&self, provider: &str) -> Result<Vec<RecordedEndpoint>> {
+        let known = self.providers.get(provider);
+        let Some(known) = known.filter(|known| known.is_created) else {
+            return error::unresolved(format!(
                 "the gateway has not reported creating the provider {provider} through this \
                  interceptor, so what it adds is not known. Delete it and create it again"
             ));
         };
-        let mut endpoints = BTreeSet::new();
-        for kind in &known.types {
-            let meant = meant(kind).filter_map(|name| self.profiles.get(name));
-            endpoints.extend(meant.flat_map(|known| known.endpoints.iter().cloned()));
-        }
-        let reached = |(host, port)| Reached {
-            host,
-            ports: vec![port],
+        let profiles = known.allowed_profiles.iter();
+        let profiles = profiles.flat_map(|name| candidates(name));
+        let profiles = profiles.filter_map(|name| self.profiles.get(name));
+        let places: BTreeSet<&Place> = profiles
+            .flat_map(|profile| &profile.allowed_places)
+            .collect();
+        let endpoint = |(host, port): &Place| RecordedEndpoint {
+            host: host.clone(),
+            ports: vec![*port],
         };
-        Ok(endpoints.into_iter().map(reached).collect())
+        Ok(places.into_iter().map(endpoint).collect())
     }
 
-    /// Whether a profile may be given these endpoints. They would come to every sandbox that
-    /// has a provider of the type, so none may have one.
-    pub fn may_reach(&self, profile: &str, endpoints: &[Reached]) -> Result<(), String> {
+    /// Refuses a profile an endpoint it did not have if a provider with the profile is
+    /// attached to a sandbox, which would then reach the endpoint without being decided.
+    pub fn check_profile(&self, profile: &str, endpoints: &[RecordedEndpoint]) -> Result<()> {
         let known = self.profiles.get(profile);
-        let is_new = |place: &Place| known.is_none_or(|known| !known.endpoints.contains(place));
+        let is_new =
+            |place: &Place| known.is_none_or(|known| !known.allowed_places.contains(place));
         let Some((host, port)) = places(endpoints).find(is_new) else {
             return Ok(());
         };
-        let of_type = |provider: &&String| {
-            let known = self.providers.get(*provider);
-            let mut types = known.into_iter().flat_map(|known| &known.types);
-            types.any(|kind| meant(kind).any(|name| name == profile))
+        let has_profile = |provider: &String| {
+            let known = self.providers.get(provider);
+            let mut profiles = known.into_iter().flat_map(|known| &known.allowed_profiles);
+            profiles.any(|name| candidates(name).any(|name| name == profile))
         };
-        // Whose provider it is may not be the caller's to know.
-        match self.holders.keys().any(|provider| of_type(&provider)) {
-            true => Err(format!(
+        match self.attached.keys().any(has_profile) {
+            // The provider may be of a workspace the caller is not to know about, so it is not
+            // named.
+            true => error::unresolved(format!(
                 "a sandbox has or had a provider of the type {profile}, and this would add \
                  {host}:{port} to what it reaches. Import the profile under another id and create \
                  a provider of that type"
@@ -128,14 +135,19 @@ impl Providers {
         }
     }
 
-    /// Whether a provider may be created with a type. The gateway creates none whose profile
-    /// it does not have, so what is refused here for that is no loss.
-    pub fn may_be(&self, provider: &str, kind: &str) -> Result<(), String> {
-        if !self.profiles.get(kind).is_some_and(|known| known.imported) {
-            return Err(unknown_profile(kind));
+    /// Refuses to create a provider with a profile that is not known, or with another profile
+    /// than one of the same name that is attached to a sandbox.
+    pub fn check_provider(&self, provider: &str, profile: &str) -> Result<()> {
+        if !self
+            .profiles
+            .get(profile)
+            .is_some_and(|known| known.is_imported)
+        {
+            return error::unresolved(unknown_profile(profile));
         }
-        match !self.is_of(provider, kind) && self.holders.contains_key(provider) {
-            true => Err(format!(
+        let changes = !self.may_have_profile(provider, profile);
+        match changes && self.attached.contains_key(provider) {
+            true => error::unresolved(format!(
                 "a sandbox has the provider {provider}, which was of another type. Choose \
                  another name"
             )),
@@ -143,46 +155,50 @@ impl Providers {
         }
     }
 
-    pub fn is_of(&self, provider: &str, kind: &str) -> bool {
+    pub fn may_have_profile(&self, provider: &str, profile: &str) -> bool {
         let known = self.providers.get(provider);
-        known.is_some_and(|known| known.types.contains(kind))
+        known.is_some_and(|known| known.allowed_profiles.contains(profile))
     }
 
-    /// Whether the report of a provider's creation tells something.
-    pub fn awaits(&self, provider: &str) -> bool {
-        self.providers
-            .get(provider)
-            .is_some_and(|known| !known.created)
+    /// Whether allowing a profile these endpoints has to be recorded.
+    pub fn widens_profile(&self, profile: &str, endpoints: &[RecordedEndpoint]) -> bool {
+        let Some(known) = self.profiles.get(profile) else {
+            return true;
+        };
+        places(endpoints).any(|place| !known.allowed_places.contains(&place))
     }
 
-    /// Whether allowing a profile these endpoints tells something.
-    pub fn is_wider(&self, profile: &str, endpoints: &[Reached]) -> bool {
-        let known = self.profiles.get(profile);
-        known.is_none_or(|known| places(endpoints).any(|place| !known.endpoints.contains(&place)))
+    /// Whether to record the gateway's report that it created a provider. Not if it was not
+    /// allowed here, or was reported before.
+    pub fn is_new_provider_report(&self, provider: &str) -> bool {
+        let known = self.providers.get(provider);
+        known.is_some_and(|known| !known.is_created)
     }
 
-    /// Whether the report of an import tells something. If the import covers a profile of the
-    /// platform, that one must be known as well: a provider can fall back on it.
-    pub fn awaits_import(&self, profile: &str, covers: bool) -> bool {
-        let imported = |name: &str| self.profiles.get(name).map(|known| known.imported);
-        let platform = meant(profile).last().and_then(imported);
-        imported(profile) == Some(false) && (!covers || platform == Some(true))
+    /// Whether to record the gateway's report that it imported a profile. If the profile
+    /// hides one of the platform, that one must be known too, since the gateway goes back to
+    /// it when this one is deleted.
+    pub fn is_new_import_report(&self, profile: &str, hides_platform_profile: bool) -> bool {
+        let is_imported = |name: &str| self.profiles.get(name).map(|known| known.is_imported);
+        let of_platform = candidates(profile).last().and_then(is_imported);
+        is_imported(profile) == Some(false)
+            && (!hides_platform_profile || of_platform == Some(true))
     }
 }
 
-fn unknown_profile(kind: &str) -> String {
-    let (id, place, or) = match kind.split_once('/') {
+fn unknown_profile(profile: &str) -> String {
+    let (id, place, alternative) = match profile.split_once('/') {
         Some((workspace, id)) => (
             id,
             format!("for the workspace {workspace}"),
             ", or name the platform's with --global-profile",
         ),
-        None => (kind, "for the platform".to_string(), ""),
+        None => (profile, "for the platform".to_string(), ""),
     };
     format!(
         "the gateway has not reported importing the provider profile {id} {place} through this \
-         interceptor, or it covers one of the platform's that was not, so what it adds is not \
-         known. Import it, under another id if it is there already{or}"
+         interceptor, or it hides one of the platform's that was not, so what it adds is not \
+         known. Import it, under another id if it is there already{alternative}"
     )
 }
 

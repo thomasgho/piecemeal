@@ -1,5 +1,6 @@
-use super::super::Failure;
-use super::{Committed, LABEL, Proposal, committed, labels, read};
+use super::{PROFILE_ANNOTATION, Request, import_annotations, read};
+use crate::error::{ErrorKind, Result};
+use crate::openshell::events::RecordedEndpoint;
 use serde_json::{Value, json};
 
 /// Evaluations a v0.1.12 gateway sent, as its interceptor logged them.
@@ -30,12 +31,12 @@ fn recorded(name: &str) -> (String, Value) {
 }
 
 /// A host, its ports and whether `allowed_ips` is set.
-type Reached = (String, Vec<u16>, bool);
+type Endpoint = (String, Vec<u16>, bool);
 
 /// The sandbox, whether it is being created, and what its policy reaches.
-fn granted(proposal: Proposal) -> (String, bool, Vec<Reached>) {
-    let Proposal::Grant {
-        sandbox,
+fn granted(proposal: Request) -> (String, bool, Vec<Endpoint>) {
+    let Request::Access {
+        sandbox_name: sandbox,
         creating,
         policy,
     } = proposal
@@ -43,13 +44,14 @@ fn granted(proposal: Proposal) -> (String, bool, Vec<Reached>) {
         panic!("expected a grant");
     };
     let endpoints = policy.endpoints.into_iter();
-    let reached = endpoints.map(|endpoint| (endpoint.host, endpoint.ports, endpoint.addresses));
+    let reached =
+        endpoints.map(|endpoint| (endpoint.host, endpoint.ports, endpoint.sets_allowed_ips));
     (sandbox, creating, reached.collect())
 }
 
-fn reason(result: Result<Proposal, Failure>) -> String {
+fn reason(result: Result<Request>) -> String {
     match result {
-        Err(Failure::Unresolved(reason)) => reason,
+        Err(error) if error.kind() == ErrorKind::Unresolved => error.to_string(),
         other => panic!("{other:?}"),
     }
 }
@@ -80,7 +82,7 @@ fn what_a_gateway_sent_is_read() {
     for name in ["update-bootstrap", "update-remove-endpoint"] {
         let (method, operation) = recorded(name);
         assert!(
-            matches!(read(&method, &operation), Ok(Proposal::Unaffected)),
+            matches!(read(&method, &operation), Ok(Request::NothingNew)),
             "{name}"
         );
     }
@@ -103,7 +105,7 @@ fn what_a_gateway_sent_is_read() {
     assert_eq!(reached, [host("docs.internal.test")]);
 
     let (method, operation) = recorded("create-without-policy");
-    assert!(reason(read(&method, &operation)).contains("created without a policy"));
+    assert!(reason(read(&method, &operation)).contains("name a policy with --policy"));
 }
 
 fn create(spec: Value) -> Value {
@@ -260,11 +262,11 @@ fn an_operation_that_means_more_than_is_read_is_never_passed_over() {
     ]}));
     assert!(matches!(
         read("UpdateConfig", &narrowed),
-        Ok(Proposal::Unaffected)
+        Ok(Request::NothingNew)
     ));
     assert!(matches!(
         read("UpdateConfig", &update(json!({}))),
-        Ok(Proposal::Unaffected)
+        Ok(Request::NothingNew)
     ));
     for method in ["ExposeService", "DeleteSandbox", ""] {
         assert!(reason(read(method, &json!({}))).contains("not an operation this version decides"));
@@ -368,8 +370,8 @@ fn github(fields: Value) -> Value {
     profile
 }
 
-fn reached(host: &str) -> crate::openshell::record::Reached {
-    crate::openshell::record::Reached {
+fn reached(host: &str) -> RecordedEndpoint {
+    RecordedEndpoint {
         host: host.into(),
         ports: vec![443],
     }
@@ -383,13 +385,17 @@ fn a_provider_s_type_and_its_profile_are_read_by_workspace_or_platform() {
         let mut operation = json!({"profiles": [item.clone()]});
         let fields = fields.as_object().unwrap().clone();
         operation.as_object_mut().unwrap().extend(fields);
-        for (index, annotations) in labels(&operation).unwrap_or_default().iter().enumerate() {
+        for (index, annotations) in import_annotations(&operation)
+            .unwrap_or_default()
+            .iter()
+            .enumerate()
+        {
             operation["profiles"][index]["profile"]["annotations"] = annotations.clone();
         }
         read("ImportProviderProfiles", &operation)
     };
     let expected =
-        |name: &str| Proposal::Profiles(vec![(name.into(), vec![reached("api.github.test")])]);
+        |name: &str| Request::Profiles(vec![(name.into(), vec![reached("api.github.test")])]);
     assert_eq!(import(json!({})), Ok(expected("github")));
     let scoped = import(json!({"workspaceScope": team}));
     assert_eq!(scoped, Ok(expected("team/github")));
@@ -401,23 +407,23 @@ fn a_provider_s_type_and_its_profile_are_read_by_workspace_or_platform() {
     // The gateway does not report the workspace, so an import has to say it, and says no other.
     for label in [
         json!({}),
-        json!({LABEL: "github"}),
-        json!({LABEL: "other/github"}),
+        json!({PROFILE_ANNOTATION: "github"}),
+        json!({PROFILE_ANNOTATION: "other/github"}),
     ] {
         let item = json!({"profile": github(json!({"annotations": label}))});
         let operation = json!({"profiles": [item], "workspaceScope": team});
         let found = reason(read("ImportProviderProfiles", &operation));
         assert!(
-            found.contains("import of team/github is not labelled"),
+            found.contains("import of team/github lacks its annotation"),
             "{found}"
         );
-        let expected = json!([{LABEL: "team/github"}]);
-        assert_eq!(json!(labels(&operation).unwrap()), expected);
+        let expected = json!([{PROFILE_ANNOTATION: "team/github"}]);
+        assert_eq!(json!(import_annotations(&operation).unwrap()), expected);
     }
     let kept = json!({"profiles": [{"profile": github(json!({"annotations": {"own": "1"}}))}]});
     assert_eq!(
-        json!(labels(&kept).unwrap()),
-        json!([{"own": "1", LABEL: "github"}])
+        json!(import_annotations(&kept).unwrap()),
+        json!([{"own": "1", PROFILE_ANNOTATION: "github"}])
     );
 
     let provider = |fields: Value| {
@@ -427,9 +433,9 @@ fn a_provider_s_type_and_its_profile_are_read_by_workspace_or_platform() {
         let operation = json!({"workspaceScope": team, "provider": provider});
         read("CreateProvider", &operation)
     };
-    let expected = |kind: &str| Proposal::Provider {
+    let expected = |kind: &str| Request::Provider {
         provider: "team/Mine_1".into(),
-        kind: kind.into(),
+        profile: kind.into(),
     };
     assert_eq!(provider(json!({})), Ok(expected("github")));
     let scoped = provider(json!({"profileWorkspace": "team"}));
@@ -437,8 +443,8 @@ fn a_provider_s_type_and_its_profile_are_read_by_workspace_or_platform() {
 
     let attached = json!({"workspaceScope": team, "sandbox": "box", "provider": "Mine_1"});
     let attached = read("AttachSandboxProvider", &attached).unwrap();
-    let Proposal::Grant {
-        sandbox,
+    let Request::Access {
+        sandbox_name: sandbox,
         creating: false,
         policy,
     } = attached
@@ -492,36 +498,4 @@ fn a_provider_s_type_and_its_profile_are_read_by_workspace_or_platform() {
         let found = reason(import(json!({"profiles": [{"profile": github(fields)}]})));
         assert!(found.contains(expected), "{expected}: {found}");
     }
-}
-
-#[test]
-fn an_import_is_known_by_its_label_when_it_is_reported() {
-    let labelled = github(json!({"annotations": {LABEL: "team/github"}}));
-    let response = |fields: Value| {
-        let mut response = json!({"imported": true, "profiles": [labelled]});
-        let fields = fields.as_object().unwrap().clone();
-        response.as_object_mut().unwrap().extend(fields);
-        committed("ImportProviderProfiles", &response)
-    };
-    let imported = |covers| Committed::Imported(vec![("team/github".into(), covers)]);
-    assert_eq!(response(json!({})), imported(false));
-    let noted = json!([{"field": "id", "severity": "warning", "profileId": "github"}]);
-    assert_eq!(response(json!({"diagnostics": noted})), imported(true));
-    let unlabelled = response(json!({"profiles": [github(json!({}))]}));
-    assert_eq!(unlabelled, Committed::Imported(vec![]));
-    assert_eq!(response(json!({"imported": false})), Committed::Other);
-    let mislabelled = github(json!({"annotations": {LABEL: "team/other"}}));
-    let mislabelled = response(json!({"profiles": [mislabelled]}));
-    assert_eq!(mislabelled, Committed::Imported(vec![]));
-
-    let created = json!({"provider": {"metadata": {"name": "mine", "workspace": "team"}}});
-    let provider = "team/mine".into();
-    assert_eq!(
-        committed("CreateProvider", &created),
-        Committed::Provided { provider }
-    );
-    assert_eq!(
-        committed("CreateProvider", &json!({"provider": {}})),
-        Committed::Other
-    );
 }

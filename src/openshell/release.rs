@@ -1,84 +1,76 @@
-//! Releasing a reviewed export. A person looked at its bytes and says they may go to one
-//! sink. The ledger records who, which bytes and why. Nothing is sent by that: the export
-//! is then served where the catalog says releases for the sink are, and a sandbox whose
-//! policy reads it is decided like any other.
+//! Records that a person released a reviewed export for one sink.
+//!
+//! Recording it sends nothing. The export's files are then served where the catalog says
+//! releases for the sink are, and a sandbox that is to read them there is decided like any
+//! other.
 
 use super::adapter::Adapter;
-use super::record::{Event, Record};
+use super::events::{Basis, Event};
 use crate::error::{self, Error, Result};
 use crate::kernel::Decision;
 use crate::ledger::{Entry, History};
 
 pub struct Release {
-    /// The export, by its name.
+    /// The id of the export.
     pub export: String,
-    /// The digest of its manifest, as the person who reviewed it gave it.
+    /// The digest of its manifest, as given by whoever reviewed it.
     pub digest: String,
     pub sink: String,
     pub by: String,
     pub reason: String,
 }
 
-/// The releases a history holds, as they were recorded.
-fn releases(history: &History) -> impl Iterator<Item = Record> {
-    let approved = |entry: &&Entry| matches!(entry.decision, Decision::Approve(_));
-    let bases = (history.entries.iter())
-        .filter(approved)
-        .filter_map(|entry| entry.basis.as_ref());
-    // Only these are read whole, which keeps this quick for a long history.
-    let released = bases.filter(|basis| basis["event"] == "released");
-    released.filter_map(Record::read)
-}
-
-/// Whether the ledger holds the release of these bytes for the node.
-fn released_before(history: &History, node: &str, release: &Release) -> bool {
-    releases(history).any(|record| match &record.event {
-        Event::Released { export, digest, .. } => {
-            record.node == node && *export == release.export && *digest == release.digest
-        }
-        _ => false,
-    })
-}
-
-/// Records a release. The revision that records it, or none if these bytes were released
-/// for the sink before: that needs no second release.
+/// Records a release. The revision it has, or none if the same export was released for the
+/// sink before.
 pub fn release(adapter: &Adapter, release: &Release) -> Result<Option<usize>> {
-    let gate = adapter.gate();
-    let served = gate.catalog().released();
-    let Some(served) = served
-        .into_iter()
-        .find(|served| served.sink == release.sink)
-    else {
+    let catalog = adapter.catalog();
+    let points = catalog.release_points();
+    let Some(point) = points.into_iter().find(|point| point.sink == release.sink) else {
         return error::invalid(format!(
             "{} is not a sink the catalog says releases are served for",
             release.sink
         ));
     };
-    let node = served.node;
-    let place = |node: &str| {
-        let place = gate.catalog().place(node);
-        place.ok_or_else(|| Error::invalid(format!("{node} is not in the catalog")))
-    };
-    let (to, from) = (place(&release.sink)?, place(&node)?);
     if release.reason.trim().is_empty() || release.reason.contains(char::is_control) {
         return error::invalid("a release needs a reason, in one line of text");
     }
-    let record = Record {
-        node,
-        sandbox: String::new(),
-        event: Event::Released {
+    let address = |node: &str| {
+        let address = catalog.address_of(node);
+        address.ok_or_else(|| Error::invalid(format!("{node} is not in the catalog")))
+    };
+    let basis = Basis {
+        event: Event::ExportReleased {
             export: release.export.clone(),
             digest: release.digest.clone(),
+            sink_address: address(&release.sink)?,
+            served_from: address(&point.node)?,
             by: release.by.clone(),
             reason: release.reason.clone(),
-            to,
-            served: from,
         },
+        node: point.node,
+        sandbox_name: String::new(),
     };
-    gate.turn(|turn| {
-        if released_before(turn.history(), &record.node, release) {
+    adapter.transaction(|_, transaction| {
+        if was_released(transaction.history(), &basis.node, release) {
             return Ok(None);
         }
-        turn.note(&record.node, &record.basis()).map(Some)
+        let revision = transaction.record_event(&basis.node, &basis.to_value())?;
+        Ok(Some(revision))
+    })
+}
+
+fn was_released(history: &History, release_point: &str, release: &Release) -> bool {
+    let approved = |entry: &&Entry| matches!(entry.decision, Decision::Approve(_));
+    let mut bases = (history.entries.iter())
+        .filter(approved)
+        .filter_map(|entry| entry.basis.as_ref())
+        // Looked at before the whole basis is read, which keeps this quick for a long history.
+        .filter(|basis| basis["event"] == "export_released")
+        .filter_map(Basis::read);
+    bases.any(|basis| match &basis.event {
+        Event::ExportReleased { export, digest, .. } => {
+            basis.node == release_point && *export == release.export && *digest == release.digest
+        }
+        _ => false,
     })
 }

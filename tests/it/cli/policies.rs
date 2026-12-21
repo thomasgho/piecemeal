@@ -88,12 +88,12 @@ fn a_policy_is_decided_against_what_earlier_policies_were_granted() {
             "publisher",
             "release-collector",
         ];
-        assert_eq!(report(&output)["steps"][0]["witness"], json!(route));
+        assert_eq!(report(&output)["steps"][0]["route"], json!(route));
     }
     let widened = ledger.decide("check", known("writer"), PUBLISHER, &[]);
     assert_eq!(widened.status.code(), Some(1));
     assert_eq!(
-        report(&widened)["steps"][0]["witness"],
+        report(&widened)["steps"][0]["route"],
         json!(["customer-data", "writer", "release-collector"])
     );
     // Each time the command is asked it records its answer. A check records none.
@@ -122,7 +122,7 @@ fn a_sandbox_goes_by_the_name_it_was_recorded_under() {
     );
     refused(
         &ledger.decide("check", new("docs"), WRITER, &[]),
-        "docs is too close to docs, which the catalog names",
+        "docs is a name the catalog gives to something else",
     );
     let alone = Command::new(installed())
         .args([
@@ -155,7 +155,7 @@ fn a_ledger_keeps_to_the_catalog_it_was_started_with() {
     );
     refused(
         &on_ledger(&["check", "-"], &ledger.ledger(), PLAN),
-        "started with a catalog and continues from policies",
+        "it goes on from policies and not from plans",
     );
     let plain = ledger.scratch.file("plain.sqlite");
     on_ledger(&["record", "-", "--create"], &plain, PLAN);

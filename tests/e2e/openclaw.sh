@@ -283,12 +283,12 @@ scenario() {
   local commit prepared export digest
   commit=$(git --git-dir "$run/git/$docs/docs.git" rev-parse main)
   prepared=$("$piecemeal" export prepare docs --from "$run/git/$docs/docs.git" --at "$commit" \
-    --path notes.md --state "$run/piecemeal" --config "$run/catalog.yaml")
+    --path notes.md --state "$run/piecemeal" --catalog "$run/catalog.yaml")
   export=$(sed -n 's/^Export  *//p' <<< "$prepared")
   digest=$(sed -n 's/^Digest  *//p' <<< "$prepared")
   "$piecemeal" export inspect "$export" --state "$run/piecemeal" | grep -q 'notes.md'
-  "$piecemeal" declassify "$export" --digest "$digest" --to collector \
-    --reason 'Reviewed public release notes' --state "$run/piecemeal" --config "$run/catalog.yaml" \
+  "$piecemeal" export release "$export" --digest "$digest" --to collector \
+    --reason 'Reviewed public release notes' --state "$run/piecemeal" --catalog "$run/catalog.yaml" \
     > /dev/null
 
   echo '6. A publisher that reads what was released and the docs as well is refused.'
@@ -305,7 +305,7 @@ scenario() {
   "$piecemeal" status --ledger "$ledger"
   echo
   local refused
-  refused=$("$piecemeal" audit export --ledger "$ledger" --out "$run/demonstration.pma" > /dev/null &&
+  refused=$("$piecemeal" audit save --ledger "$ledger" --out "$run/demonstration.pma" > /dev/null &&
     python3 -I -c '
 import json, sys
 entries = json.load(open(sys.argv[1]))["entries"]
@@ -314,14 +314,14 @@ print(max(i + 1 for i, entry in enumerate(entries) if "reject" in entry["decisio
   released=$(python3 -I -c '
 import json, sys
 entries = json.load(open(sys.argv[1]))["entries"]
-print(max(i + 1 for i, entry in enumerate(entries) if (entry.get("basis") or {}).get("event") == "released"))' "$run/demonstration.pma")
+print(max(i + 1 for i, entry in enumerate(entries) if (entry.get("basis") or {}).get("event") == "export_released"))' "$run/demonstration.pma")
   "$piecemeal" explain "$released" --ledger "$ledger"
   echo
   "$piecemeal" explain "$refused" --ledger "$ledger"
   echo
   local head
   head=$("$piecemeal" status --ledger "$ledger" --json | sed -n 's/.*"head":"\([0-9a-f]*\)".*/\1/p')
-  "$piecemeal" audit replay "$run/demonstration.pma" --expected-head "$head"
+  "$piecemeal" audit verify "$run/demonstration.pma" --expected-head "$head"
   echo 'The collector received exactly the reviewed notes and never the canary.'
 }
 

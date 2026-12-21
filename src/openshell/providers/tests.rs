@@ -1,8 +1,8 @@
 use super::Providers;
-use crate::openshell::record::{Event, Reached};
+use crate::openshell::events::{Event, RecordedEndpoint};
 
-fn at(hosts: &[&str]) -> Vec<Reached> {
-    let reached = |host: &&str| Reached {
+fn at(hosts: &[&str]) -> Vec<RecordedEndpoint> {
+    let reached = |host: &&str| RecordedEndpoint {
         host: host.to_string(),
         ports: vec![443],
     };
@@ -10,7 +10,7 @@ fn at(hosts: &[&str]) -> Vec<Reached> {
 }
 
 fn asked(profile: &str, hosts: &[&str]) -> Event {
-    Event::Profile {
+    Event::ProfileAllowed {
         profile: profile.into(),
         endpoints: at(hosts),
     }
@@ -22,13 +22,13 @@ fn imported(profile: &str) -> Event {
     }
 }
 
-fn provider(name: &str, kind: &str) -> [Event; 2] {
+fn provider(name: &str, profile: &str) -> [Event; 2] {
     let provider = name.to_string();
-    let kind = kind.to_string();
+    let profile = profile.to_string();
     [
-        Event::Provider {
+        Event::ProviderAllowed {
             provider: provider.clone(),
-            kind,
+            profile,
         },
         Event::ProviderCreated { provider },
     ]
@@ -36,12 +36,12 @@ fn provider(name: &str, kind: &str) -> [Event; 2] {
 
 fn of(events: impl IntoIterator<Item = Event>) -> Providers {
     let mut providers = Providers::default();
-    events.into_iter().for_each(|event| providers.take(&event));
+    events.into_iter().for_each(|event| providers.apply(&event));
     providers
 }
 
 fn hosts(providers: &Providers, provider: &str) -> Vec<String> {
-    let reached = providers.reach(provider).unwrap();
+    let reached = providers.endpoints_of(provider).unwrap();
     reached.into_iter().map(|reached| reached.host).collect()
 }
 
@@ -50,24 +50,30 @@ fn hosts(providers: &Providers, provider: &str) -> Vec<String> {
 #[test]
 fn a_provider_reaches_what_its_profile_names_once_both_are_reported() {
     let mut providers = of([asked("team/git", &["git.test"])]);
-    let missing = |found: Result<(), String>, what: &str| {
-        let reason = found.unwrap_err();
+    let missing = |found: crate::error::Result<()>, what: &str| {
+        let reason = found.unwrap_err().to_string();
         assert!(reason.contains(what), "{reason}");
     };
-    let kind = providers.may_be("team/mine", "team/git");
+    let kind = providers.check_provider("team/mine", "team/git");
     missing(kind, "profile git for the workspace team");
-    missing(providers.may_be("team/mine", "git"), "for the platform");
-    providers.take(&imported("team/git"));
-    assert_eq!(providers.may_be("team/mine", "team/git"), Ok(()));
+    missing(
+        providers.check_provider("team/mine", "git"),
+        "for the platform",
+    );
+    providers.apply(&imported("team/git"));
+    assert_eq!(providers.check_provider("team/mine", "team/git"), Ok(()));
 
-    let reach = |providers: &Providers| providers.reach("team/mine").map(drop);
+    let reach = |providers: &Providers| providers.endpoints_of("team/mine").map(drop);
     missing(reach(&providers), "creating the provider team/mine");
     let [asking, created] = provider("team/mine", "team/git");
-    providers.take(&asking);
-    assert!(providers.awaits("team/mine") && !providers.awaits("team/other"));
+    providers.apply(&asking);
+    assert!(
+        providers.is_new_provider_report("team/mine")
+            && !providers.is_new_provider_report("team/other")
+    );
     missing(reach(&providers), "creating the provider team/mine");
-    providers.take(&created);
-    assert!(!providers.awaits("team/mine"));
+    providers.apply(&created);
+    assert!(!providers.is_new_provider_report("team/mine"));
     assert_eq!(hosts(&providers, "team/mine"), ["git.test"]);
 }
 
@@ -89,7 +95,7 @@ fn a_provider_counts_for_all_it_could_ever_reach() {
     );
     let mut providers = providers;
     let [again, _] = provider("team/mine", "other/git");
-    providers.take(&again);
+    providers.apply(&again);
     assert_eq!(hosts(&providers, "team/mine").len(), 4);
     // One of the platform's own scope never means a workspace's.
     let events = [
@@ -113,27 +119,35 @@ fn a_profile_or_provider_in_use_is_not_widened() {
     ];
     let mut providers = of(events.into_iter().chain(provider("team/mine", "team/git")));
     let wider = at(&["a.test", "b.test"]);
-    assert_eq!(providers.may_reach("team/git", &wider), Ok(()));
-    assert_eq!(providers.may_be("team/mine", "team/other"), Ok(()));
+    assert_eq!(providers.check_profile("team/git", &wider), Ok(()));
+    assert_eq!(providers.check_provider("team/mine", "team/other"), Ok(()));
 
-    providers.give("team/box", &["team/mine".into()]);
-    assert!(providers.has("team/box", "team/mine") && !providers.has("team/box", "team/other"));
+    providers.attach("team/box", &["team/mine".into()]);
+    assert!(
+        providers.is_attached("team/box", "team/mine")
+            && !providers.is_attached("team/box", "team/other")
+    );
     for profile in ["team/git", "git"] {
-        let reason = providers.may_reach(profile, &wider).unwrap_err();
+        let reason = providers.check_profile(profile, &wider).unwrap_err();
         assert!(
-            reason.contains("has or had a provider of the type"),
+            reason
+                .to_string()
+                .contains("has or had a provider of the type"),
             "{reason}"
         );
     }
-    assert_eq!(providers.may_reach("team/git", &at(&["a.test"])), Ok(()));
-    assert_eq!(providers.may_reach("other/git", &wider), Ok(()));
-    assert!(providers.may_be("team/mine", "team/other").is_err());
-    assert_eq!(providers.may_be("team/mine", "team/git"), Ok(()));
-    assert_eq!(providers.may_be("team/new", "team/git"), Ok(()));
+    assert_eq!(
+        providers.check_profile("team/git", &at(&["a.test"])),
+        Ok(())
+    );
+    assert_eq!(providers.check_profile("other/git", &wider), Ok(()));
+    assert!(providers.check_provider("team/mine", "team/other").is_err());
+    assert_eq!(providers.check_provider("team/mine", "team/git"), Ok(()));
+    assert_eq!(providers.check_provider("team/new", "team/git"), Ok(()));
 
-    providers.free("team/box");
-    assert_eq!(providers.may_reach("team/git", &wider), Ok(()));
-    assert_eq!(providers.may_be("team/mine", "team/other"), Ok(()));
+    providers.detach_all("team/box");
+    assert_eq!(providers.check_profile("team/git", &wider), Ok(()));
+    assert_eq!(providers.check_provider("team/mine", "team/other"), Ok(()));
 }
 
 /// A report counts once, for a profile that was let through. An import that covers one of the
@@ -141,15 +155,27 @@ fn a_profile_or_provider_in_use_is_not_widened() {
 #[test]
 fn an_import_is_known_once_and_not_over_an_unknown_one() {
     let mut providers = of([asked("a/git", &["x.test"])]);
-    assert!(providers.awaits_import("a/git", false) && !providers.awaits_import("b/git", false));
-    assert!(!providers.awaits_import("a/git", true));
-    providers.take(&asked("git", &[]));
-    assert!(!providers.awaits_import("a/git", true));
-    providers.take(&imported("git"));
-    assert!(providers.awaits_import("a/git", true));
-    providers.take(&imported("a/git"));
-    assert!(!providers.awaits_import("a/git", false) && !providers.awaits_import("git", false));
+    assert!(
+        providers.is_new_import_report("a/git", false)
+            && !providers.is_new_import_report("b/git", false)
+    );
+    assert!(!providers.is_new_import_report("a/git", true));
+    providers.apply(&asked("git", &[]));
+    assert!(!providers.is_new_import_report("a/git", true));
+    providers.apply(&imported("git"));
+    assert!(providers.is_new_import_report("a/git", true));
+    providers.apply(&imported("a/git"));
+    assert!(
+        !providers.is_new_import_report("a/git", false)
+            && !providers.is_new_import_report("git", false)
+    );
 
-    assert!(!providers.is_wider("a/git", &at(&["x.test"])) && !providers.is_wider("git", &[]));
-    assert!(providers.is_wider("a/git", &at(&["y.test"])) && providers.is_wider("b/git", &[]));
+    assert!(
+        !providers.widens_profile("a/git", &at(&["x.test"]))
+            && !providers.widens_profile("git", &[])
+    );
+    assert!(
+        providers.widens_profile("a/git", &at(&["y.test"]))
+            && providers.widens_profile("b/git", &[])
+    );
 }

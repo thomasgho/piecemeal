@@ -1,41 +1,46 @@
-//! Ending the grants of sandboxes that are gone.
-
-use super::release::catalog;
-use super::{LEDGER, named, print, private_directory};
+use super::args::ServedArgs;
+use super::state::StateDirectory;
+use super::{in_file, print, read_catalog};
 use piecemeal::Kernel;
 use piecemeal::error::{self, Result};
-use piecemeal::openshell::{self, Adapter, Gone, Openshell};
+use piecemeal::openshell::{self, Adapter, DeletedSandbox, OpenshellCommand};
 use std::path::Path;
 use std::process::ExitCode;
 
-pub(super) fn prune(state: &Path, config: &Path, gateway: &str) -> Result<ExitCode> {
-    let ledger = state.join(LEDGER);
+pub(super) fn prune(served: &ServedArgs, gateway: &str) -> Result<ExitCode> {
+    let ledger = StateDirectory::ledger_in(&served.state);
     if !ledger.exists() {
-        return named(&ledger, error::invalid("there is no ledger here"));
+        return in_file(&ledger, error::invalid("there is no ledger here"));
     }
-    let state = &private_directory(state)?;
-    let opened = Adapter::open(Kernel::bundled()?, catalog(config)?, ledger);
-    let adapter = named(state, opened)?;
-    let openshell = Openshell {
-        command: Path::new("openshell"),
+    let state = StateDirectory::open(&served.state)?;
+    let catalog = read_catalog(&served.catalog)?;
+    let opened = Adapter::open(Kernel::bundled()?, catalog, state.ledger());
+    let adapter = in_file(state.path(), opened)?;
+    let openshell = OpenshellCommand {
+        path: Path::new("openshell"),
         gateway,
     };
-    let (held, gone) = openshell::prune(&adapter, &openshell, state)?;
-    let mut lines = vec![match held {
+    let report = openshell::prune(&adapter, &openshell, state.path())?;
+    let mut lines = vec![match report.known {
         0 => "The ledger holds no sandbox the gateway reported.".to_string(),
-        _ => format!(
-            "The gateway has {} of the {held} sandboxes the ledger holds.",
-            held - gone.len()
+        known => format!(
+            "The gateway has {} of the {known} sandboxes the ledger holds.",
+            known - report.deleted.len()
         ),
     }];
-    lines.extend(gone.iter().map(|Gone { id, sandbox, ended }| match ended {
+    lines.extend(report.deleted.iter().map(describe));
+    print(lines.join("\n"))
+}
+
+fn describe(sandbox: &DeletedSandbox) -> String {
+    let DeletedSandbox { id, name, .. } = sandbox;
+    match sandbox.grants_ended_at {
         Some(revision) => {
-            format!("{sandbox} ({id}) is gone · its grants ended at revision {revision}")
+            format!("{name} ({id}) is gone · its grants ended at revision {revision}")
         }
         None => format!(
-            "{sandbox} ({id}) is gone · no grants were ended: it had none left, or its name may \
-             stand for another sandbox"
+            "{name} ({id}) is gone · no grants were ended: it had none left, or another sandbox \
+             may have its name"
         ),
-    }));
-    print(lines.join("\n"))
+    }
 }
