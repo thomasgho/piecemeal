@@ -17,7 +17,8 @@ use std::time::Duration;
 
 const FORMAT: u32 = 1;
 const APPLICATION_ID: i64 = 0x504d_4c31; // "PML1"
-const MAX_BUNDLE: u64 = 64 * 1024 * 1024;
+/// How long an exported history may be. A million entries of one endpoint take half of it.
+pub const MAX_BUNDLE: u64 = 1024 * 1024 * 1024;
 // A writer replays the whole history while it holds the lock, which can take minutes.
 const WRITER_WAIT: Duration = Duration::from_secs(600);
 const SCHEMA: [&str; 6] = [

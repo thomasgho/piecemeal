@@ -41,6 +41,7 @@ steps:
 // A long history is decided from its first change, so the deadline grows with it.
 const STEP_ALLOWANCE: Duration = Duration::from_millis(20);
 
+#[derive(Clone)]
 pub struct Kernel {
     path: PathBuf,
 }

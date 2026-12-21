@@ -782,7 +782,8 @@ fn a_policy_is_decided_against_what_earlier_policies_were_granted() {
         said.contains("1 that were rejected never took effect"),
         "{said}"
     );
-    assert_eq!(status(&rebased)["revision"], 1);
+    // The second says which ledger it was made from.
+    assert_eq!(status(&rebased)["revision"], 2);
     refused(
         &rebase(&ledger, &catalog, &rebased),
         "there is a file here already",

@@ -941,7 +941,7 @@ fn a_history_is_decided_again_under_another_catalog() {
     let trusting = || Catalog::read(trusting.as_bytes()).unwrap();
     let out = ledger.with_file_name("trusting.sqlite");
     assert_eq!(
-        openshell::rebase(kernel(), &history, trusting(), &out).unwrap(),
+        openshell::rebase(kernel(), &history, trusting(), "operator", &out).unwrap(),
         5
     );
     let rebased = with_catalog(&out, trusting());
@@ -968,14 +968,14 @@ fn a_history_is_decided_again_under_another_catalog() {
     );
     let listing = Catalog::read(listing.as_bytes()).unwrap();
     let refused = ledger.with_file_name("listing.sqlite");
-    let error = openshell::rebase(kernel(), &history, listing, &refused).unwrap_err();
+    let error = openshell::rebase(kernel(), &history, listing, "operator", &refused).unwrap_err();
     let expected =
         "under this catalog revision 6 would have been refused: more → default/sender → ";
     assert!(error.to_string().contains(expected), "{error}");
     assert_eq!(error.kind(), piecemeal::Kind::Invalid);
     assert!(!refused.exists());
 
-    let taken = openshell::rebase(kernel(), &history, trusting(), &out).unwrap_err();
+    let taken = openshell::rebase(kernel(), &history, trusting(), "operator", &out).unwrap_err();
     assert!(
         taken.to_string().contains("there is a file here already"),
         "{taken}"
@@ -1032,18 +1032,19 @@ fn a_stricter_catalog_is_put_to_grants_that_added_nothing() {
     // secret. The same holds after going to the trusting catalog and back.
     let stricter = ledger.with_file_name("strict.sqlite");
     assert_eq!(
-        openshell::rebase(kernel(), &history(&ledger), strict(), &stricter).unwrap(),
+        openshell::rebase(kernel(), &history(&ledger), strict(), "operator", &stricter).unwrap(),
         5
     );
+    // Each ledger also says which one it was made from.
     let back = ledger.with_file_name("back.sqlite");
     assert_eq!(
-        openshell::rebase(kernel(), &history(&stricter), trusting(), &back).unwrap(),
-        5
+        openshell::rebase(kernel(), &history(&stricter), trusting(), "operator", &back).unwrap(),
+        6
     );
     let again = ledger.with_file_name("again.sqlite");
     assert_eq!(
-        openshell::rebase(kernel(), &history(&back), strict(), &again).unwrap(),
-        5
+        openshell::rebase(kernel(), &history(&back), strict(), "operator", &again).unwrap(),
+        7
     );
     for rebased in [&stricter, &again] {
         let gate = with_catalog(rebased, strict());
@@ -1200,12 +1201,12 @@ fn a_reader_of_what_was_released_is_held_to_its_sink_for_good() {
         |entry: &&ledger::Entry| matches!(entry.decision, piecemeal::Decision::Approve(_));
     let took_effect = history.entries.iter().filter(approved).count();
     assert_eq!(
-        openshell::rebase(kernel(), &history, serves(), &again).unwrap(),
+        openshell::rebase(kernel(), &history, serves(), "operator", &again).unwrap(),
         took_effect
     );
     let plain = Catalog::read(CATALOG.as_bytes()).unwrap();
     let never = ledger.with_file_name("never.sqlite");
-    let refused = openshell::rebase(kernel(), &history, plain, &never);
+    let refused = openshell::rebase(kernel(), &history, plain, "operator", &never);
     let refused = refused.unwrap_err().to_string();
     assert!(refused.contains("cannot be classified"), "{refused}");
 }
@@ -1239,7 +1240,8 @@ fn a_ledger_keeps_to_the_mode_it_was_started_in() {
     // What it refused went ahead, so it is not decided again as if it had not.
     let catalog = Catalog::read(CATALOG.as_bytes()).unwrap();
     let out = ledger.with_file_name("again.sqlite");
-    let error = openshell::rebase(kernel(), &history(&ledger), catalog, &out).unwrap_err();
+    let error =
+        openshell::rebase(kernel(), &history(&ledger), catalog, "operator", &out).unwrap_err();
     assert!(
         error.to_string().contains("started without enforcing"),
         "{error}"
@@ -1374,7 +1376,7 @@ fn a_catalog_that_starts_to_serve_releases_is_held_to_its_rule() {
     let serving = format!("{endpoint}\n    releases: https://{RELEASES}");
     let catalog = Catalog::read(CATALOG.replace(endpoint, &serving).as_bytes()).unwrap();
     let out = ledger.with_file_name("out.sqlite");
-    let error = openshell::rebase(kernel(), &history, catalog, &out).unwrap_err();
+    let error = openshell::rebase(kernel(), &history, catalog, "operator", &out).unwrap_err();
     let expected = "revision 3 cannot be classified: a sandbox that reads what was released";
     assert!(error.to_string().contains(expected), "{error}");
 }
@@ -1426,10 +1428,10 @@ fn a_secret_does_not_leave_by_way_of_what_is_released() {
     );
     let renamed = || Catalog::read(renamed.as_bytes()).unwrap();
     let out = ledger.with_file_name("renamed.sqlite");
-    openshell::rebase(kernel(), &history, renamed(), &out).unwrap();
-    let publisher = create("publisher", &[DOCS, COLLECTOR]);
-    let ruling = with_catalog(&out, renamed()).decide("CreateSandbox", &publisher, None);
-    assert!(route(ruling.unwrap()).starts_with("customer-data default/writer"));
+    let lost = openshell::rebase(kernel(), &history, renamed(), "operator", &out).unwrap_err();
+    let expected = "by this history docs may hold a secret, and under this catalog it would not";
+    assert!(lost.to_string().contains(expected), "{lost}");
+    assert!(!out.exists());
 }
 
 /// Nobody writes to a ledger while another file is put in its place, and what was written
@@ -1627,7 +1629,7 @@ fn a_provider_counts_for_the_sandbox_that_has_it() {
         head: None,
     };
     let (history, _) = ledger::verified(&kernel(), &recorded).unwrap();
-    openshell::rebase(kernel(), &history, read(), &out).unwrap();
+    openshell::rebase(kernel(), &history, read(), "operator", &out).unwrap();
     for gate in [self::gate(&ledger), with_catalog(&out, read())] {
         let import = |hosts: &[&str]| {
             let mut bare = profile("bare", hosts);
@@ -1677,7 +1679,7 @@ fn another_catalog_does_not_loosen_what_was_released() {
         let history = ledger::verified(&kernel(), &recorded).unwrap().0;
         let out = ledger.with_file_name(name);
         let _ = fs::remove_file(&out);
-        let rebased = openshell::rebase(kernel(), &history, catalog, &out);
+        let rebased = openshell::rebase(kernel(), &history, catalog, "operator", &out);
         assert_eq!(rebased.is_ok(), out.exists());
         rebased.map_err(|error| error.to_string())
     };
@@ -2044,4 +2046,83 @@ fn a_change_on_its_way_does_not_reach_the_next_sandbox_of_the_name() {
     rests(make(&serving, &[DOCS]));
     thread::sleep(settles);
     approved(make(&serving, &[DOCS]));
+}
+
+/// A catalog says what a place is now, and a rebase puts it to a time when places were
+/// others. A secret that moved must not leave what was learned at its old place behind.
+#[test]
+fn a_secret_that_moved_is_still_known_where_it_was_learned() {
+    let ledger = scratch("moved-secret");
+    let serving = gate(&ledger);
+    let make = |gate: &Adapter, name: &str, hosts: &[&str]| {
+        gate.decide("CreateSandbox", &create(name, hosts), None)
+            .unwrap()
+    };
+    make(&serving, "writer", &[CUSTOMERS, DOCS]);
+    serving
+        .observe("CreateSandbox", &created("writer", "id-1"))
+        .unwrap();
+    let gone = deleted("id-1", "DELETION_OUTCOME_COMPLETED");
+    serving.observe("DeleteSandbox", &gone).unwrap().unwrap();
+    let recorded = |path: &Path| {
+        let ledger = Ledger {
+            path: path.to_path_buf(),
+            head: None,
+        };
+        ledger::verified(&kernel(), &ledger).unwrap()
+    };
+    let (history, _) = recorded(&ledger);
+    let rebase = |name: &str, listed: &str| {
+        let out = ledger.with_file_name(name);
+        let catalog = Catalog::read(listed.as_bytes()).unwrap();
+        openshell::rebase(kernel(), &history, catalog, "operator", &out).map(|_| out)
+    };
+    let old = "endpoint: https://customers.internal.test:443";
+    let new = "endpoint: https://new.internal.test";
+    let lost = rebase("lost", &CATALOG.replace(old, new)).unwrap_err();
+    assert!(
+        lost.to_string().contains("docs may hold a secret"),
+        "{lost}"
+    );
+
+    let both = CATALOG.replace(old, &format!("{new}\n    also: [https://{CUSTOMERS}]"));
+    let out = rebase("both", &both).unwrap();
+    let (after, outcome) = recorded(&out);
+    assert!(outcome.exposed.contains(&"docs".to_string()));
+    // The new ledger says which one it was made from, and who made it.
+    let last = after.entries.last().unwrap().basis.as_ref().unwrap();
+    assert_eq!(
+        (&last["event"], &last["from"], &last["by"]),
+        (&json!("rebased"), &json!(history.head), &json!("operator"))
+    );
+    let both = with_catalog(&out, Catalog::read(both.as_bytes()).unwrap());
+    for hosts in [&["new.internal.test", COLLECTOR][..], &[DOCS, COLLECTOR]] {
+        let ruling = make(&both, "publisher", hosts);
+        assert!(matches!(ruling, Ruling::Rejected { .. }), "{ruling:?}");
+    }
+}
+
+/// Two services before the same data are one store: what is written by one is read by the
+/// other.
+#[test]
+fn a_store_is_one_node_at_all_its_places() {
+    let docs = "endpoint: https://docs.internal.test:443";
+    let listed = CATALOG.replace(
+        docs,
+        &format!("{docs}\n    also: [https://api.internal.test]"),
+    );
+    let ledger = scratch("places");
+    let gate = with_catalog(&ledger, Catalog::read(listed.as_bytes()).unwrap());
+    let make = |name: &str, hosts: &[&str]| {
+        gate.decide("CreateSandbox", &create(name, hosts), None)
+            .unwrap()
+    };
+    assert!(matches!(
+        make("writer", &[CUSTOMERS, DOCS]),
+        Ruling::Approved { .. }
+    ));
+    match make("publisher", &["api.internal.test", COLLECTOR]) {
+        Ruling::Rejected { route, .. } => assert_eq!(route[2], "docs"),
+        other => panic!("{other:?}"),
+    }
 }

@@ -95,11 +95,17 @@ impl Fleet {
     }
 
     /// The fleet under a catalog that differs in one thing: a host nobody listed is
-    /// trusted, or holds a secret, or a store is trusted to keep nothing.
+    /// trusted, or holds a secret, or a store is trusted to keep nothing, or a secret moved.
     fn changed(&self, choice: u64) -> Self {
         let mut other = self.clone();
+        if choice % 4 == 3 {
+            let mut listed = other.listed.iter_mut();
+            let secret = listed.find(|(_, kind, _)| *kind == Kind::Secret);
+            secret.expect("a fleet has a secret").2 = "moved.test";
+            return other;
+        }
         let store = (other.listed.iter_mut()).find(|(_, kind, _)| *kind == Kind::Store);
-        match (choice % 3, store) {
+        match (choice % 4, store) {
             (1, _) => other.listed.push(("open1".into(), Kind::Secret, "example")),
             (2, Some(store)) => store.1 = Kind::Trusted,
             _ => other
@@ -898,15 +904,38 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
         let recorded = Ledger { path, head: None };
         let history = ledger::verified(&kernel(), &recorded).unwrap().0;
         check_origins(&history, seed);
-        let rebased = openshell::rebase(kernel(), &history, other.catalog(), &out);
-        match (decided_again(&other, &model.took_effect), rebased) {
+        let rebased = openshell::rebase(kernel(), &history, other.catalog(), "operator", &out);
+        let again = decided_again(&other, &model.took_effect);
+        // What may hold a secret, and is still there to pass it on, still may.
+        let lost = again.as_ref().ok().map(|again| {
+            let after = again.exposed(&other, &again.approved);
+            let secrets = (fleet.listed.iter())
+                .filter(|(_, kind, _)| *kind == Kind::Secret)
+                .map(|(name, ..)| name);
+            let secrets: BTreeSet<&String> = secrets.collect();
+            let there = |node: &String| {
+                !node.contains('/')
+                    || model
+                        .approved
+                        .iter()
+                        .any(|(from, to)| from == node || to == node)
+            };
+            let lost = exposed.iter().filter(|node| !after.contains(*node));
+            lost.filter(|node| there(node) && !secrets.contains(*node))
+                .count()
+        });
+        match (again, rebased) {
+            (Ok(_), Err(error)) if lost > Some(0) => {
+                assert!(error.to_string().contains("may hold a secret"), "{error}");
+                assert!(!out.exists(), "seed {seed}");
+                *counts.entry("would forget").or_insert(0) += 1;
+            }
             (Ok(again), Ok(decided)) => {
+                assert_eq!(lost, Some(0), "seed {seed}");
                 assert_eq!(decided, model.took_effect.len(), "seed {seed}");
-                let found = match again.recorded {
-                    0 => (0, BTreeSet::new(), BTreeSet::new()),
-                    _ => fleet_of(&kernel(), &out),
-                };
-                assert_eq!(found.0, again.recorded, "seed {seed}");
+                // The last entry says which ledger this one was made from.
+                let found = fleet_of(&kernel(), &out);
+                assert_eq!(found.0, again.recorded + 1, "seed {seed}");
                 assert_eq!(found.1, again.approved, "seed {seed}");
                 if again.recorded > 0 {
                     assert_eq!(
@@ -946,7 +975,7 @@ fn the_gate_rules_as_a_model_of_the_fleet_does() {
             "{kind}: {counts:?}"
         );
     }
-    for kind in ["taken", "turned down"] {
+    for kind in ["taken", "turned down", "would forget"] {
         assert!(
             counts.get(kind).is_some_and(|count| *count > 5),
             "{kind}: {counts:?}"

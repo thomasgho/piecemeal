@@ -11,8 +11,9 @@ use crate::admission::{Gate, Grant, Ruling};
 use crate::catalog::Catalog;
 use crate::error::{self, Result};
 use crate::kernel::{Decision, Kernel};
-use crate::ledger::{Entry, History};
+use crate::ledger::{self, Entry, History, Ledger, Replay};
 use crate::plan::Presence;
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::Path;
 
@@ -30,6 +31,27 @@ fn unserved(catalog: &Catalog, node: &str, to: &str, served: &str) -> Option<Str
              at {sink} and {origin}. Keep both as they were, and name a new place as another sink"
         )
     })
+}
+
+/// The nodes that may hold a secret by a history, and still could pass it on: not a sandbox
+/// that is gone, and not a source, which another catalog may give another name.
+fn exposed(kernel: &Kernel, history: &History) -> Result<Vec<String>> {
+    let outcome = match history.replay(kernel)? {
+        Replay::Consistent(outcome) => outcome,
+        Replay::Diverged(reason) => {
+            return error::ledger(format!("the ledger does not replay: {reason}"));
+        }
+    };
+    let records =
+        (history.entries.iter()).filter_map(|entry| entry.basis.as_ref().and_then(Record::read));
+    let sandboxes: BTreeSet<String> = records
+        .filter(|record| !record.sandbox.is_empty())
+        .map(|record| record.node)
+        .collect();
+    let gone = |node: &String| sandboxes.contains(node) && history.grants(node).is_empty();
+    let mut exposed = outcome.exposed;
+    exposed.retain(|node| !gone(node) && !history.sources.contains(node));
+    Ok(exposed)
 }
 
 /// Decides one approved entry again, at the gate of the new ledger.
@@ -86,8 +108,16 @@ fn again(gate: &Gate, revision: usize, entry: &Entry) -> Result<()> {
 /// again.
 ///
 /// It stops at the first entry that the catalog would not have approved, and leaves no
-/// ledger: something that is in force would have been refused.
-pub fn rebase(kernel: Kernel, history: &History, catalog: Catalog, out: &Path) -> Result<usize> {
+/// ledger: something that is in force would have been refused. It does so too if a node
+/// that may hold a secret no longer would. A catalog says what each place is now and is put
+/// to a time when places were others, and what a node learned then it still knows.
+pub fn rebase(
+    kernel: Kernel,
+    history: &History,
+    catalog: Catalog,
+    by: &str,
+    out: &Path,
+) -> Result<usize> {
     if out.exists() {
         return error::invalid("there is a file here already");
     }
@@ -107,7 +137,7 @@ pub fn rebase(kernel: Kernel, history: &History, catalog: Catalog, out: &Path) -
              sandboxes are new",
         );
     }
-    let gate = Gate::new(kernel, catalog, out.to_path_buf());
+    let gate = Gate::new(kernel.clone(), catalog, out.to_path_buf());
     let approved = history
         .entries
         .iter()
@@ -119,7 +149,31 @@ pub fn rebase(kernel: Kernel, history: &History, catalog: Catalog, out: &Path) -
             again(&gate, index + 1, entry)?;
             decided += 1;
         }
-        Ok(decided)
+        let rebased = Record {
+            node: gate.catalog().fleet().to_string(),
+            sandbox: String::new(),
+            event: Event::Rebased {
+                from: history.head.clone(),
+                by: by.to_string(),
+            },
+        };
+        gate.note(&rebased.node, &rebased.basis())?;
+        let after = Ledger {
+            path: out.to_path_buf(),
+            head: None,
+        };
+        let after = ledger::verified(&kernel, &after)?.1.exposed;
+        match exposed(&kernel, history)?
+            .iter()
+            .find(|node| !after.contains(node))
+        {
+            None => Ok(decided),
+            Some(node) => error::invalid(format!(
+                "by this history {node} may hold a secret, and under this catalog it would not. \
+                 A secret or a store that moved keeps its name, with the place it was at under \
+                 `also`"
+            )),
+        }
     };
     decide().inspect_err(|_| _ = fs::remove_file(out))
 }

@@ -31,7 +31,7 @@ pids() { # those recorded at start that are still alive
 
 interceptor() {
   : > "$run/interceptor.out"
-  "$piecemeal" serve --enforce --config "$catalog" --state "$run/piecemeal" \
+  "$piecemeal" serve --enforce "$@" --config "$catalog" --state "$run/piecemeal" \
     --trace "$run/trace.jsonl" > "$run/interceptor.out" 2>> "$run/interceptor.log" < /dev/null &
   echo $! | tee "$run/interceptor.pid" >> "$run/pids"
   for _ in $(seq 50); do
@@ -44,7 +44,7 @@ up() {
   [[ -z $(pids) ]] || { echo 'already running; use openshell.sh down' >&2; exit 1; }
   mkdir -p "$run/config/openshell/gateways/openshell/mtls"
   rm -rf "$run/piecemeal" "$run/pids" "$run/trace.jsonl" "$run/interceptor.log"
-  interceptor
+  interceptor --create
   [[ -e $OPENSHELL_LOCAL_TLS_DIR/ca.crt ]] || openshell-gateway generate-certs \
     --output-dir "$OPENSHELL_LOCAL_TLS_DIR" --server-san host.openshell.internal > /dev/null
   {
@@ -70,6 +70,10 @@ down() {
   running=$(pids)
   # shellcheck disable=SC2086
   [[ -z $running ]] || kill $running
+  for _ in $(seq 100); do
+    [[ -z $(pids) ]] && return
+    sleep 0.1
+  done
 }
 
 revision() {
@@ -131,13 +135,19 @@ binaries: [/usr/bin/curl]
 EOF_PROFILE
 }
 
-delete_providers() { # a provider cannot be deleted while a sandbox has it
+delete_providers() { # a provider cannot be deleted while a sandbox has it, nor its profile
+  local left
   for _ in $(seq 60); do
-    openshell provider list --names 2> /dev/null | grep -qE '^(docs|records)$' || break
-    openshell provider delete docs records > /dev/null 2>&1 || sleep 1
+    openshell provider delete docs records > /dev/null 2>&1 || true
+    openshell provider profile delete docs > /dev/null 2>&1 || true
+    openshell provider profile delete records --global > /dev/null 2>&1 || true
+    if left=$(openshell provider list --names && openshell provider profile list -o json); then
+      grep -qE '^(docs|records)$|"id": "(docs|records)"' <<< "$left" || return 0
+    fi
+    sleep 1
   done
-  openshell provider profile delete docs > /dev/null 2>&1 || true
-  openshell provider profile delete records --global > /dev/null 2>&1 || true
+  echo 'providers of an earlier run are still there' >&2
+  exit 1
 }
 
 scenario() {

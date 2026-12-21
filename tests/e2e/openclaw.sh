@@ -114,13 +114,16 @@ plugin() {
 # The gateway may still hold the profile and provider of an earlier run, which this run's
 # interceptor knows nothing of. A provider cannot be deleted while a sandbox has it.
 import_profile() {
-  local _
+  local left
   on_test_gateway
   for _ in $(seq 60); do
-    openshell provider list --names 2> /dev/null | grep -qx customers || break
-    openshell provider delete customers > /dev/null 2>&1 || sleep 1
+    openshell provider delete customers > /dev/null 2>&1 || true
+    openshell provider profile delete customers > /dev/null 2>&1 || true
+    if left=$(openshell provider list --names && openshell provider profile list -o json); then
+      grep -qE '^customers$|"id": "customers"' <<< "$left" || break
+    fi
+    sleep 1
   done
-  openshell provider profile delete customers > /dev/null 2>&1 || true
   cat > "$run/customers.yaml" << EOF
 id: customers
 display_name: Customer records

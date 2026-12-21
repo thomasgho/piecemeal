@@ -6,7 +6,7 @@ use piecemeal::openshell::Mode;
 use std::ffi::OsString;
 use std::path::PathBuf;
 
-pub(super) const HELP: &str = "Piecemeal · Offline information-flow checks
+pub(super) const HELP: &str = "Piecemeal · Information-flow checks for a fleet of agents' sandboxes
 
   init [--example release]          Create plan.yaml, or the release example's files
   doctor                            Check the installed kernel and protocol
@@ -25,7 +25,7 @@ pub(super) const HELP: &str = "Piecemeal · Offline information-flow checks
                                     Verify an exported history against that head
   rebase --ledger FILE --catalog FILE --out FILE
   rebase --state DIR --catalog FILE Decide a ledger's history again under another catalog
-  serve --state DIR [--config FILE] [--enforce] [--trace FILE]
+  serve --state DIR [--create] [--enforce] [--config FILE] [--trace FILE]
                                     Decide an OpenShell gateway's operations as it asks
   prune --state DIR --gateway NAME [--config FILE]
                                     End the grants of sandboxes the gateway has no longer
@@ -51,7 +51,8 @@ was approved, and says which revision it would have refused if not. With --state
 it replaces the ledger serve keeps there, while serve is stopped, and keeps the
 old one beside it.
 serve answers a gateway as an interceptor, on a socket in DIR, and keeps its
-ledger there. It reads the catalog, piecemeal.yaml by default. Without --enforce
+ledger there. The first time it is run with --create, and never again: without
+its ledger what the fleet may know is lost. It reads the catalog, piecemeal.yaml by default. Without --enforce
 it allows every operation and logs what it would have refused. What it records
 then knows less than the fleet does, so a state directory keeps to the way it
 was first served, with --enforce or without. With --trace each operation it was
@@ -134,6 +135,7 @@ pub(super) enum Command {
         config: PathBuf,
         state: PathBuf,
         mode: Mode,
+        create: bool,
         trace: Option<PathBuf>,
     },
     Prune {
@@ -446,6 +448,7 @@ impl Command {
                     true => Mode::Enforcing,
                     false => Mode::Advisory,
                 },
+                create: std::mem::take(&mut given.create),
                 trace: given.option("--trace").map(PathBuf::from),
             },
             _ => return error::invalid(UNKNOWN),
@@ -596,15 +599,17 @@ mod tests {
                     config: "piecemeal.yaml".into(),
                     state: "s".into(),
                     mode: Mode::Advisory,
+                    create: false,
                     trace: None,
                 },
             ),
             (
-                "serve --enforce --config c.yaml --state s --trace t",
+                "serve --create --enforce --config c.yaml --state s --trace t",
                 Command::Serve {
                     config: "c.yaml".into(),
                     state: "s".into(),
                     mode: Mode::Enforcing,
+                    create: true,
                     trace: Some("t".into()),
                 },
             ),

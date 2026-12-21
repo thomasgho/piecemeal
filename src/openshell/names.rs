@@ -89,7 +89,7 @@ impl Names {
                 self.gone.insert(id.clone());
             }
             Event::Unenforced => self.unenforced = true,
-            Event::Released { .. } => {}
+            Event::Released { .. } | Event::Rebased { .. } => {}
             event => self.providers.take(event),
         }
     }

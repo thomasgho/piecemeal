@@ -78,6 +78,9 @@ pub enum Event {
     /// refused here and with what it could not ask, so the ledger holds less than the
     /// fleet does.
     Unenforced,
+    /// The entries before were decided again from a ledger that ended at a head, under the
+    /// catalog of this one.
+    Rebased { from: String, by: String },
     /// An operator released a reviewed export for the sink the node serves releases for.
     Released {
         /// Where the sink was, and where releases for it were served from.
@@ -205,6 +208,11 @@ impl fmt::Display for Record {
             Event::Unenforced => {
                 formatter.write_str("the start of a ledger nothing is enforced from")
             }
+            Event::Rebased { from, by } => write!(
+                formatter,
+                "the entries before, decided again under this catalog from the ledger with the \
+                 head {from}, by {by}"
+            ),
             Event::Reported { id } => write!(formatter, "the gateway's report of sandbox {id}"),
             Event::Deleted { id } => write!(formatter, "the deletion of sandbox {id}"),
             Event::Gone { id } => write!(

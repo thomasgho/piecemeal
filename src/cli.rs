@@ -61,8 +61,9 @@ pub fn run(args: impl Iterator<Item = OsString>) -> Result<ExitCode> {
             config,
             state,
             mode,
+            create,
             trace,
-        } => serve::serve(&config, &state, mode, trace.as_deref()),
+        } => serve::serve(&config, &state, mode, create, trace.as_deref()),
         Command::Prune {
             state,
             config,
@@ -399,16 +400,12 @@ fn replace_ledger(ledger: &Ledger, history: &History, out: &Path) -> Result<Path
     let kept = ledger
         .path
         .with_extension(format!("sqlite.{}", &history.head[..12]));
-    let aside = || match out.exists() {
-        // Under the new catalog nothing is granted, and then there is no ledger.
-        false => std::fs::rename(&ledger.path, &kept),
-        true => {
-            let linked = match kept.exists() {
-                true => Ok(()),
-                false => std::fs::hard_link(&ledger.path, &kept),
-            };
-            linked.and_then(|()| std::fs::rename(out, &ledger.path))
-        }
+    let aside = || {
+        let linked = match kept.exists() {
+            true => Ok(()),
+            false => std::fs::hard_link(&ledger.path, &kept),
+        };
+        linked.and_then(|()| std::fs::rename(out, &ledger.path))
     };
     // `declassify` may write while this runs. What it wrote is then not in the new ledger.
     let replaced = ledger::while_at(&ledger.path, &history.head, || {
@@ -431,25 +428,28 @@ fn rebase(ledger: &Ledger, catalog: &Path, out: &Path, state: Option<&Path>) -> 
     let classified = named(catalog, opened.and_then(Catalog::read))?;
     let decided = named(
         out,
-        openshell::rebase(Kernel::bundled()?, &history, classified, out),
+        openshell::rebase(
+            Kernel::bundled()?,
+            &history,
+            classified,
+            &release::caller()?.0,
+            out,
+        ),
     )?;
-    let mut written = out.exists().then(|| out.to_path_buf());
+    let mut written = out;
     if state.is_some() {
         // What was decided again is of no use once the ledger has moved on.
         let kept =
             replace_ledger(ledger, &history, out).inspect_err(|_| _ = std::fs::remove_file(out))?;
-        written = written.map(|_| ledger.path.clone());
+        written = &ledger.path;
         println!("The ledger before is kept as {}", kept.display());
     }
     let left = history.entries.len() - decided;
-    let result = match written {
-        Some(written) => written.display().to_string(),
-        None => "nothing is granted, so there is no ledger".into(),
-    };
     print(format!(
-        "Decided {decided} entries again under {} · {result}\n\
+        "Decided {decided} entries again under {} · {}\n\
          {left} that were rejected never took effect and are left out.",
-        catalog.display()
+        catalog.display(),
+        written.display()
     ))
 }
 
@@ -488,7 +488,14 @@ fn export(ledger: &Ledger, out: &Path) -> Result<ExitCode> {
     let mut writer = BufWriter::new(bundle);
     let written = serde_json::to_writer(&mut writer, &history)
         .map_err(Error::invalid)
-        .and_then(|()| writer.flush().map_err(Error::invalid));
+        .and_then(|()| writer.flush().map_err(Error::invalid))
+        .and_then(|()| {
+            let size = writer.get_ref().metadata().map_err(Error::invalid)?.len();
+            match size > ledger::MAX_BUNDLE {
+                true => error::invalid("the history is too long for a bundle that can be replayed"),
+                false => Ok(()),
+            }
+        });
     if written.is_err() {
         let _ = std::fs::remove_file(out);
     }

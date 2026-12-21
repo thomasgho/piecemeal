@@ -1,8 +1,8 @@
-use super::{LEDGER, REBASED, SOCKET, claim, named, print, private_directory};
+use super::{LEDGER, LOCK, REBASED, SOCKET, claim, named, print, private_directory};
 use piecemeal::Kernel;
 use piecemeal::admission::Gate;
 use piecemeal::catalog::Catalog;
-use piecemeal::error::{Error, Result};
+use piecemeal::error::{self, Error, Result};
 use piecemeal::openshell::interceptor::{self, Interceptor};
 use piecemeal::openshell::{Adapter, Mode};
 use std::fs::{File, OpenOptions};
@@ -21,8 +21,31 @@ pub(super) fn serve(
     config: &Path,
     state: &Path,
     mode: Mode,
+    create: bool,
     trace: Option<&Path>,
 ) -> Result<ExitCode> {
+    // What a fleet could have learned cannot be found out again, so a state that was lost
+    // must not pass for one that is new.
+    let was_served = state.join(LOCK).exists() || state.join(LEDGER).exists();
+    match (was_served, create) {
+        (false, false) => {
+            return named(
+                state,
+                error::invalid(
+                    "there is no history here. If this fleet was served before, its ledger is \
+                     missing and what its sandboxes and stores may hold is not known. Pass \
+                     --create to start a history, for a fleet whose sandboxes and stores are new",
+                ),
+            );
+        }
+        (true, true) => {
+            return named(
+                state,
+                error::invalid("there is a history here already. Serve without --create"),
+            );
+        }
+        _ => {}
+    }
     let opened = File::open(config).map_err(Error::invalid);
     let catalog = named(config, opened.and_then(Catalog::read))?;
     // A kernel that cannot decide is found now, not by the gateway's first operation.

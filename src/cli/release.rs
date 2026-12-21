@@ -75,22 +75,26 @@ pub(super) fn inspect(state: &Path, id: &str) -> Result<ExitCode> {
     print(described(&export::inspect(&state.join(EXPORTS), id)?))
 }
 
+/// The name whoever runs this is known by, for the record, and their id.
+pub(super) fn caller() -> Result<(String, u32)> {
+    let caller = std::fs::metadata("/proc/self").map_err(Error::invalid)?;
+    let name = std::env::var("USER").unwrap_or_else(|_| "unnamed".into());
+    Ok((format!("{name} (uid {})", caller.uid()), caller.uid()))
+}
+
 /// Whoever owns the state directory may release, as they may change the catalog. The
-/// name they are known by, for the record.
+/// name they are known by.
 fn operator(state: &Path) -> Result<String> {
     let owner = std::fs::metadata(state).map_err(Error::invalid);
     let owner = named(state, owner)?.uid();
-    let caller = std::fs::metadata("/proc/self")
-        .map_err(Error::invalid)?
-        .uid();
+    let (name, caller) = caller()?;
     if owner != caller {
         return named(
             state,
             error::invalid("only the owner of the state may release"),
         );
     }
-    let name = std::env::var("USER").unwrap_or_else(|_| "unnamed".into());
-    Ok(format!("{name} (uid {caller})"))
+    Ok(name)
 }
 
 pub(super) fn declassify(

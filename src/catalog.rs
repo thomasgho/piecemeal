@@ -96,6 +96,9 @@ struct Document {
 #[serde(deny_unknown_fields)]
 struct Endpoint {
     endpoint: Text,
+    /// Where else the same data is reached: another service before it, or where it was.
+    #[serde(default, deserialize_with = "counted")]
+    also: Vec<Text>,
 }
 
 #[derive(Deserialize)]
@@ -112,6 +115,8 @@ struct Sink {
 struct Store {
     kind: Text,
     endpoint: Text,
+    #[serde(default, deserialize_with = "counted")]
+    also: Vec<Text>,
 }
 
 /// A host name in the one spelling it is compared in: lower case, without final dots.
@@ -172,8 +177,12 @@ impl Document {
         }
     }
 
-    /// Every entry with what it is and where.
-    fn listed(self) -> impl Iterator<Item = (Class, String)> {
+    /// Every entry with what it is and each place it is at.
+    fn listed(self) -> impl Iterator<Item = (Class, Vec<String>)> {
+        let places = |first: Text, also: Vec<Text>| {
+            let all = std::iter::once(first).chain(also);
+            all.map(|Text(url)| url).collect()
+        };
         let secrets = self.secret.into_iter();
         let stores = self.stores.into_iter();
         let trusted = self.trusted.into_iter();
@@ -181,14 +190,14 @@ impl Document {
             let released = at.releases.map(|Text(url)| {
                 let node = format!("{name}.releases");
                 let sink = name.clone();
-                (Class::Released { node, sink }, url)
+                (Class::Released { node, sink }, vec![url])
             });
-            [Some((Class::Sink(name), at.endpoint.0)), released]
+            [Some((Class::Sink(name), vec![at.endpoint.0])), released]
         });
-        (secrets.map(|(name, at)| (Class::Source(name), at.endpoint.0)))
-            .chain(stores.map(|(name, at)| (Class::Store(name), at.endpoint.0)))
+        (secrets.map(move |(name, at)| (Class::Source(name), places(at.endpoint, at.also))))
+            .chain(stores.map(move |(name, at)| (Class::Store(name), places(at.endpoint, at.also))))
             .chain(sinks.flatten())
-            .chain(trusted.map(|Text(url)| (Class::Trusted, url)))
+            .chain(trusted.map(|Text(url)| (Class::Trusted, vec![url])))
     }
 }
 
@@ -251,13 +260,15 @@ impl Catalog {
         let fleet = document.fleet.0.clone();
         let mut names = BTreeMap::from([(alike(PUBLIC), PUBLIC.to_string())]);
         let mut places = BTreeMap::new();
-        for (class, url) in document.listed() {
+        for (class, urls) in document.listed() {
             if let Some(name) = class.name() {
                 claim(&mut names, name)?;
             }
-            let (host, port) = origin(&url)?;
-            if places.insert((host.clone(), port), class).is_some() {
-                return error::invalid(format!("{host}:{port} is listed twice"));
+            for url in urls {
+                let (host, port) = origin(&url)?;
+                if places.insert((host.clone(), port), class.clone()).is_some() {
+                    return error::invalid(format!("{host}:{port} is listed twice"));
+                }
             }
         }
         let digest = digest(&fleet, &places);
@@ -298,7 +309,8 @@ impl Catalog {
     /// The names of the catalog's nodes of one kind.
     fn names(&self, kind: fn(&Class) -> bool) -> Vec<String> {
         let of_kind = self.places.values().filter(|class| kind(class));
-        of_kind.filter_map(Class::name).map(String::from).collect()
+        let names: BTreeSet<&str> = of_kind.filter_map(Class::name).collect();
+        names.into_iter().map(String::from).collect()
     }
 
     pub fn sources(&self) -> Vec<String> {
@@ -328,7 +340,7 @@ impl Catalog {
         nodes
     }
 
-    /// The host and port of a node the catalog names.
+    /// The host and port of a sink, or of where its releases are served. Each has one.
     pub fn place(&self, node: &str) -> Option<String> {
         let mut places = self.places.iter();
         let ((host, port), _) = places.find(|(_, class)| class.name() == Some(node))?;
@@ -472,6 +484,16 @@ mod tests {
             ("  release-collector:", "  Public:", "differ only in case"),
             ("  release-collector:", "  docs:", "docs is listed twice"),
             (docs, "https://Customers.Internal.Test.", "listed twice"),
+            (
+                docs,
+                "https://d.test\n    also: [https://customers.internal.test]",
+                "customers.internal.test:443 is listed twice",
+            ),
+            (
+                docs,
+                "https://d.test\n    also: [d.test]",
+                "must begin with",
+            ),
             (docs, "docs.internal.test:443", "must begin with"),
             (docs, "https://docs.internal.test:0", "no valid port"),
             (docs, "https://docs.internal.test:+443", "no valid port"),

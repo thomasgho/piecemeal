@@ -32,7 +32,7 @@ impl Served {
     fn start(name: &str, flags: &[&str]) -> Self {
         let state = std::env::temp_dir().join(format!("piecemeal-{}-{name}", std::process::id()));
         let _ = fs::remove_dir_all(&state);
-        let mut args = vec!["--config", "examples/release/piecemeal.yaml"];
+        let mut args = vec!["--create", "--config", "examples/release/piecemeal.yaml"];
         args.extend(flags);
         Self::resume(state, &args)
     }
@@ -522,6 +522,17 @@ fn an_advisory_interceptor_allows_everything_and_says_what_it_would_refuse() {
     assert_eq!(unlisted.log_annotations["piecemeal.decision"], "unresolved");
 
     let state = served.stop();
+    // A state that was lost does not pass for a new one.
+    let catalog = "examples/release/piecemeal.yaml";
+    let lost = refuses_to_serve(&state.join("elsewhere"), catalog);
+    assert!(lost.contains("there is no history here"), "{lost}");
+    assert!(!state.join("elsewhere").exists());
+    let again = Command::new("dist/bin/piecemeal")
+        .args(["serve", "--create", "--config", catalog, "--state"])
+        .arg(&state)
+        .output()
+        .unwrap();
+    assert_eq!(again.status.code(), Some(2));
     // What was recorded while nothing was enforced knows less than the fleet does.
     let message = refuses_to_serve(&state, "examples/release/piecemeal.yaml");
     assert!(message.contains("started without enforcing"), "{message}");
