@@ -1,26 +1,50 @@
 import Piecemeal.Fast
 import Piecemeal.Proofs.History
-import Piecemeal.Proofs.Queued
+import Piecemeal.Proofs.Grow
 
 namespace Piecemeal
-
-theorem enabledFast_eq {known : Std.HashSet Node} {paths : Trails}
-    (mirror : Mirrors known paths) : enabledFast known = enabled paths := by
-  funext edge
-  unfold enabledFast enabled
-  rw [mirror, mirror]
 
 def Held (granted : Std.HashSet Edge) (edges : List Edge) : Prop :=
   ∀ edge, granted.contains edge = edges.contains edge
 
-theorem freshFast_eq {granted : Std.HashSet Edge} {fleet : Fleet}
+theorem freshFast_eq (granted seen : Std.HashSet Edge) (added : List Edge) :
+    freshFast granted seen added =
+      (added.filter (fun edge ↦ !granted.contains edge && !seen.contains edge)).eraseDups := by
+  induction added generalizing seen with
+  | nil => rfl
+  | cons first rest next =>
+    unfold freshFast
+    rw [List.filter_cons]
+    by_cases known : (granted.contains first || seen.contains first) = true
+    · have dropped : (!granted.contains first && !seen.contains first) = false := by
+        rw [← Bool.not_or, known]
+        rfl
+      simp only [known, dropped, ↓reduceIte, Bool.false_eq_true]
+      exact next seen
+    · have kept : (!granted.contains first && !seen.contains first) = true := by
+        rw [← Bool.not_or]
+        simpa using known
+      simp only [known, kept, ↓reduceIte, Bool.false_eq_true]
+      rw [next, List.eraseDups_cons, List.filter_filter]
+      congr 2
+      apply List.filter_congr
+      intro edge _
+      rw [Std.HashSet.contains_insert]
+      apply Bool.eq_iff_iff.mpr
+      by_cases same : first = edge
+      · simp [same]
+      · simp [same, Ne.symm same]
+
+theorem freshFast_fresh {granted : Std.HashSet Edge} {fleet : Fleet}
     (held : Held granted fleet.edges) (added : List Edge) :
-    freshFast granted added = freshEdges fleet added := by
-  unfold freshFast freshEdges
+    freshFast granted ∅ added = freshEdges fleet added := by
+  rw [freshFast_eq]
+  unfold freshEdges
   congr 1
   apply List.filter_congr
   intro edge _
   rw [held edge]
+  simp
 
 theorem contains_insertFast (granted : Std.HashSet Edge) (edges : List Edge) (edge : Edge) :
     (insertFast granted edges).contains edge = (edges.contains edge || granted.contains edge) := by
@@ -65,41 +89,166 @@ theorem held_remove {granted : Std.HashSet Edge} {edges : List Edge} (held : Hel
   apply Bool.eq_iff_iff.mpr
   simp [List.mem_filter]
 
-theorem closeFast_eq (indexed : Indexed) (sinks : List Node) (change : Change)
-    (fresh : List Edge) (mirror : Mirrors indexed.known indexed.fleet.paths)
-    (held : Held indexed.granted indexed.fleet.edges)
-    (next : Held (insertFast indexed.granted fresh) (candidateEdges indexed.fleet change)) :
-    ((closeFast indexed sinks (candidateEdges indexed.fleet change) fresh).1.fleet,
-        (closeFast indexed sinks (candidateEdges indexed.fleet change) fresh).2) =
-        step indexed.fleet sinks change ∧
-      Mirrors (closeFast indexed sinks (candidateEdges indexed.fleet change) fresh).1.known
-        (closeFast indexed sinks (candidateEdges indexed.fleet change) fresh).1.fleet.paths ∧
-      Held (closeFast indexed sinks (candidateEdges indexed.fleet change) fresh).1.granted
-        (closeFast indexed sinks (candidateEdges indexed.fleet change) fresh).1.fleet.edges := by
-  obtain ⟨same, mirrored⟩ := closureFast_eq indexed.known indexed.fleet.paths
-    (candidateEdges indexed.fleet change) mirror
-  unfold closeFast
-  dsimp only
-  rw [same]
-  cases hit : findSink (closure indexed.fleet.paths (candidateEdges indexed.fleet change))
-      sinks with
-  | some path =>
-    rw [step_rejects indexed.fleet sinks change path hit]
-    exact ⟨rfl, mirror, held⟩
-  | none =>
-    rw [step_approves indexed.fleet sinks change hit]
-    exact ⟨rfl, mirrored, next⟩
+theorem getElem?_insertTrails (trails : Std.HashMap Node Trail) (new : Trails) (node : Node) :
+    (insertTrails trails new)[node]? =
+      (new.find? (fun path ↦ path.node == node)).or trails[node]? := by
+  induction new with
+  | nil => rfl
+  | cons first rest next =>
+    have step : insertTrails trails (first :: rest) =
+        (insertTrails trails rest).insert first.node first := rfl
+    rw [step, Std.HashMap.getElem?_insert, List.find?_cons, next]
+    cases first.node == node <;> rfl
+
+theorem number_eq (next : Nat) (edges : List Edge) :
+    (number next edges).1.map Prod.snd = edges ∧
+      (number next edges).2 = next + edges.length ∧ Falling (number next edges).1 ∧
+      ∀ edge ∈ (number next edges).1, next ≤ edge.1 ∧ edge.1 < (number next edges).2 := by
+  induction edges with
+  | nil => exact ⟨rfl, rfl, List.Pairwise.nil, by intro edge member; cases member⟩
+  | cons first rest ih =>
+    obtain ⟨same, count, falling, within⟩ := ih
+    have step : number next (first :: rest) =
+        (((number next rest).2, first) :: (number next rest).1, (number next rest).2 + 1) := rfl
+    rw [step]
+    refine ⟨?_, ?_, ?_, ?_⟩
+    · rw [List.map_cons, same]
+    · simp only [List.length_cons]
+      omega
+    · exact List.pairwise_cons.mpr ⟨fun edge member ↦ (within edge member).2, falling⟩
+    · intro edge member
+      rcases List.mem_cons.mp member with here | there
+      · subst here
+        simp only
+        omega
+      · have := within edge there
+        simp only
+        omega
+
+theorem falling_length {placed : Placed} (falling : Falling placed) {bound : Nat}
+    (below : ∀ edge ∈ placed, edge.1 < bound) : placed.length ≤ bound := by
+  induction placed generalizing bound with
+  | nil => exact Nat.zero_le _
+  | cons first rest next =>
+    obtain ⟨above, later⟩ := List.pairwise_cons.mp falling
+    have := next later above
+    have := below first List.mem_cons_self
+    rw [List.length_cons]
+    omega
+
+/-- What the kernel keeps beside a fleet says what the fleet says. -/
+structure Follows (indexed : Indexed) : Prop where
+  trailed : ∀ node, indexed.trails[node]? =
+    indexed.fleet.paths.find? (fun path ↦ path.node == node)
+  held : Held indexed.granted indexed.fleet.edges
+  placed : ∃ placed : Placed, placed.map Prod.snd = indexed.fleet.edges ∧ Falling placed ∧
+    (∀ edge ∈ placed, edge.1 < indexed.next) ∧
+    ∀ node, indexed.leaving.getD node [] = placed.filter (leaves node)
+
+/-- New edges and those in force, with the places they have. -/
+theorem falling_append {fresh placed : Placed} {next : Nat} (new : Falling fresh)
+    (old : Falling placed) (after : ∀ edge ∈ fresh, next ≤ edge.1)
+    (before : ∀ edge ∈ placed, edge.1 < next) : Falling (fresh ++ placed) := by
+  refine List.pairwise_append.mpr ⟨new, old, ?_⟩
+  intro one member other present
+  have := after one member
+  have := before other present
+  omega
+
+theorem growFresh_eq {indexed : Indexed} (follows : Follows indexed)
+    (closed : Closed indexed.fleet) (edges : List Edge) :
+    growFresh indexed (number indexed.next edges).1 (number indexed.next edges).2 ++
+        indexed.fleet.paths =
+      closure indexed.fleet.paths (edges ++ indexed.fleet.edges) := by
+  obtain ⟨placed, same, falling, below, listed⟩ := follows.placed
+  obtain ⟨sameNew, _, fallingNew, within⟩ := number_eq indexed.next edges
+  generalize number indexed.next edges = numbered at *
+  have whole : Falling (numbered.1 ++ placed) :=
+    falling_append fallingNew falling (fun edge member ↦ (within edge member).1) below
+  have bounded : ∀ edge ∈ numbered.1 ++ placed, edge.1 < numbered.2 := by
+    intro edge member
+    rcases List.mem_append.mp member with new | old
+    · exact (within edge new).2
+    · have := below edge old
+      cases first : numbered.1 with
+      | nil =>
+        have count := (number_eq indexed.next edges).2.1
+        rename_i counted
+        omega
+      | cons head rest =>
+        have := within head (by rw [first]; exact List.mem_cons_self)
+        omega
+  have known : ∀ node, indexed.trails.contains node = exposed indexed.fleet.paths node := by
+    intro node
+    rw [Std.HashMap.contains_eq_isSome_getElem?, follows.trailed, isSome_find?_exposed]
+  have grown := grow_eq (numbered.1 ++ placed) whole
+    (fun node ↦ (enter ∅ numbered.1).getD node [] ++ indexed.leaving.getD node [])
+    (by
+      intro node
+      rw [getD_enter, listed, List.filter_append]
+      simp)
+    (fun node ↦ indexed.trails[node]?) indexed.fleet.paths numbered.2 ∅ []
+    (queue ∅ (numbered.1.filter (fun edge ↦ indexed.trails.contains edge.2.1)))
+    (by
+      refine ⟨?_, ?_, ?_, ?_⟩
+      · intro node
+        simp [follows.trailed]
+      · intro edge member active
+        rw [List.nil_append] at active
+        rcases List.mem_append.mp member with new | old
+        · apply getElem?_queue
+          · left
+            exact List.mem_filter.mpr ⟨new, by rw [known]; exact enabled_source active⟩
+          · intro other present
+            exact falling_unique fallingNew new (List.mem_filter.mp present).1
+        · have inForce : edge.2 ∈ indexed.fleet.edges := by
+            rw [← same]
+            exact List.mem_map_of_mem old
+          exact absurd active (closed_idle closed edge.2 inForce)
+      · intro place edge found
+        rcases getElem?_queue_of _ _ _ _ found with new | none
+        · obtain ⟨member, source⟩ := List.mem_filter.mp new
+          rw [known] at source
+          exact ⟨List.mem_append_left _ member, source⟩
+        · simp at none
+      · have queued := size_queue ∅ (numbered.1.filter
+          (fun edge ↦ indexed.trails.contains edge.2.1))
+        have empty : (∅ : Std.TreeMap Nat Edge).size = 0 := Std.TreeMap.size_emptyc
+        have length := falling_length whole bounded
+        have split : ∀ items : Placed,
+            (items.filter (fun edge ↦ indexed.trails.contains edge.2.1)).length +
+              items.countP (fun edge ↦ !exposed indexed.fleet.paths edge.2.1) = items.length := by
+          intro items
+          rw [← List.countP_eq_length_filter, List.length_eq_countP_add_countP
+            (fun edge : Nat × Edge ↦ indexed.trails.contains edge.2.1)]
+          congr 1
+          apply List.countP_congr
+          intro edge _
+          rw [known]
+          simp
+        have parted := split numbered.1
+        have rest : placed.countP (fun edge ↦ !exposed indexed.fleet.paths edge.2.1) ≤
+            placed.length := List.countP_le_length
+        rw [List.nil_append, List.countP_append]
+        rw [List.length_append] at length
+        omega)
+  rw [List.nil_append, List.map_append, sameNew, same] at grown
+  exact grown
+
+theorem findSink_append {new old : Trails} {sinks : List Node} (safe : findSink old sinks = none) :
+    findSink (new ++ old) sinks = findSink new sinks := by
+  rw [findSink_reverse, findSink_reverse, List.reverse_append, List.find?_append,
+    ← findSink_reverse, safe, Option.none_or]
+
+theorem newlyExposed_append (new old : Trails) :
+    newlyExposed old (new ++ old) = new.reverse.map Trail.node := by
+  unfold newlyExposed
+  simp
 
 theorem stepFast_eq (indexed : Indexed) (sinks : List Node) (change : Change)
-    (mirror : Mirrors indexed.known indexed.fleet.paths)
-    (held : Held indexed.granted indexed.fleet.edges) (closed : Closed indexed.fleet)
-    (safe : Safe indexed.fleet sinks) :
+    (follows : Follows indexed) (closed : Closed indexed.fleet) (safe : Safe indexed.fleet sinks) :
     ((stepFast indexed sinks change).1.fleet, (stepFast indexed sinks change).2) =
-        step indexed.fleet sinks change ∧
-      Mirrors (stepFast indexed sinks change).1.known
-        (stepFast indexed sinks change).1.fleet.paths ∧
-      Held (stepFast indexed sinks change).1.granted
-        (stepFast indexed sinks change).1.fleet.edges := by
+        step indexed.fleet sinks change ∧ Follows (stepFast indexed sinks change).1 := by
   cases change with
   | remove removed =>
     have idle : ∀ edge ∈ candidateEdges indexed.fleet (.remove removed),
@@ -107,42 +256,67 @@ theorem stepFast_eq (indexed : Indexed) (sinks : List Node) (change : Change)
       intro edge member
       exact closed_idle closed edge (List.mem_filter.mp member).1
     rw [step_idle safe idle]
-    exact ⟨rfl, mirror, held_remove held removed⟩
-  | add added =>
-    have grown : Held (insertFast indexed.granted (freshEdges indexed.fleet added))
-        (candidateEdges indexed.fleet (.add added)) :=
-      held_add held (freshEdges indexed.fleet added)
-    cases busy : (freshEdges indexed.fleet added).any (enabledFast indexed.known) with
-    | false =>
-      have idle : ∀ edge ∈ candidateEdges indexed.fleet (.add added),
-          ¬ enabled indexed.fleet.paths edge = true := by
+    refine ⟨rfl, follows.trailed, held_remove follows.held removed, ?_⟩
+    obtain ⟨placed, same, falling, below, listed⟩ := follows.placed
+    refine ⟨placed.filter (fun edge ↦ !removed.contains edge.2), ?_, ?_, ?_, ?_⟩
+    · show _ = indexed.fleet.edges.filter _
+      rw [← same, List.filter_map]
+      rfl
+    · exact List.Pairwise.filter _ falling
+    · intro edge member
+      exact below edge (List.mem_filter.mp member).1
+    · intro node
+      show (forget indexed.leaving removed).getD node [] = _
+      rw [getD_forget _ _ _ (by
         intro edge member
-        rcases List.mem_append.mp member with new | old
-        · rw [← enabledFast_eq mirror]
-          exact List.any_eq_false.mp busy edge new
-        · exact closed_idle closed edge old
-      have quiet : stepFast indexed sinks (.add added) =
-          (⟨⟨indexed.fleet.paths, candidateEdges indexed.fleet (.add added)⟩, indexed.known,
-              insertFast indexed.granted (freshEdges indexed.fleet added)⟩,
-            .approve []) := by
-        unfold stepFast
-        simp only [freshFast_eq held, busy, Bool.false_eq_true, ite_false]
-        rfl
-      rw [step_idle safe idle, quiet]
-      exact ⟨rfl, mirror, grown⟩
-    | true =>
-      have active : stepFast indexed sinks (.add added) =
-          closeFast indexed sinks (candidateEdges indexed.fleet (.add added))
-            (freshEdges indexed.fleet added) := by
-        unfold stepFast
-        simp only [freshFast_eq held, busy, ite_true]
-        rfl
-      rw [active]
-      exact closeFast_eq indexed sinks (.add added) _ mirror held grown
+        rw [listed] at member
+        simpa [leaves] using (List.mem_filter.mp member).2), listed, List.filter_filter,
+        List.filter_filter]
+      apply List.filter_congr
+      intro edge _
+      exact Bool.and_comm _ _
+  | add added =>
+    have fresh := freshFast_fresh follows.held added
+    have grown := growFresh_eq follows closed (freshEdges indexed.fleet added)
+    unfold stepFast
+    simp only [fresh]
+    generalize growFresh indexed (number indexed.next (freshEdges indexed.fleet added)).1
+      (number indexed.next (freshEdges indexed.fleet added)).2 = new at grown
+    have candidates : candidateEdges indexed.fleet (.add added) =
+        freshEdges indexed.fleet added ++ indexed.fleet.edges := rfl
+    have sink : findSink (closure indexed.fleet.paths
+        (candidateEdges indexed.fleet (.add added))) sinks = findSink new sinks := by
+      rw [candidates, ← grown]
+      exact findSink_append (findSink_safe safe)
+    cases hit : findSink new sinks with
+    | some path =>
+      rw [step_rejects indexed.fleet sinks (.add added) path (sink.trans hit)]
+      exact ⟨rfl, follows⟩
+    | none =>
+      rw [step_approves indexed.fleet sinks (.add added) (sink.trans hit), candidates, ← grown,
+        newlyExposed_append]
+      refine ⟨rfl, ?_, held_add follows.held _, ?_⟩
+      · intro node
+        show (insertTrails indexed.trails new)[node]? = _
+        rw [getElem?_insertTrails, follows.trailed, List.find?_append]
+      · obtain ⟨placed, same, falling, below, listed⟩ := follows.placed
+        obtain ⟨sameNew, count, fallingNew, within⟩ :=
+          number_eq indexed.next (freshEdges indexed.fleet added)
+        refine ⟨(number indexed.next (freshEdges indexed.fleet added)).1 ++ placed, ?_, ?_, ?_, ?_⟩
+        · rw [List.map_append, sameNew, same]
+        · exact falling_append fallingNew falling (fun edge member ↦ (within edge member).1) below
+        · intro edge member
+          rcases List.mem_append.mp member with new | old
+          · exact (within edge new).2
+          · have := below edge old
+            show edge.1 < (number indexed.next (freshEdges indexed.fleet added)).2
+            omega
+        · intro node
+          show (enter indexed.leaving _).getD node [] = _
+          rw [getD_enter, listed, List.filter_append]
 
 theorem foldFast_eq (sinks : List Node) (changes : List Change) (indexed : Indexed)
-    (decisions : List Decision) (mirror : Mirrors indexed.known indexed.fleet.paths)
-    (held : Held indexed.granted indexed.fleet.edges)
+    (decisions : List Decision) (follows : Follows indexed)
     (closed : Closed indexed.fleet) (safe : Safe indexed.fleet sinks) :
     ((changes.foldl (advanceFast sinks) (indexed, decisions)).1.fleet,
         (changes.foldl (advanceFast sinks) (indexed, decisions)).2) =
@@ -150,7 +324,7 @@ theorem foldFast_eq (sinks : List Node) (changes : List Change) (indexed : Index
   induction changes generalizing indexed decisions with
   | nil => rfl
   | cons change rest next =>
-    obtain ⟨same, mirrored, kept⟩ := stepFast_eq indexed sinks change mirror held closed safe
+    obtain ⟨same, kept⟩ := stepFast_eq indexed sinks change follows closed safe
     have state : (stepFast indexed sinks change).1.fleet = (step indexed.fleet sinks change).1 :=
       congrArg Prod.fst same
     have decision : (stepFast indexed sinks change).2 = (step indexed.fleet sinks change).2 :=
@@ -165,28 +339,31 @@ theorem foldFast_eq (sinks : List Node) (changes : List Change) (indexed : Index
       rfl
     rw [List.foldl_cons, List.foldl_cons, fastStep, slowStep]
     apply next
-    · exact mirrored
     · exact kept
     · rw [state]
       exact step_closed indexed.fleet sinks change closed
     · rw [state]
       exact step_preserves_safety indexed.fleet sinks change safe
 
+theorem start_follows (sources : List Node) : Follows (Indexed.start sources) := by
+  refine ⟨?_, ?_, [], rfl, List.Pairwise.nil, ?_, ?_⟩
+  · intro node
+    show (insertTrails ∅ (initialFleet sources).paths)[node]? = _
+    rw [getElem?_insertTrails]
+    simp [Indexed.start]
+  · intro edge
+    simp [Indexed.start, initialFleet]
+  · intro edge member
+    cases member
+  · intro node
+    simp [Indexed.start]
+
 theorem runHistoryFast_eq (sources sinks : List Node) (changes : List Change)
     (separate : ∀ node ∈ sinks, node ∉ sources) :
     runHistoryFast sources sinks changes = runHistory sources sinks changes := by
-  have mirror : Mirrors (Std.HashSet.ofList sources) (initialFleet sources).paths := by
-    intro node
-    rw [Std.HashSet.contains_ofList]
-    apply Bool.eq_iff_iff.mpr
-    rw [List.contains_iff_mem]
-    exact (exposed_initial sources node).symm
-  have held : Held (∅ : Std.HashSet Edge) (initialFleet sources).edges := by
-    intro edge
-    simp [initialFleet]
   have closed : Closed (initialFleet sources) := (initial_tracks (sinks := sinks) separate).closed
-  have same := foldFast_eq sinks changes ⟨initialFleet sources, Std.HashSet.ofList sources, ∅⟩ []
-    mirror held closed (initial_safe sources sinks separate)
+  have same := foldFast_eq sinks changes (Indexed.start sources) [] (start_follows sources)
+    closed (initial_safe sources sinks separate)
   have fleet := congrArg Prod.fst same
   have decisions := congrArg Prod.snd same
   unfold runHistoryFast runHistory
@@ -215,18 +392,24 @@ theorem Plan.followFast_eq (plan : Plan) :
   rw [← Plan.runFast_eq]
   simpa [Plan.runFast, runHistoryFast, Indexed.start] using folded.symm
 
-/-- Edges that are all in force need no decision. Deciding them would approve, expose
-nothing and leave the kernel as it is. -/
-theorem stepFast_holds (indexed : Indexed) (sinks : List Node) (edges : List Edge)
+/-- Edges that are all in force need no decision. Deciding them would approve and expose
+nothing, and add nothing to the fleet. -/
+theorem stepFast_holds {indexed : Indexed} (follows : Follows indexed) (sinks : List Node)
+    (closed : Closed indexed.fleet) (safe : Safe indexed.fleet sinks) (edges : List Edge)
     (holds : indexed.holds edges = true) :
-    stepFast indexed sinks (.add edges) = (indexed, .approve []) := by
-  have fresh : freshFast indexed.granted edges = [] := by
-    have none : edges.filter (fun edge ↦ !indexed.granted.contains edge) = [] := by
-      apply List.filter_eq_nil_iff.mpr
-      intro edge member
+    (stepFast indexed sinks (.add edges)).2 = .approve [] ∧
+      (stepFast indexed sinks (.add edges)).1.fleet = indexed.fleet := by
+  have fresh : freshEdges indexed.fleet edges = [] := by
+    rw [← freshFast_fresh follows.held, freshFast_eq, List.filter_eq_nil_iff.mpr]
+    · rfl
+    · intro edge member
       simp [List.all_eq_true.mp holds edge member]
-    simp [freshFast, none]
-  simp [stepFast, fresh, insertFast]
+  have candidates : candidateEdges indexed.fleet (.add edges) = indexed.fleet.edges := by
+    show freshEdges indexed.fleet edges ++ indexed.fleet.edges = _
+    rw [fresh, List.nil_append]
+  obtain ⟨same, _⟩ := stepFast_eq indexed sinks (.add edges) follows closed safe
+  rw [step_idle safe (by rw [candidates]; exact closed_idle closed), candidates] at same
+  exact ⟨congrArg Prod.snd same, congrArg Prod.fst same⟩
 
 /-- A change that is rejected leaves the kernel as it was, so the rejection stands until
 a change is approved. -/
@@ -236,13 +419,12 @@ theorem stepFast_reject (indexed : Indexed) (sinks : List Node) (change : Change
   cases change with
   | remove removed => simp [stepFast] at rejected
   | add added =>
-    simp only [stepFast] at rejected ⊢
-    by_cases enabled : (freshFast indexed.granted added).any (enabledFast indexed.known) = true
-    · simp only [enabled, ↓reduceIte] at rejected ⊢
-      cases found : findSink (closureFast indexed.known indexed.fleet.paths
-          (freshFast indexed.granted added ++ indexed.fleet.edges)).1 sinks with
-      | none => simp [closeFast, found] at rejected
-      | some path => simp [closeFast, found]
-    · simp [enabled] at rejected
+    unfold stepFast at rejected ⊢
+    dsimp only at rejected ⊢
+    split
+    · rfl
+    · next clear =>
+      rw [clear] at rejected
+      cases rejected
 
 end Piecemeal

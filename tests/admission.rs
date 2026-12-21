@@ -1262,7 +1262,8 @@ fn a_late_report_does_not_take_a_name_from_a_living_sandbox() {
 /// is written.
 #[test]
 fn a_policy_written_another_way_is_not_recorded_again() {
-    let gate = gate(&scratch("spelled"));
+    let ledger = scratch("spelled");
+    let gate = gate(&ledger);
     let hosts = ["one.example", "two.example", "three.example"];
     let made = gate.decide("CreateSandbox", &create("a", &hosts), None);
     assert!(matches!(made, Ok(Ruling::Approved { revision: 1, .. })));
@@ -1285,6 +1286,17 @@ fn a_policy_written_another_way_is_not_recorded_again() {
         matches!(wider, Ruling::Approved { revision: 3, .. }),
         "{wider:?}"
     );
+    // What an entry holds is each place once, however often a policy names it.
+    let twice = ["same.example", "SAME.example", "same.example"];
+    let made = gate.decide("CreateSandbox", &create("b", &twice), None);
+    assert!(matches!(made, Ok(Ruling::Approved { revision: 4, .. })));
+    let recorded = Ledger {
+        path: ledger.clone(),
+        head: None,
+    };
+    let history = ledger::verified(&kernel(), &recorded).unwrap().0;
+    let basis = history.entries[3].basis.as_ref().unwrap();
+    assert_eq!(basis["endpoints"].as_array().unwrap().len(), 1, "{basis}");
     let many: Vec<String> = (0..10_001)
         .map(|index| format!("h{index}.example"))
         .collect();

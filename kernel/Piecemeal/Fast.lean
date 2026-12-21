@@ -1,23 +1,28 @@
 import Piecemeal.History
-import Piecemeal.Queued
+import Piecemeal.Grow
 
 namespace Piecemeal
 
 structure Indexed where
   fleet : Fleet
-  /-- Mirrors `exposed fleet.paths`. -/
-  known : Std.HashSet Node
+  /-- The trail of each exposed node, as `fleet.paths` has it. -/
+  trails : Std.HashMap Node Trail
   /-- Mirrors `fleet.edges`. -/
   granted : Std.HashSet Edge
+  /-- The edges of `fleet.edges` that leave each node, with their places. -/
+  leaving : Std.HashMap Node Placed
+  /-- The place the next edge gets. -/
+  next : Nat
 
 def distinct (nodes : List Node) : Bool :=
   (Std.HashSet.ofList nodes).size == nodes.length
 
-def enabledFast (known : Std.HashSet Node) (edge : Edge) : Bool :=
-  known.contains edge.1 && !known.contains edge.2
-
-def freshFast (granted : Std.HashSet Edge) (edges : List Edge) : List Edge :=
-  (edges.filter (fun edge ↦ !granted.contains edge)).eraseDups
+/-- The edges that are not granted, each once. -/
+def freshFast (granted seen : Std.HashSet Edge) : List Edge → List Edge
+  | [] => []
+  | edge :: rest =>
+    if granted.contains edge || seen.contains edge then freshFast granted seen rest
+    else edge :: freshFast granted (seen.insert edge) rest
 
 def eraseFast (granted : Std.HashSet Edge) (edges : List Edge) : Std.HashSet Edge :=
   edges.foldl (fun kept edge ↦ kept.erase edge) granted
@@ -25,34 +30,37 @@ def eraseFast (granted : Std.HashSet Edge) (edges : List Edge) : Std.HashSet Edg
 def insertFast (granted : Std.HashSet Edge) (edges : List Edge) : Std.HashSet Edge :=
   edges.foldl (fun kept edge ↦ kept.insert edge) granted
 
-/-- The set is added to only where the change is approved, and only once the fleet it came
-from is no longer needed, so that it is updated in place and not copied. -/
-def closeFast (indexed : Indexed) (sinks : List Node) (edges fresh : List Edge) :
-    Indexed × Decision :=
-  let result := closureFast indexed.known indexed.fleet.paths edges
-  match findSink result.1 sinks with
-  | some path => (indexed, .reject path.reversedNodes.reverse)
-  | none =>
-    (⟨⟨result.1, edges⟩, result.2, insertFast indexed.granted fresh⟩,
-      .approve (newlyExposed indexed.fleet.paths result.1))
+def insertTrails (trails : Std.HashMap Node Trail) (new : Trails) : Std.HashMap Node Trail :=
+  new.foldr (fun trail trails ↦ trails.insert trail.node trail) trails
 
-/-- A removal, and an addition none of whose new edges is enabled, cannot expose anything in
-a fleet that is already closed, so neither needs the closure or the sink search. Whether an
-edge is already granted is asked of a set, so that a change costs what it adds and not what
-was granted before it. -/
+/-- The trails that new edges add. Only they can enable anything in a fleet that is closed.
+What they leave is looked up beside the fleet's own index and not entered there, so that a
+change that is rejected has nothing to undo. -/
+def growFresh (indexed : Indexed) (fresh : Placed) (next : Nat) : Trails :=
+  let late := enter ∅ fresh
+  grow (fun node ↦ late.getD node [] ++ indexed.leaving.getD node [])
+    (fun node ↦ indexed.trails[node]?) next ∅ []
+    (queue ∅ (fresh.filter (fun edge ↦ indexed.trails.contains edge.2.1)))
+
+/-- A removal exposes nothing. An addition costs its own edges and what it exposes: the
+exposed nodes and the edges in force are not read. -/
 def stepFast (indexed : Indexed) (sinks : List Node) : Change → Indexed × Decision
   | .remove removed =>
-    let edges := candidateEdges indexed.fleet (.remove removed)
-    (⟨⟨indexed.fleet.paths, edges⟩, indexed.known, eraseFast indexed.granted removed⟩,
-      .approve [])
+    ({ indexed with
+        fleet := ⟨indexed.fleet.paths, candidateEdges indexed.fleet (.remove removed)⟩
+        granted := eraseFast indexed.granted removed
+        leaving := forget indexed.leaving removed }, .approve [])
   | .add added =>
-    let fresh := freshFast indexed.granted added
-    let edges := fresh ++ indexed.fleet.edges
-    if fresh.any (enabledFast indexed.known) then
-      closeFast indexed sinks edges fresh
-    else
-      (⟨⟨indexed.fleet.paths, edges⟩, indexed.known, insertFast indexed.granted fresh⟩,
-        .approve [])
+    let fresh := freshFast indexed.granted ∅ added
+    let (placed, next) := number indexed.next fresh
+    let new := growFresh indexed placed next
+    match findSink new sinks with
+    | some path => (indexed, .reject path.reversedNodes.reverse)
+    | none =>
+      (⟨⟨new ++ indexed.fleet.paths, fresh ++ indexed.fleet.edges⟩,
+          insertTrails indexed.trails new, insertFast indexed.granted fresh,
+          enter indexed.leaving placed, next⟩,
+        .approve (new.reverse.map Trail.node))
 
 /-- Whether every one of the edges is in force. -/
 def Indexed.holds (indexed : Indexed) (edges : List Edge) : Bool :=
@@ -65,17 +73,16 @@ def advanceFast (sinks : List Node) (history : Indexed × List Decision) (change
     match stepFast indexed sinks change with
     | (next, decision) => (next, decision :: decisions)
 
+def Indexed.start (sources : List Node) : Indexed :=
+  let fleet := initialFleet sources
+  ⟨fleet, insertTrails ∅ fleet.paths, ∅, ∅, 0⟩
+
 def runHistoryFast (sources sinks : List Node) (changes : List Change) : History :=
-  let start : Indexed × List Decision :=
-    (⟨initialFleet sources, Std.HashSet.ofList sources, ∅⟩, [])
-  let (indexed, decisions) := changes.foldl (advanceFast sinks) start
+  let (indexed, decisions) := changes.foldl (advanceFast sinks) (.start sources, [])
   (indexed.fleet, decisions.reverse)
 
 def Plan.runFast (plan : Plan) : History :=
   runHistoryFast plan.sources plan.sinks plan.changes
-
-def Indexed.start (sources : List Node) : Indexed :=
-  ⟨initialFleet sources, Std.HashSet.ofList sources, ∅⟩
 
 /-- The decisions made when the changes arrive one at a time, each answered before the next
 is known. -/
