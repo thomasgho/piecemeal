@@ -21,7 +21,7 @@ pub struct Verified {
 
 pub fn read_verified(kernel: &Kernel, ledger: &LedgerFile) -> Result<Verified> {
     let mut open = OpenLedger::open(kernel, &ledger.path)?;
-    ledger.check_head(open.history())?;
+    ledger.check_head(&open.history().head)?;
     let (grants, exposed) = open.state()?;
     Ok(Verified {
         history: open.into_history(),
@@ -41,7 +41,7 @@ pub fn check_plan(kernel: &Kernel, ledger: Option<&LedgerFile>, plan: Plan) -> R
     let mut open = match ledger {
         Some(ledger) => {
             let open = OpenLedger::open(kernel, &ledger.path)?;
-            ledger.check_head(open.history())?;
+            ledger.check_head(&open.history().head)?;
             open
         }
         None => OpenLedger::unsaved(kernel, plan.sources.clone(), plan.sinks.clone(), None)?,
@@ -65,7 +65,7 @@ pub fn record_plan(
         }
         open
     };
-    ledger.check_head(open.history())?;
+    ledger.check_head(&open.history().head)?;
     let decided = decide_plan(&mut open, plan)?;
     open.commit()?;
     Ok(decided)

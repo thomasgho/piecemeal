@@ -161,7 +161,7 @@ impl PolicyRequest {
     ) -> Result<Decided> {
         let name = &self.args.sandbox;
         match ledger {
-            Some(ledger) => ledger.check_head(transaction.history())?,
+            Some(ledger) => ledger.check_head(&transaction.history().head)?,
             None if self.args.expected_node == ExpectedNode::Existing => {
                 return error::invalid(format!(
                     "{name} is not known without a ledger. Use --new-sandbox to add it"

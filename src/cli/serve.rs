@@ -40,9 +40,8 @@ pub(super) fn serve(served: &ServedArgs, options: &Options) -> Result<ExitCode> 
     };
     let adapter = in_file(state.path(), adapter)?;
     in_file(state.path(), check_mode(adapter.mode(), options.mode))?;
-    let checked = adapter.read_history(|history| ledger.check_head(history));
-    in_file(&ledger.path, checked.flatten())?;
     let started = adapter.snapshot()?;
+    in_file(&ledger.path, ledger.check_head(&started.head))?;
     let banner = format!(
         "Piecemeal interceptor · {} · fleet {}\n\
          Catalog  {}\n\

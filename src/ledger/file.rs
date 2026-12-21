@@ -44,12 +44,11 @@ pub struct LedgerFile {
 }
 
 impl LedgerFile {
-    pub fn check_head(&self, history: &History) -> Result<()> {
+    pub fn check_head(&self, head: &str) -> Result<()> {
         match &self.expected_head {
-            Some(expected) if *expected != history.head => error::ledger(format!(
-                "the ledger has head {}, not the expected one",
-                history.head
-            )),
+            Some(expected) if expected != head => {
+                error::ledger(format!("the ledger has head {head}, not the expected one"))
+            }
             _ => Ok(()),
         }
     }
