@@ -11,6 +11,7 @@ pub mod error;
 pub mod export;
 mod kernel;
 pub mod ledger;
+mod node;
 #[cfg(feature = "openshell")]
 pub mod openshell;
 mod plan;
@@ -18,7 +19,8 @@ mod yaml;
 
 pub use error::{Error, ErrorKind};
 pub use kernel::{Decision, Kernel, Outcome, PROTOCOL, ReplayAnswer, Session};
-pub use plan::{Change, Edge, ExpectedNode, GrantContext, Plan};
+pub use node::Edge;
+pub use plan::{Change, ExpectedNode, GrantContext, Plan};
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()

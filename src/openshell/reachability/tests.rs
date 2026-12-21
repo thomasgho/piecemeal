@@ -3,7 +3,8 @@ use super::{Pattern, edges};
 use crate::catalog::{Catalog, PUBLIC, Role};
 use crate::decider::Grant;
 use crate::error::{Error, ErrorKind, Result};
-use crate::plan::{Edge, ExpectedNode, GrantContext, Plan};
+use crate::node::Edge;
+use crate::plan::{ExpectedNode, GrantContext, Plan};
 use std::collections::BTreeSet;
 
 const CATALOG: &str = include_str!("../../../examples/release/piecemeal.yaml");

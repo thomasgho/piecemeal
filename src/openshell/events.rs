@@ -1,9 +1,31 @@
-use super::adapter::Mode;
 use super::policy::{Endpoint, Policy};
 use crate::catalog::{Place, normalize_host};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Advisory,
+    Enforcing,
+}
+
+impl Mode {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Advisory => "advisory",
+            Self::Enforcing => "enforcing",
+        }
+    }
+
+    pub fn failure_policy(self) -> &'static str {
+        match self {
+            Self::Advisory => "fail_open",
+            Self::Enforcing => "fail_closed",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]

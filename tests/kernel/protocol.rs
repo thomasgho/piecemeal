@@ -12,8 +12,7 @@ fn check(plan: &str) -> Output {
 
 #[test]
 fn matches_release_traces() {
-    let fixtures: Value =
-        serde_saphyr::from_str(include_str!("../../examples/release/traces.yaml")).unwrap();
+    let fixtures: Value = serde_saphyr::from_str(include_str!("../fixtures/traces.yaml")).unwrap();
     for case in fixtures["cases"].as_array().unwrap() {
         let steps = case["steps"].as_array().unwrap();
         let mut changes = steps.clone();

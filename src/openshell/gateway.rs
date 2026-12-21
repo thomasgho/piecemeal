@@ -1,5 +1,4 @@
-use super::adapter::Mode;
-use super::events::{Basis, Event, places};
+use super::events::{Basis, Event, Mode, places};
 use super::providers::Providers;
 use crate::catalog::Place;
 use crate::error::{self, Result};

@@ -1,6 +1,7 @@
 use super::{Decision, Outcome, PROTOCOL, ReplayAnswer};
 use crate::error::{self, Error, Result};
-use crate::plan::{Change, Edge, Plan, validate_name};
+use crate::node::{Edge, validate_name};
+use crate::plan::{Change, Plan};
 use std::collections::BTreeSet;
 
 pub(super) struct Request<'a> {

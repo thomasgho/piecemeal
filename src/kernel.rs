@@ -4,7 +4,7 @@ mod session;
 
 use crate::Plan;
 use crate::error::{self, Error, Result};
-use crate::plan::Edge;
+use crate::node::Edge;
 use protocol::Request;
 use serde::{Deserialize, Serialize};
 pub use session::Session;

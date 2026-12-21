@@ -110,7 +110,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     const INTERCEPTABLE: &str =
-        include_str!("../../integrations/openshell/v0.1.12/interceptable.txt");
+        include_str!("../../third_party/openshell/v0.1.12/interceptable.txt");
 
     #[test]
     fn covers_all_operations() {

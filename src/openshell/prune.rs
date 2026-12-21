@@ -1,28 +1,12 @@
 use super::adapter::{Adapter, Snapshot};
+use super::requests::{PROBE_PREFIX, probe_reply};
 use crate::error::{self, Error, Result};
 use serde::Deserialize;
-use serde_json::Value;
 use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::Path;
 use std::process::{Command, Output, Stdio};
 use std::time::Duration;
-
-/// Marks an import that only this ledger's interceptor can answer. It proves which gateway was
-/// asked, since the wrong one would list no sandboxes at all.
-const PROBE_PREFIX: &str = "piecemeal:";
-
-pub fn probed_revision(operation: &Value) -> Option<usize> {
-    let [item] = operation.get("profiles")?.as_array()?.as_slice() else {
-        return None;
-    };
-    let id = item.pointer("/profile/id")?.as_str()?;
-    id.strip_prefix(PROBE_PREFIX)?.parse().ok()
-}
-
-pub fn probe_reply(revision: usize, head: &str) -> String {
-    format!("PM003: revision {revision} has the head {head}")
-}
 
 pub struct OpenshellCommand<'a> {
     pub path: &'a Path,
@@ -192,21 +176,4 @@ pub fn prune(
         }
     }
     Ok(report)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::probed_revision;
-    use serde_json::json;
-
-    #[test]
-    fn recognizes_probes() {
-        let import = |ids: &[&str]| json!({"profiles": ids.iter().map(|id| json!({"profile": {"id": id}})).collect::<Vec<_>>()});
-        assert_eq!(probed_revision(&import(&["piecemeal:12"])), Some(12));
-        for ids in [&["git"][..], &["piecemeal:"], &["piecemeal:x"], &[]] {
-            assert_eq!(probed_revision(&import(ids)), None, "{ids:?}");
-        }
-        assert_eq!(probed_revision(&import(&["piecemeal:12", "git"])), None);
-        assert_eq!(probed_revision(&json!({})), None);
-    }
 }

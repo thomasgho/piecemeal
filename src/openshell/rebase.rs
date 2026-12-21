@@ -1,6 +1,6 @@
-use super::adapter::{Mode, end_node, record, record_for_fleet};
+use super::adapter::{end_node, record, record_for_fleet};
 use super::edges;
-use super::events::{self, Basis, Event, RecordedEndpoint};
+use super::events::{self, Basis, Event, Mode, RecordedEndpoint};
 use crate::catalog::{Catalog, Place, Role};
 use crate::decider::{Decider, Grant, Ruling, Transaction};
 use crate::error::{self, Error, Result};

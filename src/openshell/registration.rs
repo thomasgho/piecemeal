@@ -47,7 +47,7 @@ mod tests {
 
     #[test]
     fn matches_example() {
-        let example = include_str!("../../integrations/openshell/v0.1.12/gateway.toml");
+        let example = include_str!("../../tests/fixtures/openshell/gateway.toml");
         let socket = Path::new("/var/lib/piecemeal/interceptor.sock");
         assert_eq!(registration(socket, Mode::Enforcing), example);
     }

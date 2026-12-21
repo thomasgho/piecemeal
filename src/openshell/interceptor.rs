@@ -4,7 +4,7 @@ use super::proto::{
     InterceptorManifest, InterceptorResult, InterceptorSelector, JsonPatch, PeerMetadata,
     ProtocolVersion, from_json, to_json,
 };
-use super::{Adapter, Caller, Mode, Snapshot, operations, prune, requests};
+use super::{Adapter, Caller, Mode, Snapshot, operations, requests};
 use crate::catalog::PUBLIC;
 use crate::decider::{Ruling, UNSAFE_FLOW};
 use crate::error;
@@ -161,7 +161,7 @@ impl Interceptor {
         let is_import = format!("{service}/{method}") == operations::IMPORT_PROFILES;
         match &evaluation.phase {
             Some(Phase::ModifyOperation(_) | Phase::Validate(_)) if is_import => {
-                if let Some(revision) = prune::probed_revision(body) {
+                if let Some(revision) = requests::probed_revision(body) {
                     return self.answer_probe(revision);
                 }
             }
@@ -263,7 +263,7 @@ impl Interceptor {
         let head = head.unwrap_or_else(|| "of another ledger".to_string());
         Ok(InterceptorResult {
             allowed: false,
-            reason: prune::probe_reply(revision, &head),
+            reason: requests::probe_reply(revision, &head),
             status_code: "ABORTED".into(),
             ..self.allow(Outcome::Probed, None)
         })

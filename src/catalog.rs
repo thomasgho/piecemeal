@@ -1,5 +1,5 @@
 use crate::error::{self, Error, Result};
-use crate::plan::{Edge, similarity_key, validate_name};
+use crate::node::{Edge, similarity_key, validate_name};
 use crate::yaml;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};

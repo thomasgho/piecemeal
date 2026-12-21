@@ -1,7 +1,7 @@
 use super::in_file;
 use piecemeal::error::{self, Error, Result};
 use std::fs::{self, DirBuilder, File, TryLockError};
-use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
 const LEDGER: &str = "ledger.sqlite";
@@ -91,5 +91,24 @@ impl StateDirectory {
             Err(TryLockError::WouldBlock) => in_file(&self.0, error::ledger(busy)),
             Err(TryLockError::Error(error)) => in_file(&path, error::ledger(error)),
         }
+    }
+}
+
+pub(super) fn user() -> Result<(String, u32)> {
+    let process = fs::metadata("/proc/self").map_err(Error::invalid)?;
+    let name = std::env::var("USER").unwrap_or_else(|_| "unnamed".into());
+    Ok((format!("{name} (uid {})", process.uid()), process.uid()))
+}
+
+pub(super) fn owner(state: &Path) -> Result<String> {
+    let owner = in_file(state, fs::metadata(state).map_err(Error::invalid))?.uid();
+    let (name, uid) = user()?;
+    if uid == owner {
+        Ok(name)
+    } else {
+        in_file(
+            state,
+            error::invalid("only the owner of the state may release"),
+        )
     }
 }

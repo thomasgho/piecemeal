@@ -1,4 +1,4 @@
-use crate::support::Scratch;
+use crate::support::{KERNEL, Scratch};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -8,7 +8,15 @@ struct Installation {
 }
 
 impl Installation {
-    fn new(command: &str) -> Self {
+    fn debug() -> Self {
+        Self::new(env!("CARGO_BIN_EXE_piecemeal"), KERNEL)
+    }
+
+    fn release() -> Self {
+        Self::new("dist/bin/piecemeal", "dist/libexec/piecemeal/kernel")
+    }
+
+    fn new(command: &str, kernel: &str) -> Self {
         let installation = Self {
             scratch: Scratch::new("installed here"),
         };
@@ -16,7 +24,7 @@ impl Installation {
             fs::create_dir_all(installation.scratch.file(directory)).unwrap();
         }
         installation.copy(command, "bin/piecemeal");
-        installation.copy("dist/libexec/piecemeal/kernel", "libexec/piecemeal/kernel");
+        installation.copy(kernel, "libexec/piecemeal/kernel");
         installation
     }
 
@@ -72,7 +80,7 @@ fn exists(directory: &Path, name: &str) -> bool {
 
 #[test]
 fn init_never_overwrites() {
-    let installed = Installation::new("dist/bin/piecemeal");
+    let installed = Installation::debug();
     let work = installed.work();
     assert!(installed.run(&["doctor"]).status.success());
     assert!(
@@ -106,8 +114,9 @@ fn init_never_overwrites() {
 }
 
 #[test]
+#[ignore = "needs make build"]
 fn release_runs_only_its_own_kernel() {
-    let installed = Installation::new("dist/bin/piecemeal");
+    let installed = Installation::release();
     installed.replace_kernel("echo piecemeal/1");
     installed.doctor_fails("is not the kernel this command was built with");
     fs::remove_file(installed.kernel()).unwrap();
@@ -116,7 +125,7 @@ fn release_runs_only_its_own_kernel() {
 
 #[test]
 fn doctor_detects_broken_kernels() {
-    let installed = Installation::new(env!("CARGO_BIN_EXE_piecemeal"));
+    let installed = Installation::debug();
     let version = "if [ \"$1\" = --protocol ]; then echo piecemeal/1; exit; fi\n";
     let approves_a_leak =
         format!("{version}cat\nprintf '\\napprove\\napprove\\ngrants\\nexposed secret\\n'");

@@ -1,7 +1,8 @@
 use crate::catalog::release_violation;
 use crate::error::{self, Error, Result};
 use crate::kernel::{Decision, Kernel, Outcome, PROTOCOL, ReplayAnswer};
-use crate::plan::{Change, Edge, ExpectedNode, GrantContext, Plan, similarity_key};
+use crate::node::{Edge, similarity_key};
+use crate::plan::{Change, ExpectedNode, GrantContext, Plan};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};

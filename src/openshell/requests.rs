@@ -530,5 +530,21 @@ pub fn import_annotations(operation: &Value) -> Option<Vec<Value>> {
     annotations.collect()
 }
 
+/// Marks an import that only this ledger's interceptor can answer. It proves which gateway was
+/// asked, since the wrong one would list no sandboxes at all.
+pub(super) const PROBE_PREFIX: &str = "piecemeal:";
+
+pub fn probed_revision(operation: &Value) -> Option<usize> {
+    let [item] = operation.get("profiles")?.as_array()?.as_slice() else {
+        return None;
+    };
+    let id = item.pointer("/profile/id")?.as_str()?;
+    id.strip_prefix(PROBE_PREFIX)?.parse().ok()
+}
+
+pub fn probe_reply(revision: usize, head: &str) -> String {
+    format!("PM003: revision {revision} has the head {head}")
+}
+
 #[cfg(test)]
 mod tests;

@@ -11,6 +11,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
+pub const KERNEL: &str = "target/libexec/piecemeal/kernel";
+
 pub const CATALOG: &str = include_str!("../../examples/release/piecemeal.yaml");
 pub const CUSTOMERS: &str = "customers.internal.test";
 pub const DOCS: &str = "docs.internal.test";
@@ -55,7 +57,7 @@ pub fn scratch_ledger(name: &str) -> PathBuf {
 }
 
 pub fn kernel() -> Kernel {
-    Kernel::at_path(fs::canonicalize("target/libexec/piecemeal/kernel").unwrap())
+    Kernel::at_path(fs::canonicalize(KERNEL).expect("run make kernel first"))
 }
 
 pub fn catalog(text: &str) -> Catalog {

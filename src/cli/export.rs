@@ -1,12 +1,10 @@
 use super::args::ServedArgs;
-use super::state::StateDirectory;
+use super::state::{StateDirectory, owner};
 use super::{in_file, print, read_catalog};
 use piecemeal::Kernel;
-use piecemeal::error::{self, Error, Result};
+use piecemeal::error::{self, Result};
 use piecemeal::export::{self, Manifest};
 use piecemeal::openshell::{self, Adapter, Release};
-use std::fs;
-use std::os::unix::fs::MetadataExt;
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -102,23 +100,4 @@ fn describe(manifest: &Manifest) -> String {
         files.join("\n"),
         manifest.digest()
     )
-}
-
-pub(super) fn user() -> Result<(String, u32)> {
-    let process = fs::metadata("/proc/self").map_err(Error::invalid)?;
-    let name = std::env::var("USER").unwrap_or_else(|_| "unnamed".into());
-    Ok((format!("{name} (uid {})", process.uid()), process.uid()))
-}
-
-fn owner(state: &Path) -> Result<String> {
-    let owner = in_file(state, fs::metadata(state).map_err(Error::invalid))?.uid();
-    let (name, uid) = user()?;
-    if uid == owner {
-        Ok(name)
-    } else {
-        in_file(
-            state,
-            error::invalid("only the owner of the state may release"),
-        )
-    }
 }

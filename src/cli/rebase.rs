@@ -1,5 +1,4 @@
-use super::export::user;
-use super::state::{Lock, StateDirectory};
+use super::state::{Lock, StateDirectory, user};
 use super::{in_file, print, read_catalog, read_verified};
 use piecemeal::Kernel;
 use piecemeal::error::{Error, Result};

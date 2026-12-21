@@ -9,6 +9,6 @@
 mod cli;
 mod kernel;
 mod ledger;
-mod model;
 mod openshell;
+mod simulation;
 mod support;

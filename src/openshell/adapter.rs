@@ -1,7 +1,7 @@
-use super::events::{Basis, Event, RecordedEndpoint};
-use super::reports::{self, Report};
+use super::events::{Basis, Event, Mode, RecordedEndpoint};
+use super::gateway::{GatewayState, NameUse};
 use super::requests::{self, Request};
-use super::state::{GatewayState, NameUse};
+use super::responses::{self, Report};
 use super::{Policy, edges, unlisted_destinations};
 use crate::catalog::Catalog;
 use crate::decider::{Decider, Grant, Ruling, Transaction};
@@ -10,34 +10,10 @@ use crate::kernel::Kernel;
 use crate::ledger::History;
 use crate::plan::ExpectedNode;
 use parking_lot::Mutex;
-use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum Mode {
-    Advisory,
-    Enforcing,
-}
-
-impl Mode {
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::Advisory => "advisory",
-            Self::Enforcing => "enforcing",
-        }
-    }
-
-    pub fn failure_policy(self) -> &'static str {
-        match self {
-            Self::Advisory => "fail_open",
-            Self::Enforcing => "fail_closed",
-        }
-    }
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Caller<'a> {
@@ -292,7 +268,7 @@ impl Adapter {
     }
 
     pub fn observe(&self, method: &str, response: &Value) -> Result<Option<usize>> {
-        let report = reports::read(method, response);
+        let report = responses::read(method, response);
         self.transaction(|state, transaction| {
             match report {
                 Report::SandboxCreated { name, id } => {

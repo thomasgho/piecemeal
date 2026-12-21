@@ -3,8 +3,9 @@ mod mutants;
 mod protocol;
 mod session;
 
+use crate::support::KERNEL;
 use std::process::Command;
 
 fn kernel() -> Command {
-    Command::new("target/libexec/piecemeal/kernel")
+    Command::new(KERNEL)
 }

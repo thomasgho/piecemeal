@@ -1,5 +1,6 @@
 name = "piecemeal"
 defaultTargets = ["Piecemeal", "Worker", "kernel", "Tests"]
+testDriver = "Tests"
 builtinLint = true
 
 [leanOptions]

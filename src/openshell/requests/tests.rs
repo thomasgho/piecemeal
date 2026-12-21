@@ -564,3 +564,17 @@ fn reads_provider_requests() {
         assert!(found.contains(expected), "{expected}: {found}");
     }
 }
+
+#[test]
+fn recognizes_probes() {
+    let import = |ids: &[&str]| json!({"profiles": ids.iter().map(|id| json!({"profile": {"id": id}})).collect::<Vec<_>>()});
+    assert_eq!(super::probed_revision(&import(&["piecemeal:12"])), Some(12));
+    for ids in [&["git"][..], &["piecemeal:"], &["piecemeal:x"], &[]] {
+        assert_eq!(super::probed_revision(&import(ids)), None, "{ids:?}");
+    }
+    assert_eq!(
+        super::probed_revision(&import(&["piecemeal:12", "git"])),
+        None
+    );
+    assert_eq!(super::probed_revision(&json!({})), None);
+}

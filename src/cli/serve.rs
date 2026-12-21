@@ -3,7 +3,7 @@ use super::state::StateDirectory;
 use super::{in_file, print, read_catalog};
 use piecemeal::Kernel;
 use piecemeal::error::{self, Error, Result};
-use piecemeal::openshell::{self, Adapter, Interceptor, Mode};
+use piecemeal::openshell::{self, Adapter, Mode};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
@@ -64,8 +64,7 @@ pub(super) fn serve(served: &ServedArgs, options: &Options) -> Result<ExitCode> 
         openshell::registration(&socket, options.mode)
     );
     let trace = options.trace.map(open_trace).transpose()?;
-    let interceptor = Interceptor::new(adapter, trace);
-    let stopped = openshell::serve(interceptor, &socket, || _ = print(banner))?;
+    let stopped = openshell::serve(adapter, trace, &socket, || _ = print(banner))?;
     print(format!(
         "Stopped at revision {} · head {}",
         stopped.revision, stopped.head

@@ -10,8 +10,8 @@ examine_globs = [
     "src/openshell/reachability.rs",
     "src/openshell/rebase.rs",
     "src/openshell/release.rs",
-    "src/openshell/reports.rs",
+    "src/openshell/responses.rs",
     "src/openshell/requests.rs",
-    "src/openshell/state.rs",
+    "src/openshell/gateway.rs",
 ]
 additional_cargo_test_args = ["--lib", "--test", "integration"]

@@ -1,7 +1,7 @@
 mod args;
 mod decide;
 mod export;
-mod history;
+mod inspect;
 mod prune;
 mod rebase;
 mod report;
@@ -42,19 +42,19 @@ pub fn run() -> Result<ExitCode> {
             };
             decide::record(&input.input(), ledger, create, json)
         }
-        Command::Status { ledger, json } => history::status(&ledger.file(), json),
+        Command::Status { ledger, json } => inspect::status(&ledger.file(), json),
         Command::Explain {
             revision,
             ledger,
             json,
-        } => history::explain(revision as usize, &ledger.file(), json),
+        } => inspect::explain(revision as usize, &ledger.file(), json),
         Command::Audit(args::AuditCommand::Save { ledger, out }) => {
-            history::save(&ledger.file(), &out)
+            inspect::save(&ledger.file(), &out)
         }
         Command::Audit(args::AuditCommand::Verify {
             file,
             expected_head,
-        }) => history::verify(&file, &expected_head),
+        }) => inspect::verify(&file, &expected_head),
         Command::Rebase {
             ledger,
             state,

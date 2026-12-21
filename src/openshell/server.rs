@@ -1,4 +1,4 @@
-use super::adapter::Snapshot;
+use super::adapter::{Adapter, Snapshot};
 use super::interceptor::Interceptor;
 use super::proto::gateway_interceptor_server::{GatewayInterceptor, GatewayInterceptorServer};
 use super::proto::{
@@ -6,7 +6,7 @@ use super::proto::{
     ProviderProfileSnapshot, ProviderProfileSnapshotRequest,
 };
 use crate::error::{Error, ErrorKind};
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -58,11 +58,12 @@ fn status(error: &Error) -> Status {
 }
 
 pub fn serve(
-    interceptor: Interceptor,
+    adapter: Adapter,
+    trace: Option<File>,
     socket: &Path,
     ready: impl FnOnce(),
 ) -> crate::error::Result<Snapshot> {
-    let interceptor = Arc::new(interceptor);
+    let interceptor = Arc::new(Interceptor::new(adapter, trace));
     let in_socket = |error: io::Error| Error::ledger(error).context(socket.display());
     match fs::remove_file(socket) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(in_socket(error)),

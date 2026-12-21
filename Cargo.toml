@@ -31,6 +31,8 @@ openshell = [
   "dep:tonic",
   "dep:tonic-prost",
   "dep:tonic-prost-build",
+  "dep:uuid",
+  "dep:wildmatch",
 ]
 
 [[bin]]
@@ -71,13 +73,14 @@ tonic = { version = "0.14", default-features = false, features = [
   "codegen",
 ], optional = true }
 tonic-prost = { version = "0.14", optional = true }
-uuid = { version = "1.29.3", default-features = false, features = ["v4"] }
-wildmatch = "2"
+uuid = { version = "1.29.3", default-features = false, features = [
+  "v4",
+], optional = true }
+wildmatch = { version = "2", optional = true }
 
 [[test]]
 name = "integration"
 path = "tests/main.rs"
-test = false
 required-features = ["openshell"]
 
 [build-dependencies]

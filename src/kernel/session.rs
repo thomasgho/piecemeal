@@ -1,7 +1,8 @@
 use super::protocol::{check_route, edge, line, read_decision};
 use super::{Decision, PROTOCOL, process};
 use crate::error::{self, Error, Result};
-use crate::plan::{Change, Edge, validate_name};
+use crate::node::{Edge, validate_name};
+use crate::plan::Change;
 use std::collections::BTreeSet;
 use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
