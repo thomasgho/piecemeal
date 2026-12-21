@@ -215,7 +215,11 @@ impl Interceptor {
             Ruling::Approved { revision, .. } => self.allow(Outcome::Approve, Some(revision)),
             Ruling::Rejected { revision, route } => {
                 let explanation = match caller {
-                    Caller::Person => self.explain_route(method, operation, &route),
+                    Caller::Person => format!(
+                        "{}. Asking again changes nothing. An operator can see what would, with \
+                         piecemeal explain {revision}",
+                        self.explain_route(method, operation, &route)
+                    ),
                     // A sandbox learns nothing about the rest of the fleet.
                     Caller::Sandbox(_) => "refused by the fleet's information-flow rules".into(),
                 };

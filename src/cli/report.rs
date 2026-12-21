@@ -1,6 +1,6 @@
 use piecemeal::decider::UNSAFE_FLOW;
 use piecemeal::ledger::{Entry, History, Verified};
-use piecemeal::openshell::Basis;
+use piecemeal::openshell::{Basis, Remedies};
 use piecemeal::{Change, Decision, Edge, PROTOCOL};
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -144,7 +144,34 @@ fn route_text(revision: usize, route: &[(Edge, usize)]) -> Vec<String> {
     route.iter().enumerate().map(step).collect()
 }
 
-pub(super) fn entry_text(revision: usize, entry: &Entry, file: &Path, history: &History) -> String {
+fn remedies_text(remedies: &Remedies) -> Vec<String> {
+    let mut lines = Vec::new();
+    if remedies.nothing_needed {
+        lines.push("if it were asked for again".to_string());
+    }
+    for place in &remedies.without {
+        lines.push(format!("without {place}"));
+    }
+    for sandbox in &remedies.once_deleted {
+        lines.push(format!("once {sandbox} is deleted"));
+    }
+    if lines.is_empty() {
+        lines.push("by no single step".to_string());
+    }
+    let label = |(index, line): (usize, String)| {
+        let label = if index == 0 { "Allowed " } else { "        " };
+        format!("{label} {line}")
+    };
+    lines.into_iter().enumerate().map(label).collect()
+}
+
+pub(super) fn entry_text(
+    revision: usize,
+    entry: &Entry,
+    file: &Path,
+    history: &History,
+    remedies: Option<&Remedies>,
+) -> String {
     let (verb, changed) = match &entry.change {
         Change::Add(changed) => ("add", changed),
         Change::Remove(changed) => ("remove", changed),
@@ -164,10 +191,16 @@ pub(super) fn entry_text(revision: usize, entry: &Entry, file: &Path, history: &
     if let Some(route) = history.route_with_revisions(revision) {
         lines.extend(route_text(revision, &route));
     }
+    lines.extend(remedies.map(remedies_text).unwrap_or_default());
     lines.join("\n")
 }
 
-pub(super) fn entry_json(revision: usize, entry: &Entry, history: &History) -> String {
+pub(super) fn entry_json(
+    revision: usize,
+    entry: &Entry,
+    history: &History,
+    remedies: Option<&Remedies>,
+) -> String {
     #[derive(Serialize)]
     struct RouteEdge {
         edge: Edge,
@@ -185,6 +218,8 @@ pub(super) fn entry_json(revision: usize, entry: &Entry, history: &History) -> S
         route_edges: Option<Vec<RouteEdge>>,
         #[serde(skip_serializing_if = "Option::is_none")]
         basis: Option<&'a Value>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        allowed: Option<&'a Remedies>,
     }
     let route = history.route_with_revisions(revision);
     json!(Report {
@@ -197,6 +232,7 @@ pub(super) fn entry_json(revision: usize, entry: &Entry, history: &History) -> S
             .map(|(edge, granted_at)| RouteEdge { edge, granted_at })
             .collect()),
         basis: entry.basis.as_ref(),
+        allowed: remedies,
     })
     .to_string()
 }

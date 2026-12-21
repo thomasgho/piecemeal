@@ -1,6 +1,8 @@
 use super::{in_file, print, read_verified, report};
+use piecemeal::Kernel;
 use piecemeal::error::{self, Result};
 use piecemeal::ledger::LedgerFile;
+use piecemeal::openshell;
 use std::process::ExitCode;
 
 pub(super) fn status(ledger: &LedgerFile, json: bool) -> Result<ExitCode> {
@@ -20,9 +22,12 @@ pub(super) fn explain(revision: usize, ledger: &LedgerFile, json: bool) -> Resul
         let missing = error::invalid(format!("no revision {revision}, the last is {last}"));
         return in_file(&ledger.path, missing);
     };
+    let kernel = Kernel::bundled()?;
+    let remedies = openshell::remedies(&kernel, &ledger.path, &history, revision);
+    let remedies = in_file(&ledger.path, remedies)?;
     print(if json {
-        report::entry_json(revision, entry, &history)
+        report::entry_json(revision, entry, &history, remedies.as_ref())
     } else {
-        report::entry_text(revision, entry, &ledger.path, &history)
+        report::entry_text(revision, entry, &ledger.path, &history, remedies.as_ref())
     })
 }

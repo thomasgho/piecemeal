@@ -405,3 +405,32 @@ fn release_rule_applies_offline() {
         Some(0)
     );
 }
+
+#[test]
+fn explains_what_would_be_allowed() {
+    let explain = |ledger: &Path| report(&on_ledger(&["explain", "2", "--json"], ledger, ""));
+    let written = Recorded::new();
+    let allowed = json!({
+        "nothing_needed": false,
+        "without": ["docs", "release-collector"],
+        "once_deleted": [],
+    });
+    assert_eq!(explain(&written.ledger())["allowed"], allowed);
+
+    let other = Recorded {
+        scratch: Scratch::new("other-order"),
+    };
+    let first = other.decide("record", new("publisher"), PUBLISHER, &["--create"]);
+    assert_eq!(first.status.code(), Some(0));
+    let refused = other.decide("record", new("writer"), WRITER, &[]);
+    assert_eq!(refused.status.code(), Some(1));
+    let allowed = json!({
+        "nothing_needed": false,
+        "without": ["customer-data", "docs"],
+        "once_deleted": ["publisher"],
+    });
+    assert_eq!(explain(&other.ledger())["allowed"], allowed);
+    let told = on_ledger(&["explain", "2"], &other.ledger(), "");
+    let told = String::from_utf8_lossy(&told.stdout);
+    assert!(told.contains("once publisher is deleted"), "{told}");
+}
