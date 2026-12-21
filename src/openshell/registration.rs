@@ -46,7 +46,7 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn the_example_registration_is_the_one_printed() {
+    fn matches_example() {
         let example = include_str!("../../integrations/openshell/v0.1.12/gateway.toml");
         let socket = Path::new("/var/lib/piecemeal/interceptor.sock");
         assert_eq!(registration(socket, Mode::Enforcing), example);

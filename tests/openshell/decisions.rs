@@ -1,0 +1,298 @@
+use crate::support::gateway::{
+    self, adapter, create, created, deleted, policy, revision, update, with_catalog,
+};
+use crate::support::{
+    CATALOG, COLLECTOR, CUSTOMERS, DOCS, kernel, scratch_ledger, strings, verified,
+};
+use piecemeal::catalog::Catalog;
+use piecemeal::decider::Ruling;
+use piecemeal::openshell::Adapter;
+use piecemeal::openshell::Caller;
+use serde_json::{Value, json};
+
+#[test]
+fn decides_operations_in_order() {
+    let ledger = scratch_ledger("adapter");
+    let adapter = adapter(&ledger);
+    let decide = |method: &str, operation: Value| {
+        adapter.decide(method, &operation, Caller::Person).unwrap()
+    };
+
+    let unlisted = decide("CreateSandbox", create("probe", &["10.0.5.20"]));
+    assert!(matches!(unlisted, Ruling::Unresolved(_)));
+    assert_eq!(revision(&adapter), 1);
+    let idle = decide("CreateSandbox", create("idle", &[]));
+    let recorded = |revision| Ruling::Approved {
+        revision,
+        newly_exposed: vec![],
+    };
+    assert_eq!(idle, recorded(2));
+
+    let writer = decide("CreateSandbox", create("writer", &[CUSTOMERS, DOCS]));
+    assert_eq!(
+        writer,
+        Ruling::Approved {
+            revision: 3,
+            newly_exposed: strings(&["default/writer", "docs"]),
+        }
+    );
+    let publisher = decide("CreateSandbox", create("publisher", &[DOCS, COLLECTOR]));
+    let route = [
+        "customer-data",
+        "default/writer",
+        "docs",
+        "default/publisher",
+        "release-collector",
+    ];
+    assert_eq!(
+        publisher,
+        Ruling::Rejected {
+            revision: 4,
+            route: strings(&route),
+        }
+    );
+
+    let retried = decide("CreateSandbox", create("publisher", &[DOCS, COLLECTOR]));
+    assert_eq!(retried, publisher);
+
+    let reader = decide("CreateSandbox", create("publisher", &[DOCS]));
+    assert_eq!(
+        reader,
+        Ruling::Approved {
+            revision: 5,
+            newly_exposed: strings(&["default/publisher"]),
+        }
+    );
+    let added = json!({"mergeOperations": [{"addRule": {"ruleName": "out", "rule":
+        {"name": "out", "endpoints": [{"host": "example.com", "port": 443.0}]}}}]});
+    let early = decide("UpdateConfig", update("publisher", added.clone()));
+    assert!(matches!(early, Ruling::Unresolved(reason) if reason.contains("has not reported")));
+    for (name, id) in [("writer", "w-1"), ("publisher", "p-1")] {
+        assert_eq!(
+            adapter
+                .observe("CreateSandbox", &created(name, id))
+                .unwrap(),
+            None
+        );
+    }
+    let widened = decide("UpdateConfig", update("publisher", added));
+    let route = [
+        "customer-data",
+        "default/writer",
+        "docs",
+        "default/publisher",
+        "public",
+    ];
+    assert_eq!(
+        widened,
+        Ruling::Rejected {
+            revision: 8,
+            route: strings(&route),
+        }
+    );
+    let replaced = decide(
+        "UpdateConfig",
+        update("publisher", json!({"policy": policy(&[DOCS])})),
+    );
+    assert_eq!(replaced, Ruling::Unaffected);
+    let leaked = decide(
+        "UpdateConfig",
+        update("writer", json!({"policy": policy(&[DOCS, COLLECTOR])})),
+    );
+    let route = ["customer-data", "default/writer", "release-collector"];
+    assert_eq!(
+        leaked,
+        Ruling::Rejected {
+            revision: 9,
+            route: strings(&route),
+        }
+    );
+
+    let removed = json!({"mergeOperations": [{"removeEndpoint": {"host": DOCS, "port": 443.0}}]});
+    assert_eq!(
+        decide("UpdateConfig", update("writer", removed)),
+        Ruling::Unaffected
+    );
+
+    let again = decide("CreateSandbox", create("writer", &[CUSTOMERS, DOCS]));
+    assert_eq!(again, recorded(10));
+
+    let added = |host: &str| {
+        json!({"mergeOperations": [{"addRule": {"ruleName": "more", "rule":
+            {"name": "more", "endpoints": [{"host": host, "port": 443.0}]}}}]})
+    };
+    for (method, operation, reason) in [
+        (
+            "UpdateConfig",
+            update("legacy", added(COLLECTOR)),
+            "has not reported creating default/legacy",
+        ),
+        (
+            "UpdateConfig",
+            update("legacy", json!({"policy": policy(&[DOCS])})),
+            "has not reported creating default/legacy",
+        ),
+        (
+            "CreateSandbox",
+            create("Writer", &[]),
+            "\"Writer\" is not a name a gateway gives out",
+        ),
+        (
+            "UpdateConfig",
+            update("writer", json!({"global": true})),
+            "global policy",
+        ),
+        ("ExposeService", json!({}), "not an operation"),
+    ] {
+        match adapter.decide(method, &operation, Caller::Person).unwrap() {
+            Ruling::Unresolved(found) => assert!(found.contains(reason), "{found}"),
+            other => panic!("{reason}: {other:?}"),
+        }
+    }
+
+    let (history, outcome) = verified(&ledger);
+    assert_eq!(history.entries.len(), 10);
+    assert!(outcome.exposed.contains(&"default/publisher".to_string()));
+
+    let other = CATALOG.replace("  docs:", "  wiki:");
+    let other = Catalog::read(other.as_bytes()).unwrap();
+    let stale = Adapter::open(kernel(), other, ledger.clone());
+    let stale = stale.err().unwrap().to_string();
+    assert!(stale.contains("started with another catalog"), "{stale}");
+}
+
+#[test]
+fn records_policy_once_approved() {
+    let ledger = scratch_ledger("refused");
+    let adapter = adapter(&ledger);
+    let create = |name: &str, hosts: &[&str]| {
+        adapter
+            .decide("CreateSandbox", &create(name, hosts), Caller::Person)
+            .unwrap()
+    };
+    let gone = |id: &str| deleted(id, "DELETION_OUTCOME_COMPLETED");
+    assert!(matches!(
+        create("relay", &[DOCS, COLLECTOR]),
+        Ruling::Approved { .. }
+    ));
+    adapter
+        .observe("CreateSandbox", &created("relay", "id-1"))
+        .unwrap();
+    assert!(matches!(create("x", &[CUSTOMERS]), Ruling::Approved { .. }));
+    adapter
+        .observe("CreateSandbox", &created("x", "id-2"))
+        .unwrap();
+    let wider = update("x", json!({"policy": policy(&[CUSTOMERS, DOCS])}));
+    let refused = adapter
+        .decide("UpdateConfig", &wider, Caller::Person)
+        .unwrap();
+    assert!(matches!(refused, Ruling::Rejected { .. }), "{refused:?}");
+    assert!(
+        adapter
+            .observe("DeleteSandbox", &gone("id-1"))
+            .unwrap()
+            .is_some()
+    );
+    let approved = adapter
+        .decide("UpdateConfig", &wider, Caller::Person)
+        .unwrap();
+    assert!(matches!(approved, Ruling::Approved { .. }), "{approved:?}");
+    let history = verified(&ledger).0;
+    assert!(history.entries.last().unwrap().basis.is_some());
+}
+
+#[test]
+fn equivalent_policy_is_not_recorded() {
+    let ledger = scratch_ledger("spelled");
+    let adapter = adapter(&ledger);
+    let hosts = ["one.example", "two.example", "three.example"];
+    let made = adapter.decide("CreateSandbox", &create("a", &hosts), Caller::Person);
+    assert!(matches!(made, Ok(Ruling::Approved { revision: 2, .. })));
+    adapter
+        .observe("CreateSandbox", &created("a", "id-1"))
+        .unwrap();
+    let sync = |hosts: &[&str]| {
+        let whole = update("a", json!({"policy": policy(hosts)}));
+        adapter
+            .decide("UpdateConfig", &whole, Caller::Sandbox("id-1"))
+            .unwrap()
+    };
+    for hosts in [
+        &["three.example", "one.example", "two.example"][..],
+        &["two.example"],
+        &["one.example", "one.example"],
+        &["TWO.example", "one.example."],
+    ] {
+        assert_eq!(sync(hosts), Ruling::Unaffected, "{hosts:?}");
+    }
+    let wider = sync(&["one.example", "four.example"]);
+    assert!(
+        matches!(wider, Ruling::Approved { revision: 4, .. }),
+        "{wider:?}"
+    );
+    let twice = ["same.example", "SAME.example", "same.example"];
+    let made = adapter.decide("CreateSandbox", &create("b", &twice), Caller::Person);
+    assert!(matches!(made, Ok(Ruling::Approved { revision: 5, .. })));
+    let history = verified(&ledger).0;
+    let basis = history.entries[4].basis.as_ref().unwrap();
+    assert_eq!(basis["endpoints"].as_array().unwrap().len(), 1, "{basis}");
+    let many: Vec<String> = (0..10_001)
+        .map(|index| format!("h{index}.example"))
+        .collect();
+    let many: Vec<&str> = many.iter().map(String::as_str).collect();
+    match sync(&many) {
+        Ruling::Unresolved(reason) => assert!(reason.contains("more than 10000"), "{reason}"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn store_aliases_share_a_node() {
+    let docs = "endpoint: https://docs.internal.test:443";
+    let listed = CATALOG.replace(
+        docs,
+        &format!("{docs}\n    also: [https://api.internal.test]"),
+    );
+    let ledger = scratch_ledger("places");
+    let adapter = with_catalog(&ledger, Catalog::read(listed.as_bytes()).unwrap());
+    let make = |name: &str, hosts: &[&str]| {
+        adapter
+            .decide("CreateSandbox", &create(name, hosts), Caller::Person)
+            .unwrap()
+    };
+    assert!(matches!(
+        make("writer", &[CUSTOMERS, DOCS]),
+        Ruling::Approved { .. }
+    ));
+    match make("publisher", &["api.internal.test", COLLECTOR]) {
+        Ruling::Rejected { route, .. } => assert_eq!(route[2], "docs"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn decision_time_is_constant() {
+    let ledger = scratch_ledger("growth");
+    let adapter = adapter(&ledger);
+    let timed = |range: std::ops::Range<usize>| {
+        let started = std::time::Instant::now();
+        for index in range.clone() {
+            let name = format!("reader-{index}");
+            let ruling = adapter.decide("CreateSandbox", &create(&name, &[DOCS]), Caller::Person);
+            assert!(matches!(ruling, Ok(Ruling::Approved { .. })), "{name}");
+        }
+        started.elapsed() / range.len() as u32
+    };
+    let early = timed(0..50);
+    timed(50..1950);
+    let late = timed(1950..2000);
+    eprintln!("a decision took {early:?} after 0 entries and {late:?} after 1,950");
+    assert!(late < std::time::Duration::from_millis(50), "{late:?}");
+
+    let started = std::time::Instant::now();
+    let reopened = revision(&gateway::adapter(&ledger));
+    let opening = started.elapsed();
+    eprintln!("opening 2,000 entries took {opening:?}");
+    assert!(opening < std::time::Duration::from_secs(10), "{opening:?}");
+    assert_eq!(reopened, 2001);
+}

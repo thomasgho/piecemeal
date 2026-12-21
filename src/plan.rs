@@ -216,7 +216,7 @@ mod tests {
     use super::Plan;
 
     #[test]
-    fn names_with_other_letters_or_digits_are_told_apart() {
+    fn similar_names() {
         assert_eq!(
             super::similarity_key("./My_Docs:1/"),
             super::similarity_key("mydocs1")

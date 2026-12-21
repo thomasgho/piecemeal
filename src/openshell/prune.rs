@@ -200,7 +200,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn only_an_import_of_nothing_but_a_probe_is_one() {
+    fn recognizes_probes() {
         let import = |ids: &[&str]| json!({"profiles": ids.iter().map(|id| json!({"profile": {"id": id}})).collect::<Vec<_>>()});
         assert_eq!(probed_revision(&import(&["piecemeal:12"])), Some(12));
         for ids in [&["git"][..], &["piecemeal:"], &["piecemeal:x"], &[]] {

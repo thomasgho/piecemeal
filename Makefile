@@ -1,15 +1,15 @@
-.PHONY: help setup fmt lint build test check dependencies mutants
+.PHONY: help setup fmt lint build test check e2e mutants dependencies
 
 help:
-	@echo 'make setup    Configure local Git hooks'
-	@echo 'make fmt      Format Rust sources'
-	@echo 'make lint     Check Rust formatting, Clippy and Lean'
-	@echo 'make build    Build the native bundle in dist/'
-	@echo 'make test     Run kernel and installation tests'
-	@echo 'make check    Run all of the above checks'
-	@echo 'make dependencies  Check the dependencies, with cargo-deny'
-	@echo 'make mutants  Look for changes to the deciding code that no test notices, with'
-	@echo '              cargo-mutants (hours)'
+	@echo 'make setup         Install the Git hooks'
+	@echo 'make fmt           Format the Rust code'
+	@echo 'make lint          Check formatting, Clippy and Lean'
+	@echo 'make build         Build into dist/'
+	@echo 'make test          Run all tests'
+	@echo 'make check         Lint and test, as CI does'
+	@echo 'make e2e           Run against a real OpenShell gateway'
+	@echo 'make mutants       Check that the tests notice planted bugs (hours)'
+	@echo 'make dependencies  Audit the dependencies'
 
 setup:
 	git config --local core.hooksPath .githooks
@@ -21,29 +21,31 @@ lint:
 	cargo fmt --check
 	cargo clippy --locked --all-targets -- -D warnings
 	cargo clippy --locked --lib --no-default-features -- -D warnings
-	cargo clippy --locked --test it -- -D warnings
+	cargo clippy --locked --test integration -- -D warnings
 	cd kernel && lake --wfail lint
 
 build:
 	cd kernel && lake build
 	install -Dm755 -s kernel/.lake/build/bin/kernel dist/libexec/piecemeal/kernel
+	install -D dist/libexec/piecemeal/kernel target/libexec/piecemeal/kernel
 	PIECEMEAL_KERNEL_SHA256=$$(sha256sum dist/libexec/piecemeal/kernel | cut -d ' ' -f 1) \
 		cargo build --locked --release
 	install -Dm755 target/release/piecemeal dist/bin/piecemeal
 
 test: build
 	cargo test --locked
-	cargo test --locked --test it
-	python3 tests/kernel/histories.py
-	python3 tests/kernel/session.py
-	python3 tests/kernel/mutants.py
-	bash tests/install.sh
-	bash tests/hooks.sh
+	cargo test --locked --test integration
+	bash .githooks/test.sh
 
 check: lint test
 
-dependencies:
-	cargo deny --locked check
+e2e: build
+	bash e2e/openshell.sh
+	bash e2e/openclaw.sh
 
 mutants: build
+	cargo test --locked --test integration kernel_mutants -- --ignored
 	cargo mutants --in-place
+
+dependencies:
+	cargo deny --locked check

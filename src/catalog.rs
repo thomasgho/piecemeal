@@ -392,7 +392,7 @@ mod tests {
     const RELEASE: &str = include_str!("../examples/release/piecemeal.yaml");
 
     #[test]
-    fn the_release_catalog_is_read() {
+    fn reads_example() {
         let catalog = Catalog::read(RELEASE.as_bytes()).unwrap();
         assert_eq!(catalog.fleet(), "release");
         for (host, role) in [
@@ -445,7 +445,7 @@ mod tests {
     }
 
     #[test]
-    fn a_sink_may_say_where_what_was_released_for_it_is_served() {
+    fn reads_release_points() {
         let plain = Catalog::read(RELEASE.as_bytes()).unwrap();
         assert!(plain.release_points().is_empty());
         assert_eq!(plain.nodes(), ["docs"]);
@@ -487,7 +487,7 @@ mod tests {
     }
 
     #[test]
-    fn a_host_that_could_be_an_address_is_told_from_a_name() {
+    fn tells_addresses_from_names() {
         for host in [
             "10.0.5.20",
             "167772180",
@@ -514,7 +514,7 @@ mod tests {
     }
 
     #[test]
-    fn a_catalog_that_does_not_classify_each_place_once_is_refused() {
+    fn rejects_invalid_catalogs() {
         let docs = "https://docs.internal.test:443";
         for (old, new, reason) in [
             ("version: 1", "version: 2", "unsupported catalog version"),

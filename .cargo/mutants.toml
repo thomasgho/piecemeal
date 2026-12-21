@@ -1,5 +1,3 @@
-# What decides what a sandbox may reach, and what is remembered. cargo mutants changes it in
-# small ways, and a change no test notices is one to look at.
 examine_globs = [
     "src/decider.rs",
     "src/catalog.rs",
@@ -16,4 +14,4 @@ examine_globs = [
     "src/openshell/requests.rs",
     "src/openshell/state.rs",
 ]
-additional_cargo_test_args = ["--lib", "--test", "it"]
+additional_cargo_test_args = ["--lib", "--test", "integration"]

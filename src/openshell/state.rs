@@ -262,7 +262,7 @@ mod tests {
     }
 
     #[test]
-    fn a_name_stands_for_a_new_node_once_its_sandbox_is_deleted() {
+    fn deleted_name_gets_new_node() {
         let mut state = GatewayState::default();
         let mut entries = vec![entry("team/a", requested(true, &[]), true)];
         update(&mut state, &entries);
@@ -296,7 +296,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_creation_the_gateway_carried_out_is_counted() {
+    fn counts_only_effective_creations() {
         let rejected = entry("a", requested(true, &[]), false);
         let change = entry("a", requested(false, &[]), true);
         let state = state_of(&[rejected.clone(), change]);
@@ -314,7 +314,7 @@ mod tests {
     }
 
     #[test]
-    fn two_sandboxes_under_a_name_keep_its_node() {
+    fn shared_name_keeps_node() {
         let mut entries = vec![
             entry("a", requested(true, &[]), true),
             entry("a", requested(true, &[]), true),
@@ -347,7 +347,7 @@ mod tests {
     }
 
     #[test]
-    fn a_node_was_allowed_its_places_however_they_come_together() {
+    fn allowed_places_accumulate() {
         let state = state_of(&[
             entry("a", requested(false, &["x.test"]), true),
             entry("a", requested(false, &["y.test"]), true),
@@ -365,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_that_cannot_be_read_is_an_error() {
+    fn rejects_unreadable_entry() {
         let mut unknown = entry("a", created("id-1"), true);
         unknown.basis = Some(serde_json::json!({"node": "a", "event": "renamed"}));
         let mut state = GatewayState::default();

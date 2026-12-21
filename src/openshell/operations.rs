@@ -113,7 +113,7 @@ mod tests {
         include_str!("../../integrations/openshell/v0.1.12/interceptable.txt");
 
     #[test]
-    fn every_operation_an_interceptor_can_see_is_classified() {
+    fn covers_all_operations() {
         let upstream: BTreeSet<&str> = INTERCEPTABLE.lines().collect();
         let classified: BTreeSet<&str> =
             OPERATIONS.iter().map(|(operation, _)| *operation).collect();

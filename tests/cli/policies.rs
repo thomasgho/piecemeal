@@ -1,0 +1,390 @@
+use crate::support::command::{installed, on_ledger, refused, report, status};
+use crate::support::gateway;
+use crate::support::{CATALOG, PLAN, Scratch};
+use crate::support::{CUSTOMERS, DOCS};
+use piecemeal::openshell::Caller;
+use serde_json::json;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+struct Recorded {
+    scratch: Scratch,
+}
+
+impl Recorded {
+    fn new() -> Self {
+        let recorded = Self {
+            scratch: Scratch::new("policies"),
+        };
+        let first = recorded.decide("record", new("writer"), WRITER, &["--create"]);
+        assert_eq!(first.status.code(), Some(0));
+        assert_eq!(
+            report(&first)["steps"],
+            json!([{"decision": "approve", "newly_exposed": ["writer", "docs"]}])
+        );
+        let refused = recorded.decide("record", new("publisher"), PUBLISHER, &[]);
+        assert_eq!(refused.status.code(), Some(1));
+        recorded
+    }
+
+    fn ledger(&self) -> PathBuf {
+        self.scratch.ledger()
+    }
+
+    fn file(&self, name: &str, text: &str) -> String {
+        let file = self.scratch.file(name);
+        fs::write(&file, text).unwrap();
+        file.to_str().unwrap().to_string()
+    }
+
+    fn decide(&self, command: &str, sandbox: [&str; 2], policy: &str, more: &[&str]) -> Output {
+        let mut args = vec![command, sandbox[0], sandbox[1], "--policy", policy];
+        if !more.contains(&"--catalog") {
+            args.extend(["--catalog", LISTED]);
+        }
+        args.extend(more);
+        args.push("--json");
+        on_ledger(&args, &self.ledger(), "")
+    }
+}
+
+const WRITER: &str = "examples/release/writer.yaml";
+const PUBLISHER: &str = "examples/release/publisher.yaml";
+const LISTED: &str = "examples/release/piecemeal.yaml";
+
+fn new(name: &str) -> [&str; 2] {
+    ["--new-sandbox", name]
+}
+
+fn known(name: &str) -> [&str; 2] {
+    ["--sandbox", name]
+}
+
+fn trusting(ledger: &Recorded) -> String {
+    let listed = CATALOG;
+    let trusting = listed
+        .replace(
+            "stores:\n  docs:\n    kind: git\n    endpoint: https://docs.internal.test:443\n",
+            "",
+        )
+        .replace("trusted:", "trusted:\n  - https://docs.internal.test:443");
+    assert_ne!(trusting, listed);
+    ledger.file("trusting.yaml", &trusting)
+}
+
+#[test]
+fn decides_against_earlier_grants() {
+    let ledger = Recorded::new();
+    for command in ["check", "record"] {
+        let output = ledger.decide(command, new("publisher"), PUBLISHER, &[]);
+        assert_eq!(output.status.code(), Some(1), "{command}");
+        let route = [
+            "customer-data",
+            "writer",
+            "docs",
+            "publisher",
+            "release-collector",
+        ];
+        assert_eq!(report(&output)["steps"][0]["route"], json!(route));
+    }
+    let widened = ledger.decide("check", known("writer"), PUBLISHER, &[]);
+    assert_eq!(widened.status.code(), Some(1));
+    assert_eq!(
+        report(&widened)["steps"][0]["route"],
+        json!(["customer-data", "writer", "release-collector"])
+    );
+    assert_eq!(status(&ledger.ledger())["revision"], 3);
+}
+
+#[test]
+fn sandbox_names() {
+    let ledger = Recorded::new();
+    refused(
+        &ledger.decide("check", known("writr"), PUBLISHER, &[]),
+        "writr is not in the ledger, so it is new",
+    );
+    refused(
+        &ledger.decide("check", known("publisher"), PUBLISHER, &[]),
+        "publisher is not in the ledger",
+    );
+    refused(
+        &ledger.decide("check", new("writer"), PUBLISHER, &[]),
+        "writer is already in the ledger, so it is not new",
+    );
+    refused(
+        &ledger.decide("check", new("Writer"), PUBLISHER, &[]),
+        "Writer differs only in case or punctuation from writer",
+    );
+    refused(
+        &ledger.decide("check", new("docs"), WRITER, &[]),
+        "docs is a name the catalog gives to something else",
+    );
+    let alone = Command::new(installed())
+        .args([
+            "check",
+            "--sandbox",
+            "writer",
+            "--policy",
+            WRITER,
+            "--catalog",
+            LISTED,
+        ])
+        .output()
+        .unwrap();
+    refused(&alone, "writer is not known without a ledger");
+}
+
+#[test]
+fn rejects_other_catalog() {
+    let ledger = Recorded::new();
+    let trusting = trusting(&ledger);
+    refused(
+        &ledger.decide(
+            "check",
+            new("publisher"),
+            PUBLISHER,
+            &["--catalog", &trusting],
+        ),
+        "the ledger was started with another catalog",
+    );
+    refused(
+        &on_ledger(&["check", "-"], &ledger.ledger(), PLAN),
+        "it goes on from policies and not from plans",
+    );
+    let plain = ledger.scratch.file("plain.sqlite");
+    on_ledger(&["record", "-", "--create"], &plain, PLAN);
+    let mismatched = [
+        "check",
+        "--new-sandbox",
+        "probe",
+        "--policy",
+        WRITER,
+        "--catalog",
+        LISTED,
+    ];
+    refused(
+        &on_ledger(&mismatched, &plain, ""),
+        "the ledger was started without a catalog",
+    );
+}
+
+#[test]
+fn rejects_unclassifiable_policy() {
+    let ledger = Recorded::new();
+    let unlisted = ledger.file(
+        "unlisted.yaml",
+        "version: 1\nnetwork_policies: {r: {endpoints: [{host: 10.0.5.20, port: 443}]}}\n",
+    );
+    for command in ["check", "record"] {
+        let output = ledger.decide(command, new("probe"), &unlisted, &[]);
+        let message = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(3), "{message}");
+        assert!(output.stdout.is_empty());
+        assert!(
+            message.starts_with("piecemeal: unresolved: ")
+                && message.contains("10.0.5.20 is or could match an address"),
+            "{message}"
+        );
+    }
+    refused(
+        &ledger.decide(
+            "check",
+            new("probe"),
+            &ledger.file("bad.yaml", "version: 1\nextra: 1\n"),
+            &[],
+        ),
+        "unknown field",
+    );
+}
+
+#[test]
+fn empty_policy_checks_ledger() {
+    let ledger = Recorded::new();
+    let trusting = trusting(&ledger);
+    let idle = ledger.file("idle.yaml", "version: 1\n");
+    let nothing = ledger.decide("record", new("idle"), &idle, &[]);
+    assert_eq!(nothing.status.code(), Some(0));
+    let head = status(&ledger.ledger())["head"].clone();
+    assert_eq!(
+        (
+            &report(&nothing)["steps"],
+            &report(&nothing)["baseline"],
+            &report(&nothing)["head"]
+        ),
+        (&json!([]), &json!(2), &head)
+    );
+    refused(
+        &ledger.decide("record", known("ghost"), &idle, &[]),
+        "ghost is not in the ledger",
+    );
+    refused(
+        &ledger.decide(
+            "check",
+            new("idle"),
+            &idle,
+            &["--expected-head", &"0".repeat(64)],
+        ),
+        "not the expected one",
+    );
+    refused(
+        &ledger.decide("check", new("idle"), &idle, &["--catalog", &trusting]),
+        "another catalog",
+    );
+    let absent = ledger.scratch.file("absent.sqlite");
+    let start = [
+        "record",
+        "--new-sandbox",
+        "idle",
+        "--policy",
+        &idle,
+        "--catalog",
+        LISTED,
+        "--create",
+    ];
+    refused(
+        &on_ledger(&start, &absent, ""),
+        "reaches nothing, so no ledger is started",
+    );
+    assert!(!absent.exists());
+}
+
+#[test]
+fn rebases_to_new_file() {
+    let ledger = Recorded::new();
+    let plain = ledger.scratch.file("plain.sqlite");
+    on_ledger(&["record", "-", "--create"], &plain, PLAN);
+    let rebased = ledger.scratch.file("rebased.sqlite");
+    let rebase = |ledger: &Path, catalog: &str, out: &Path| {
+        let out = out.to_str().unwrap();
+        on_ledger(&["rebase", "--catalog", catalog, "--out", out], ledger, "")
+    };
+    let again = rebase(&ledger.ledger(), LISTED, &rebased);
+    let said = String::from_utf8_lossy(&again.stdout);
+    assert!(again.status.success());
+    assert!(said.contains("Decided 1 entries again"), "{said}");
+    assert!(
+        said.contains("1 that were rejected never took effect"),
+        "{said}"
+    );
+    assert_eq!(status(&rebased)["revision"], 2);
+    refused(
+        &rebase(&ledger.ledger(), LISTED, &rebased),
+        "there is a ledger here already",
+    );
+    refused(
+        &rebase(&plain, LISTED, &ledger.scratch.file("never.sqlite")),
+        "this ledger was not started with a catalog",
+    );
+    assert!(!ledger.scratch.file("never.sqlite").exists());
+}
+
+#[test]
+fn check_requires_gateway_names() {
+    let scratch = Scratch::new("served");
+    let ledger = scratch.ledger();
+    let adapter = gateway::adapter(&ledger);
+    let writer = gateway::create("writer", &[CUSTOMERS, DOCS]);
+    adapter
+        .decide("CreateSandbox", &writer, Caller::Person)
+        .unwrap();
+    drop(adapter);
+    let check = |flag: &str, name: &str| {
+        let args = [
+            "check",
+            flag,
+            name,
+            "--policy",
+            PUBLISHER,
+            "--catalog",
+            LISTED,
+        ];
+        on_ledger(&args, &ledger, "")
+    };
+    for flag in ["--sandbox", "--new-sandbox"] {
+        refused(
+            &check(flag, "writer"),
+            "goes by WORKSPACE/NAME, such as default/writer",
+        );
+    }
+    let widened = check("--sandbox", "default/writer");
+    assert_eq!(widened.status.code(), Some(1));
+}
+
+#[test]
+fn approval_names_unlisted_hosts() {
+    let ledger = Recorded::new();
+    let policy = "version: 1\nnetwork_policies: {r: {endpoints: [{host: a.example, port: 443}]}}\n";
+    let policy = ledger.file("open.yaml", policy);
+    let args = [
+        "check",
+        "--new-sandbox",
+        "a",
+        "--policy",
+        &policy,
+        "--catalog",
+        LISTED,
+    ];
+    let approved = on_ledger(&args, &ledger.ledger(), "");
+    assert!(approved.status.success());
+    let text = String::from_utf8_lossy(&approved.stdout);
+    assert!(
+        text.contains("taken to hold no secret: a.example:443"),
+        "{text}"
+    );
+}
+
+#[test]
+fn release_rule_applies_offline() {
+    let scratch = Scratch::new("held");
+    let ledger = scratch.ledger();
+    let endpoint = "    endpoint: https://collector.public.test:443";
+    let serving = format!("{endpoint}\n    releases: https://releases.internal.test");
+    let listed = include_str!("../../examples/release/piecemeal.yaml").replace(endpoint, &serving);
+    let catalog = scratch.file("piecemeal.yaml");
+    fs::write(&catalog, listed).unwrap();
+    let policy = |name: &str, hosts: &[&str]| {
+        let path = scratch.file(name);
+        let endpoints: Vec<_> = hosts
+            .iter()
+            .map(|host| format!("{{host: {host}, port: 443}}"))
+            .collect();
+        let rules = format!(
+            "  r:\n    name: r\n    endpoints: [{}]\n",
+            endpoints.join(", ")
+        );
+        fs::write(&path, format!("version: 1\nnetwork_policies:\n{rules}")).unwrap();
+        path
+    };
+    let put = |args: &[&str], policy: &Path| {
+        let files = [
+            "--policy",
+            policy.to_str().unwrap(),
+            "--catalog",
+            catalog.to_str().unwrap(),
+        ];
+        on_ledger(&[args, &files].concat(), &ledger, "")
+    };
+    let reads = policy("reads.yaml", &["releases.internal.test"]);
+    let made = put(&["record", "--create", "--new-sandbox", "team/p"], &reads);
+    assert_eq!(made.status.code(), Some(0));
+    for host in ["docs.internal.test", "example.com"] {
+        let wider = policy("wider.yaml", &[host]);
+        for command in ["check", "record"] {
+            let output = put(&[command, "--sandbox", "team/p"], &wider);
+            let message = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(3), "{message}");
+            assert!(
+                message.contains("may send to release-collector only"),
+                "{message}"
+            );
+        }
+    }
+    let sends = policy("sends.yaml", &["collector.public.test"]);
+    assert_eq!(
+        put(&["record", "--sandbox", "team/p"], &sends)
+            .status
+            .code(),
+        Some(0)
+    );
+}

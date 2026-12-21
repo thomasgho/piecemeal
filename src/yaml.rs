@@ -45,7 +45,7 @@ mod tests {
     }
 
     #[test]
-    fn text_that_could_be_another_value_must_be_quoted() {
+    fn requires_quotes() {
         let quoted = "a: [plain, 'no', '1', \"null\", '0x10', 1.2.3]";
         let expected = ["plain", "no", "1", "null", "0x10", "1.2.3"];
         assert_eq!(lists(quoted).unwrap()["a"], expected);
@@ -55,7 +55,7 @@ mod tests {
     }
 
     #[test]
-    fn what_could_be_read_in_two_ways_is_refused() {
+    fn rejects_ambiguous_yaml() {
         for text in [
             "a: [x]\na: [y]",
             "a: [x]\n---\na: [y]",
@@ -66,7 +66,7 @@ mod tests {
     }
 
     #[test]
-    fn a_small_file_cannot_take_long_or_grow_without_bound() {
+    fn limits_expansion() {
         let started = Instant::now();
         let deep = format!("a: {}", "[".repeat(1 << 19));
         let item = vec!["x"; 1000].join(", ");

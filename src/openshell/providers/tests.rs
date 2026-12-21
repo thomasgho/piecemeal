@@ -48,7 +48,7 @@ fn hosts(providers: &Providers, provider: &str) -> Vec<String> {
 }
 
 #[test]
-fn a_provider_reaches_what_its_profile_names_once_both_are_reported() {
+fn provider_needs_both_reports() {
     let mut providers = of([asked("team/git", &["git.test"])]);
     let missing = |found: crate::error::Result<()>, what: &str| {
         let reason = found.unwrap_err().to_string();
@@ -78,7 +78,7 @@ fn a_provider_reaches_what_its_profile_names_once_both_are_reported() {
 }
 
 #[test]
-fn a_provider_counts_for_all_it_could_ever_reach() {
+fn provider_accumulates() {
     let events = [
         asked("team/git", &["a.test"]),
         imported("team/git"),
@@ -105,7 +105,7 @@ fn a_provider_counts_for_all_it_could_ever_reach() {
 }
 
 #[test]
-fn a_profile_or_provider_in_use_is_not_widened() {
+fn attached_providers_are_fixed() {
     let events = [
         asked("team/git", &["a.test"]),
         imported("team/git"),
@@ -146,7 +146,7 @@ fn a_profile_or_provider_in_use_is_not_widened() {
 }
 
 #[test]
-fn an_import_is_known_once_and_not_over_an_unknown_one() {
+fn import_reports() {
     let mut providers = of([asked("a/git", &["x.test"])]);
     assert!(
         providers.is_new_import_report("a/git", false)

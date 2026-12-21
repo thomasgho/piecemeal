@@ -142,7 +142,7 @@ mod tests {
     use serde_json::{Value, json};
 
     #[test]
-    fn an_import_is_known_by_its_annotation() {
+    fn reads_import_reports() {
         let profile = |fields: Value| {
             let mut profile = json!({"id": "GitHub", "displayName": "GitHub"});
             let fields = fields.as_object().unwrap().clone();
@@ -176,7 +176,7 @@ mod tests {
     }
 
     #[test]
-    fn a_report_that_lacks_a_name_or_an_id_is_passed_over() {
+    fn ignores_incomplete_reports() {
         let metadata = json!({"id": "id-1", "name": "mine", "workspace": "team"});
         let sandbox =
             |metadata: &Value| read("CreateSandbox", &json!({"sandbox": {"metadata": metadata}}));

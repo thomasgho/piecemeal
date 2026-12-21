@@ -35,7 +35,7 @@ fn decisions() -> Vec<Decision> {
 }
 
 #[test]
-fn a_plan_is_written_as_the_fixture_request() {
+fn writes_fixture_request() {
     let plan = plan();
     assert_eq!(
         Request::new(&plan, &[]).unwrap().encode(),
@@ -44,7 +44,7 @@ fn a_plan_is_written_as_the_fixture_request() {
 }
 
 #[test]
-fn the_fixture_response_is_read_as_its_decisions_and_state() {
+fn reads_fixture_response() {
     let plan = plan();
     assert_eq!(
         Request::new(&plan, &[])
@@ -63,7 +63,7 @@ fn the_fixture_response_is_read_as_its_decisions_and_state() {
 }
 
 #[test]
-fn recorded_decisions_follow_their_steps_and_are_not_answered_again() {
+fn recorded_decisions_are_interleaved() {
     let plan = plan();
     let recorded = &decisions()[..2];
     let request = Request::new(&plan, recorded).unwrap();
@@ -111,7 +111,7 @@ fn recorded_decisions_follow_their_steps_and_are_not_answered_again() {
 }
 
 #[test]
-fn a_name_that_would_be_read_as_something_else_is_never_sent() {
+fn never_sends_injected_names() {
     let long = "a".repeat(161);
     for name in ["", "a b", "a\nadd a b", "a\tb", "caf\u{e9}", long.as_str()] {
         let name = name.to_string();
@@ -130,7 +130,7 @@ fn a_name_that_would_be_read_as_something_else_is_never_sent() {
 }
 
 #[test]
-fn a_response_that_is_not_exactly_an_answer_is_refused() {
+fn rejects_malformed_responses() {
     let plan = plan();
     let request = Request::new(&plan, &[]).unwrap();
     assert!(request.decode(RESPONSE.as_bytes()).is_ok());
@@ -170,7 +170,7 @@ fn a_response_that_is_not_exactly_an_answer_is_refused() {
 }
 
 #[test]
-fn a_route_through_another_sink_is_refused() {
+fn rejects_route_through_sink() {
     let plan = Plan::read(
         &b"version: 1\nsources: [s]\nsinks: [t, u]\nsteps:\n  - add: [[s, t], [t, u]]\n"[..],
     )

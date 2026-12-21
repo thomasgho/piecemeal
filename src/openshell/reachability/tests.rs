@@ -49,7 +49,7 @@ fn reached(endpoints: &str) -> Result<Vec<String>> {
 }
 
 #[test]
-fn the_release_policies_become_the_edges_of_the_release_plan() {
+fn example_policies_match_plan() {
     let read = |text: &str| Policy::read(text.as_bytes()).unwrap();
     let edge = |from: &str, to: &str| [from.to_string(), to.to_string()];
     assert_eq!(
@@ -86,7 +86,7 @@ fn the_release_policies_become_the_edges_of_the_release_plan() {
 }
 
 #[test]
-fn each_destination_is_classified_by_the_catalog() {
+fn classifies_destinations() {
     let store = "{host: docs.internal.test, port: 443, access: read-only, protocol: rest, \
             enforcement: enforce}";
     let all = vec![
@@ -149,7 +149,7 @@ fn each_destination_is_classified_by_the_catalog() {
 }
 
 #[test]
-fn a_destination_that_cannot_be_classified_is_never_guessed() {
+fn rejects_unclassifiable_hosts() {
     for (endpoints, reason) in [
         (
             "{host: customers.internal.test, port: 8443}",
@@ -248,7 +248,7 @@ fn a_destination_that_cannot_be_classified_is_never_guessed() {
 }
 
 #[test]
-fn a_reader_of_what_was_released_may_send_to_its_sink_only() {
+fn release_reader_reaches_only_sink() {
     let serving = CATALOG.replace(
         "    endpoint: https://collector.public.test:443",
         "    endpoint: https://collector.public.test:443\n    releases: https://releases.internal.test",
@@ -316,7 +316,7 @@ fn a_reader_of_what_was_released_may_send_to_its_sink_only() {
 }
 
 #[test]
-fn a_gateway_name_or_an_address_the_catalog_lists_is_classified() {
+fn listed_gateway_hosts() {
     let listed = CATALOG.replace(
         "trusted:",
         "trusted:\n  - http://host.openshell.internal:8080\n  - https://10.0.5.20",
@@ -339,7 +339,7 @@ fn a_gateway_name_or_an_address_the_catalog_lists_is_classified() {
 }
 
 #[test]
-fn a_policy_openshell_would_not_read_is_refused() {
+fn rejects_invalid_policies() {
     let endpoint = |fields: &str| {
         format!("version: 1\nnetwork_policies: {{r: {{endpoints: [{{{fields}}}]}}}}")
     };
@@ -423,7 +423,7 @@ fn openshell_admits(pattern: &str, host: &str) -> bool {
 }
 
 #[test]
-fn any_run_covers_what_openshell_matches() {
+fn wildcards_cover_openshell() {
     let alphabet = ["a", "b", ".", "*"];
     let mut words = vec![String::new()];
     for _ in 0..5 {
@@ -525,7 +525,7 @@ fn written(endpoints: &[(String, Vec<u16>)]) -> Policy {
 }
 
 #[test]
-fn every_connection_a_policy_admits_is_covered_by_an_edge() {
+fn edges_cover_all_connections() {
     let mut random = Random(1);
     let (mut resolved, mut refused) = (0, 0);
     let catalogs = CATALOGS.map(|(old, new)| {

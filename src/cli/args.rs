@@ -336,12 +336,12 @@ mod tests {
     }
 
     #[test]
-    fn the_definition_is_consistent() {
+    fn valid_definition() {
         Cli::command().debug_assert();
     }
 
     #[test]
-    fn a_plan_or_a_policy_is_decided() {
+    fn parses_input() {
         let input = |line: &str| match parse(line).unwrap() {
             Command::Check { input, .. } | Command::Record { input, .. } => input.input(),
             other => panic!("{other:?}"),
@@ -365,7 +365,7 @@ mod tests {
     }
 
     #[test]
-    fn a_ledger_is_found_by_its_file_or_its_directory() {
+    fn ledger_from_file_or_state() {
         let ledger = |line: &str| match parse(line).unwrap() {
             Command::Check { ledger, .. } => ledger.file().map(|file| file.path),
             Command::Status { ledger, .. } => Some(ledger.file().path),
@@ -377,7 +377,7 @@ mod tests {
     }
 
     #[test]
-    fn what_does_not_go_together_is_an_error() {
+    fn rejects_conflicting_options() {
         for (line, reason) in [
             ("frobnicate", "unrecognized subcommand"),
             ("check --sandbox a", "--policy <FILE>"),

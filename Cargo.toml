@@ -75,8 +75,8 @@ uuid = { version = "1.29.3", default-features = false, features = ["v4"] }
 wildmatch = "2"
 
 [[test]]
-name = "it"
-path = "tests/it/main.rs"
+name = "integration"
+path = "tests/main.rs"
 test = false
 required-features = ["openshell"]
 

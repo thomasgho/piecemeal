@@ -1,0 +1,65 @@
+use super::{CATALOG, catalog, kernel};
+use piecemeal::catalog::Catalog;
+use piecemeal::openshell::{Adapter, Mode};
+use serde_json::{Value, json};
+use std::path::Path;
+use std::time::Duration;
+
+pub fn adapter(ledger: &Path) -> Adapter {
+    with_catalog(ledger, catalog(CATALOG))
+}
+
+pub fn with_catalog(ledger: &Path, catalog: Catalog) -> Adapter {
+    let path = ledger.to_path_buf();
+    let adapter = if ledger.exists() {
+        Adapter::open(kernel(), catalog, path)
+    } else {
+        Adapter::start(kernel(), catalog, path, Mode::Enforcing)
+    };
+    adapter.unwrap().with_time_to_carry_out(Duration::ZERO)
+}
+
+pub fn policy(hosts: &[&str]) -> Value {
+    let endpoints: Vec<_> = hosts
+        .iter()
+        .map(|host| json!({"host": host, "port": 443.0}))
+        .collect();
+    json!({"version": 1.0, "networkPolicies": {"r": {"name": "r", "endpoints": endpoints}}})
+}
+
+pub fn create(name: &str, hosts: &[&str]) -> Value {
+    json!({
+        "name": name,
+        "workspaceScope": {"workspace": "default"},
+        "spec": {"policy": policy(hosts)},
+    })
+}
+
+pub fn update(name: &str, fields: Value) -> Value {
+    let mut operation = json!({"sandbox": name, "workspaceScope": {"workspace": "default"}});
+    let fields = fields.as_object().unwrap().clone();
+    operation.as_object_mut().unwrap().extend(fields);
+    operation
+}
+
+pub fn created(name: &str, id: &str) -> Value {
+    json!({"sandbox": {"metadata": {"id": id, "name": name, "workspace": "default"}}})
+}
+
+pub fn deleted(id: &str, outcome: &str) -> Value {
+    json!({"sandboxId": id, "outcome": outcome})
+}
+
+pub fn profile(id: &str, hosts: &[&str]) -> Value {
+    let endpoints: Vec<Value> = hosts
+        .iter()
+        .map(|host| json!({"host": host, "port": 443.0}))
+        .collect();
+    json!({"id": id, "endpoints": endpoints})
+}
+
+pub fn revision(adapter: &Adapter) -> usize {
+    adapter
+        .read_history(|history| history.entries.len())
+        .unwrap()
+}

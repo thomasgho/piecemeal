@@ -69,7 +69,7 @@ fn reason(result: Result<Request>) -> String {
 }
 
 #[test]
-fn what_a_gateway_sent_is_read() {
+fn reads_recorded_requests() {
     let host = |name: &str| (name.to_string(), vec![443], false);
 
     let (method, operation) = recorded("update-add-rule");
@@ -136,7 +136,7 @@ fn objects(value: &Value, at: String, found: &mut Vec<String>) {
 }
 
 #[test]
-fn a_field_that_is_not_known_is_noticed_wherever_it_is() {
+fn rejects_unknown_fields_everywhere() {
     let mut passed = std::collections::BTreeSet::new();
     let mut tried = 0;
     for name in RECORDED {
@@ -181,7 +181,7 @@ fn rules(endpoint: Value) -> Value {
 }
 
 #[test]
-fn a_new_sandbox_is_granted_what_its_policy_reaches() {
+fn reads_new_sandbox() {
     let endpoint = json!({"host": "docs.internal.test", "port": 443.0, "ports": [443.0, 8443.0],
         "allowedIps": ["10.0.0.0/8"], "protocol": "rest", "access": "read-only"});
     let created = read("CreateSandbox", &create(json!({"policy": rules(endpoint)})));
@@ -201,7 +201,7 @@ fn a_new_sandbox_is_granted_what_its_policy_reaches() {
 }
 
 #[test]
-fn an_operation_that_means_more_than_is_read_is_never_passed_over() {
+fn rejects_unsupported_requests() {
     let policy = rules(json!({"host": "a.test", "port": 443.0}));
     let with = |change: fn(&mut Value)| {
         let mut operation = create(json!({"policy": policy.clone()}));
@@ -341,7 +341,7 @@ fn an_operation_that_means_more_than_is_read_is_never_passed_over() {
 }
 
 #[test]
-fn what_could_bring_reach_from_outside_the_policy_is_unresolved() {
+fn rejects_access_outside_policy() {
     let policy = rules(json!({"host": "a.test", "port": 443.0}));
     let created = |change: fn(&mut Value)| {
         let mut operation = create(json!({"policy": policy.clone()}));
@@ -443,7 +443,7 @@ fn reached(host: &str) -> RecordedEndpoint {
 }
 
 #[test]
-fn a_provider_s_type_and_its_profile_are_read_by_workspace_or_platform() {
+fn reads_provider_requests() {
     let team = json!({"workspace": "team"});
     let item = json!({"profile": github(json!({"id": " GitHub "})), "source": "g.yaml"});
     let import = |fields: Value| {

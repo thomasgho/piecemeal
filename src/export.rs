@@ -335,7 +335,7 @@ mod tests {
     }
 
     #[test]
-    fn an_export_holds_the_files_of_one_commit_and_says_which() {
+    fn prepares_and_publishes() {
         let (directory, commit) = repository();
         let scratch = directory.path();
         let (exports, work) = (scratch.join("exports"), scratch.join("work"));
