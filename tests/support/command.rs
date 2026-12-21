@@ -14,6 +14,15 @@ pub fn run(command: &mut Command, input: &str) -> Output {
     child.wait_with_output().unwrap()
 }
 
+/// Written by another process: Linux does not run a program that is open for writing, and a
+/// thread that starts one meanwhile shares what this process has open.
+pub fn write_script(path: &Path, body: &str) {
+    let mut write = Command::new("sh");
+    let command = "{ echo '#!/bin/sh'; cat; } > \"$1\" && chmod 755 \"$1\"";
+    let written = run(write.args(["-c", command, "sh"]).arg(path), body);
+    assert!(written.status.success(), "{written:?}");
+}
+
 pub fn installed() -> PathBuf {
     env!("CARGO_BIN_EXE_piecemeal").into()
 }

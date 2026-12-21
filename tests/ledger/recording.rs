@@ -1,8 +1,9 @@
-use crate::support::command::{installed, on_ledger, refused, report, run, status, with_command};
+use crate::support::command::{
+    installed, on_ledger, refused, report, run, status, with_command, write_script,
+};
 use crate::support::{KERNEL, NEXT_PLAN, PLAN, Scratch};
 use serde_json::{Value, json};
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::process::Command;
 
 #[test]
@@ -131,11 +132,10 @@ fn records_all_or_nothing() {
     let real = fs::canonicalize(KERNEL).unwrap();
     let stop_after = |lines: usize| {
         let script = format!(
-            "#!/bin/sh\nfor _ in $(seq {lines}); do read -r line; echo \"$line\"; done | {}\n",
+            "for _ in $(seq {lines}); do read -r line; echo \"$line\"; done | {}\n",
             real.display()
         );
-        fs::write(&kernel, script).unwrap();
-        fs::set_permissions(&kernel, fs::Permissions::from_mode(0o755)).unwrap();
+        write_script(&kernel, &script);
     };
     // The opening, the four recorded changes and the first of two new ones.
     stop_after(8);

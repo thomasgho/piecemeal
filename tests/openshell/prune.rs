@@ -1,3 +1,4 @@
+use crate::support::command::write_script;
 use crate::support::gateway::{adapter, create, created, revision};
 use crate::support::{CATALOG, DOCS, catalog, kernel, scratch_ledger};
 use piecemeal::decider::Ruling;
@@ -20,7 +21,7 @@ fn openshell_that_turns(
     let asked = scratch.join("asked");
     let _ = fs::remove_file(&asked);
     let asked = asked.display();
-    let mut script = "#!/bin/sh\n[ \"$1 $2\" = '--gateway ours' ] || exit 3\nshift 2\n".to_string();
+    let mut script = "[ \"$1 $2\" = '--gateway ours' ] || exit 3\nshift 2\n".to_string();
     script += "case \"$*\" in\n";
     script += &format!(
         "  'provider profile import'*) if [ -e '{asked}' ]; then echo \"{then}\"; else \
@@ -48,16 +49,7 @@ fn openshell_that_turns(
     }
     script += "  *) echo unexpected >&2; exit 2 ;;\nesac\n";
     let command = scratch.join("openshell");
-    let mut writing = std::process::Command::new("sh")
-        .args(["-c", "cat > \"$1\" && chmod 755 \"$1\"", "sh"])
-        .arg(&command)
-        .stdin(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut input = writing.stdin.take().unwrap();
-    std::io::Write::write_all(&mut input, script.as_bytes()).unwrap();
-    drop(input);
-    assert!(writing.wait().unwrap().success());
+    write_script(&command, &script);
     command
 }
 

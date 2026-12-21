@@ -1,3 +1,4 @@
+use crate::support::command::write_script;
 use crate::support::{KERNEL, Scratch};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -54,16 +55,7 @@ impl Installation {
 
     fn replace_kernel(&self, script: &str) {
         fs::remove_file(self.kernel()).unwrap();
-        let written = Command::new("sh")
-            .args([
-                "-c",
-                "printf '#!/bin/sh\\n%s\\n' \"$1\" > \"$2\" && chmod 755 \"$2\"",
-                "sh",
-            ])
-            .arg(script)
-            .arg(self.kernel())
-            .status();
-        assert!(written.unwrap().success());
+        write_script(&self.kernel(), script);
     }
 
     fn doctor_fails(&self, reason: &str) {
@@ -124,12 +116,13 @@ fn doctor_detects_broken_kernels() {
     let opening = "printf 'piecemeal/1\\nsources secret\\nsinks public mirror\\n'; ";
     let approves_a_leak = format!(
         "{opening}printf 'add secret worker\\napprove worker\\nadd worker public public mirror\\n\
-         approve public mirror\\n'; sleep 9"
+         approve public mirror\\n'; exec sleep 9"
     );
-    let misreads_the_change = format!("{opening}printf 'add worker secret\\napprove\\n'; sleep 9");
+    let misreads_the_change =
+        format!("{opening}printf 'add worker secret\\napprove\\n'; exec sleep 9");
     for (script, reason) in [
         (
-            "echo piecemeal/0; sleep 9",
+            "echo piecemeal/0; exec sleep 9",
             "understood the request differently",
         ),
         ("exit 1", "the kernel stopped"),

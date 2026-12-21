@@ -4,7 +4,7 @@ use crate::catalog::{Catalog, Role, parse_endpoint};
 use crate::error::{Error, Result};
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -31,8 +31,6 @@ const OWN_SESSION_TOOLS: [&str; 6] = [
 #[derive(Debug, Deserialize)]
 struct Agent {
     id: String,
-    workspace: String,
-    model: String,
 }
 
 #[derive(Debug, Deserialize)]
@@ -46,6 +44,8 @@ struct Explained {
 struct Sandbox {
     mode: String,
     backend: String,
+    session_is_sandboxed: bool,
+    effective_host_workspace_root: String,
     tools: Tools,
 }
 
@@ -68,14 +68,42 @@ struct Provider {
     base_url: Option<String>,
 }
 
+/// Every model an agent may use, with aliases resolved.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Models {
+    resolved_default: String,
+    image_model: Option<String>,
+    #[serde(default)]
+    fallbacks: Vec<String>,
+    #[serde(default)]
+    image_fallbacks: Vec<String>,
+    #[serde(default)]
+    allowed: Vec<String>,
+}
+
+impl Models {
+    fn providers(&self) -> BTreeSet<&str> {
+        let lists = [&self.fallbacks, &self.image_fallbacks, &self.allowed];
+        let models = [&self.resolved_default]
+            .into_iter()
+            .chain(&self.image_model);
+        models
+            .chain(lists.into_iter().flatten())
+            .map(|model| model.split('/').next().unwrap_or(model))
+            .collect()
+    }
+}
+
 #[derive(Debug, Default, Deserialize)]
 #[serde(default)]
 struct Plugin {
     policy: Option<String>,
+    mode: Option<String>,
 }
 
 pub struct Installation {
-    agents: Vec<(Agent, Explained)>,
+    agents: Vec<(Agent, Explained, Models)>,
     providers: BTreeMap<String, Provider>,
     plugin: Plugin,
 }
@@ -125,7 +153,9 @@ impl Installation {
         for agent in listed {
             let args = ["sandbox", "explain", "--json", "--agent", &agent.id];
             let explained = ask(openclaw, &args)?.ok_or_else(nothing)?;
-            agents.push((agent, explained));
+            let args = ["models", "status", "--json", "--agent", &agent.id];
+            let models = ask(openclaw, &args)?.ok_or_else(nothing)?;
+            agents.push((agent, explained, models));
         }
         let setting = |path| ["config", "get", path, "--json"];
         Ok(Self {
@@ -139,12 +169,14 @@ impl Installation {
     pub fn warnings(&self, catalog: &Catalog) -> Vec<String> {
         let mut warnings = Vec::new();
         let mut workspaces: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
-        for (agent, explained) in &self.agents {
+        for (agent, explained, models) in &self.agents {
             let about = |text: String| format!("{}: {text}", agent.id);
-            let users = workspaces.entry(&agent.workspace).or_default();
-            users.push(&agent.id);
+            let workspace = &explained.sandbox.effective_host_workspace_root;
+            workspaces.entry(workspace).or_default().push(&agent.id);
             warnings.extend(explained.warnings().into_iter().map(about));
-            warnings.extend(self.model_warning(catalog, &agent.model).map(about));
+            let providers = models.providers().into_iter();
+            let of_provider = |provider| self.provider_warning(catalog, provider);
+            warnings.extend(providers.filter_map(of_provider).map(about));
         }
         for (workspace, agents) in workspaces {
             if agents.len() > 1 {
@@ -155,37 +187,45 @@ impl Installation {
                 ));
             }
         }
+        if self.plugin.mode.as_deref() != Some("remote") {
+            warnings.push(
+                "what a sandbox writes is copied to the workspace on the host and from there to \
+                 the next sandbox, which no gateway is asked about. Set \
+                 plugins.entries.openshell.config.mode to remote"
+                    .to_string(),
+            );
+        }
         if self.plugin.policy.is_none() {
             warnings.push(
-                "the openshell plugin has no policy, so every sandbox it asks for is refused. \
-                 Set plugins.entries.openshell.config.policy"
+                "the openshell plugin names no policy, and a sandbox that is created without one \
+                 is refused. Set plugins.entries.openshell.config.policy"
                     .to_string(),
             );
         }
         warnings
     }
 
-    fn model_warning(&self, catalog: &Catalog, model: &str) -> Option<String> {
-        let provider = model
-            .split_once('/')
-            .map_or(model, |(provider, _)| provider);
+    fn provider_warning(&self, catalog: &Catalog, provider: &str) -> Option<String> {
         let configured = self.providers.get(provider);
-        let url = configured.and_then(|provider| provider.base_url.as_deref());
-        let Some(url) = url else {
+        let Some(url) = configured.and_then(|provider| provider.base_url.as_deref()) else {
             return Some(format!(
-                "what its tools return goes to the model provider {provider}. If that may hold \
+                "what its tools return may go to the model provider {provider}. If that may hold \
                  your secrets, set models.providers.{provider}.baseUrl and list the host as trusted"
             ));
         };
         let origin: Vec<&str> = url.splitn(4, '/').take(3).collect();
-        let trusted = parse_endpoint(&origin.join("/"))
-            .is_ok_and(|(host, port)| catalog.role_of(&host, port) == Some(&Role::Trusted));
-        (!trusted).then(|| {
-            format!(
-                "what its tools return goes to its model at {url}, which the catalog does not \
-                 list as trusted"
-            )
-        })
+        // The rest of the address may hold a password.
+        let place = match parse_endpoint(&origin.join("/")) {
+            Ok((host, port)) if catalog.role_of(&host, port) == Some(&Role::Trusted) => {
+                return None;
+            }
+            Ok((host, port)) => format!("{host}:{port}"),
+            Err(_) => "an address that names no plain host".to_string(),
+        };
+        Some(format!(
+            "what its tools return may go to the model provider {provider} at {place}, which the \
+             catalog does not list as trusted"
+        ))
     }
 }
 
@@ -199,6 +239,12 @@ impl Explained {
                  agents.defaults.sandbox.mode to all",
                 sandbox.mode
             ));
+        } else if !sandbox.session_is_sandboxed {
+            warnings.push(
+                "its main session has no sandbox, though the sandbox mode is all. Its tools run \
+                 on the host"
+                    .to_string(),
+            );
         }
         if sandbox.backend != "openshell" {
             warnings.push(format!(
@@ -213,21 +259,23 @@ impl Explained {
                     .to_string(),
             );
         }
-        if sandbox.tools.allow.is_empty() && !sandbox.tools.deny.iter().any(|tool| tool == "*") {
+        let Tools { allow, deny } = &sandbox.tools;
+        if deny.iter().any(|tool| tool == "*") {
+            return warnings;
+        }
+        if allow.is_empty() {
             warnings.push(
-                "its list of allowed tools is empty, which allows every tool, also those that do \
-                 not run in its sandbox. List what it needs in tools.sandbox.tools.allow"
+                "its list of allowed tools is empty, which allows every tool that is not \
+                 denied, also those that do not run in its sandbox. List what it needs in tools.sandbox.tools.allow"
                     .to_string(),
             );
         }
         let is_known = |tool: &String| {
             SANDBOXED_TOOLS.contains(&tool.as_str()) || OWN_SESSION_TOOLS.contains(&tool.as_str())
         };
-        let outside: Vec<&str> = sandbox
-            .tools
-            .allow
+        let outside: Vec<&str> = allow
             .iter()
-            .filter(|tool| !is_known(tool) && !sandbox.tools.deny.contains(tool))
+            .filter(|tool| !is_known(tool) && !deny.contains(tool))
             .map(String::as_str)
             .collect();
         if !outside.is_empty() {
