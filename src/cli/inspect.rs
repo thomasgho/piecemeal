@@ -16,8 +16,7 @@ pub(super) fn status(ledger: &LedgerFile, json: bool) -> Result<ExitCode> {
 
 pub(super) fn explain(revision: usize, ledger: &LedgerFile, json: bool) -> Result<ExitCode> {
     let history = read_verified(ledger)?.history;
-    let index = revision.checked_sub(1);
-    let Some(entry) = index.and_then(|index| history.entries.get(index)) else {
+    let Some(entry) = history.entry(revision) else {
         let last = history.entries.len();
         let missing = error::invalid(format!("no revision {revision}, the last is {last}"));
         return in_file(&ledger.path, missing);

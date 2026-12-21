@@ -4,7 +4,7 @@ use super::events::{self, Basis, Event, Mode, RecordedEndpoint};
 use crate::catalog::{Catalog, Place, Role};
 use crate::decider::{Decider, ExpectedNode, Grant, Ruling, Transaction};
 use crate::error::{self, Error, Result};
-use crate::kernel::{Decision, Kernel};
+use crate::kernel::Kernel;
 use crate::ledger::{Entry, Verified};
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -20,8 +20,7 @@ pub fn rebase(
     let events: Vec<Event> = history
         .entries
         .iter()
-        .filter_map(|entry| entry.basis.as_ref())
-        .filter_map(Basis::read)
+        .filter_map(Basis::of)
         .map(|basis| basis.event)
         .collect();
     if events
@@ -38,7 +37,7 @@ pub fn rebase(
     let replay = |transaction: &mut Transaction| {
         let mut count = 0;
         for (index, entry) in history.entries.iter().enumerate() {
-            if matches!(entry.decision, Decision::Approve(_)) {
+            if entry.is_approved() {
                 decide_again(transaction, index + 1, entry)?;
                 count += 1;
             }
@@ -72,7 +71,7 @@ fn exposed_places(ledger: &Verified, events: &[Event]) -> Result<Vec<(Place, Str
     let approved = history
         .entries
         .iter()
-        .filter(|entry| matches!(entry.decision, Decision::Approve(_)))
+        .filter(|entry| entry.is_approved())
         .flat_map(|entry| entry.change.edges());
     let reached: BTreeSet<&String> = approved.flatten().collect();
     let mut before = BTreeSet::new();
@@ -109,7 +108,7 @@ fn check_still_exposed(transaction: &mut Transaction, places: &[(Place, String)]
 }
 
 fn decide_again(transaction: &mut Transaction, revision: usize, entry: &Entry) -> Result<()> {
-    let Some(basis) = entry.basis.as_ref().and_then(Basis::read) else {
+    let Some(basis) = Basis::of(entry) else {
         return error::invalid(format!(
             "revision {revision} was not decided from a policy, so it cannot be decided again"
         ));

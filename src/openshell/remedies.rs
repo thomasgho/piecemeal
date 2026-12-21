@@ -1,5 +1,5 @@
 use super::events::Basis;
-use crate::catalog::{Catalog, PUBLIC};
+use crate::catalog::Catalog;
 use crate::decider::{Decider, ExpectedNode, Grant, Ruling};
 use crate::error::Result;
 use crate::graph::Change;
@@ -24,14 +24,13 @@ pub fn remedies(
     history: &History,
     revision: usize,
 ) -> Result<Option<Remedies>> {
-    let index = revision.checked_sub(1);
-    let Some(entry) = index.and_then(|index| history.entries.get(index)) else {
+    let Some(entry) = history.entry(revision) else {
         return Ok(None);
     };
     let (Decision::Reject(route), Change::Add(requested), Some(basis), Some(catalog)) = (
         &entry.decision,
         &entry.change,
-        entry.basis.as_ref().and_then(Basis::read),
+        Basis::of(entry),
         history.catalog(),
     ) else {
         return Ok(None);
@@ -64,9 +63,9 @@ pub fn remedies(
     if found.nothing_needed {
         return Ok(Some(found));
     }
-    let listed = [catalog.sources(), catalog.sinks(), catalog.nodes()].concat();
+    let listed = catalog.names();
     for node in route.iter().filter(|node| *node != subject) {
-        if listed.contains(node) || node == PUBLIC {
+        if listed.contains(node.as_str()) {
             let is_requested = requested.iter().any(|edge| edge.contains(node));
             if is_requested && is_allowed(Some(node), None)? {
                 found.without.push(node.clone());

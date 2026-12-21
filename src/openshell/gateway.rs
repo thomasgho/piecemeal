@@ -2,7 +2,6 @@ use super::events::{Basis, Event, Mode, places};
 use super::providers::Providers;
 use crate::catalog::Place;
 use crate::error::{self, Result};
-use crate::kernel::Decision;
 use crate::ledger::{Entry, History};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -44,13 +43,13 @@ impl GatewayState {
             *self = Self::default();
         }
         for (index, entry) in entries.iter().enumerate() {
-            let Some(basis) = entry.basis.as_ref().and_then(Basis::read) else {
+            let Some(basis) = Basis::of(entry) else {
                 return error::ledger(format!(
                     "revision {} was not recorded by an interceptor this version can follow",
                     from + index + 1
                 ));
             };
-            self.apply_entry(&basis, matches!(entry.decision, Decision::Approve(_)));
+            self.apply_entry(&basis, entry.is_approved());
         }
         self.revision = from + entries.len();
         Ok(())

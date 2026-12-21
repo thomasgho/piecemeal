@@ -5,7 +5,6 @@ use crate::kernel::{Decision, Kernel};
 use crate::ledger::{History, OpenLedger};
 use parking_lot::Mutex;
 use serde_json::Value;
-use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -215,14 +214,16 @@ impl Transaction<'_> {
     pub fn check(&self, grant: &Grant) -> Result<()> {
         let subject = &grant.subject;
         validate_name(subject)?;
-        let listed = self.listed_nodes();
-        if listed.contains(subject) {
+        let listed = self.catalog.names();
+        if listed.contains(subject.as_str()) {
             return error::invalid(format!(
                 "{subject} is a name the catalog gives to something else"
             ));
         }
         let mut named = grant.edges.iter().flatten();
-        if let Some(unlisted) = named.find(|name| *name != subject && !listed.contains(*name)) {
+        if let Some(unlisted) =
+            named.find(|name| *name != subject && !listed.contains(name.as_str()))
+        {
             return error::invalid(format!("{unlisted} is not in the catalog"));
         }
         if grant.typed_by_person {
@@ -245,16 +246,6 @@ impl Transaction<'_> {
             }
             ExpectedNode::New | ExpectedNode::Existing | ExpectedNode::Either => Ok(()),
         }
-    }
-
-    fn listed_nodes(&self) -> BTreeSet<String> {
-        let catalog = self.catalog;
-        let nodes = [
-            catalog.sources(),
-            sinks_with_public(catalog),
-            catalog.nodes(),
-        ];
-        nodes.into_iter().flatten().collect()
     }
 
     pub fn decide(&mut self, grant: &Grant) -> Result<Ruling> {
@@ -292,7 +283,7 @@ impl Transaction<'_> {
     }
 
     pub fn end_grants(&mut self, node: &str, basis: Value) -> Result<Option<usize>> {
-        if self.listed_nodes().contains(node) {
+        if self.catalog.names().contains(node) {
             return error::invalid(format!("{node} is in the catalog and is no sandbox"));
         }
         let edges: Vec<Edge> = self.history().edges_in_force(node).into_iter().collect();

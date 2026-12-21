@@ -253,8 +253,7 @@ impl Interceptor {
     }
 
     fn redact_route(&self, node: &str, route: &[String]) -> Vec<String> {
-        let catalog = self.adapter.catalog();
-        let listed = [catalog.sources(), catalog.nodes(), catalog.sinks()].concat();
+        let listed = self.adapter.catalog().names();
         let workspace = node
             .split_once('/')
             .map_or(node, |(workspace, _)| workspace);
@@ -262,9 +261,7 @@ impl Interceptor {
         route
             .iter()
             .map(|node| {
-                let may_be_named =
-                    listed.contains(node) || node == PUBLIC || node.starts_with(&prefix);
-                if may_be_named {
+                if listed.contains(node.as_str()) || node.starts_with(&prefix) {
                     node.clone()
                 } else {
                     "a sandbox of another workspace".to_string()

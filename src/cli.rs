@@ -76,7 +76,7 @@ pub fn run() -> Result<ExitCode> {
             let options = serve::Options {
                 create,
                 mode: mode(enforce),
-                expected_head: expected_head.as_deref(),
+                expected_head,
                 trace: trace.as_deref(),
             };
             serve::serve(&served, &options)

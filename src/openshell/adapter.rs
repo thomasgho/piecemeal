@@ -1,4 +1,4 @@
-use super::events::{Basis, Event, Mode, RecordedEndpoint};
+use super::events::{Basis, Event, Mode, RecordedEndpoint, policy_of};
 use super::gateway::{GatewayState, NameUse};
 use super::requests::{self, Request};
 use super::responses::{self, Report};
@@ -397,13 +397,7 @@ fn with_provider_endpoints(
 ) -> Result<Policy> {
     let mut whole = policy.clone();
     for provider in &policy.providers {
-        let endpoints = state.providers.endpoints_of(provider)?;
-        let added = Policy::from_endpoints(
-            endpoints
-                .iter()
-                .map(RecordedEndpoint::to_endpoint)
-                .collect(),
-        );
+        let added = policy_of(&state.providers.endpoints_of(provider)?);
         edges(catalog, node, &added).map_err(|reason| {
             error::Error::unresolved(format!(
                 "its provider {provider} may add what its profile was once allowed: {reason}"

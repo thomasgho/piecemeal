@@ -1,5 +1,6 @@
 use super::policy::{Endpoint, Policy};
 use crate::catalog::{Place, normalize_host};
+use crate::ledger::Entry;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::fmt;
@@ -34,14 +35,13 @@ pub struct RecordedEndpoint {
     pub ports: Vec<u16>,
 }
 
-impl RecordedEndpoint {
-    pub(super) fn to_endpoint(&self) -> Endpoint {
-        Endpoint {
-            host: self.host.clone(),
-            ports: self.ports.clone(),
-            sets_allowed_ips: false,
-        }
-    }
+pub(super) fn policy_of(endpoints: &[RecordedEndpoint]) -> Policy {
+    let endpoints = endpoints.iter().cloned().map(|endpoint| Endpoint {
+        host: endpoint.host,
+        ports: endpoint.ports,
+        sets_allowed_ips: false,
+    });
+    Policy::from_endpoints(endpoints.collect())
 }
 
 pub fn places(endpoints: &[RecordedEndpoint]) -> impl Iterator<Item = Place> {
@@ -117,6 +117,10 @@ impl Basis {
         Self::deserialize(value).ok()
     }
 
+    pub(super) fn of(entry: &Entry) -> Option<Self> {
+        entry.basis.as_ref().and_then(Self::read)
+    }
+
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).expect("a basis is plain data")
     }
@@ -136,12 +140,7 @@ impl Basis {
     }
 
     pub fn policy(&self) -> Policy {
-        Policy::from_endpoints(
-            self.endpoints()
-                .iter()
-                .map(RecordedEndpoint::to_endpoint)
-                .collect(),
-        )
+        policy_of(self.endpoints())
     }
 
     pub fn for_policy(policy: &Policy, node: &str, sandbox_name: &str, creating: bool) -> Self {

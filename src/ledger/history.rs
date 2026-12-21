@@ -12,6 +12,12 @@ pub struct Entry {
     pub basis: Option<serde_json::Value>,
 }
 
+impl Entry {
+    pub fn is_approved(&self) -> bool {
+        matches!(self.decision, Decision::Approve(_))
+    }
+}
+
 #[derive(Debug)]
 pub struct History {
     pub sources: Vec<String>,
@@ -72,7 +78,7 @@ impl History {
 
     pub(super) fn push(&mut self, entry: Entry) -> Result<()> {
         self.head = Self::next_head(&self.head, &entry)?;
-        if matches!(entry.decision, Decision::Approve(_)) {
+        if entry.is_approved() {
             self.apply(&entry.change);
         }
         self.entries.push(entry);
@@ -80,8 +86,7 @@ impl History {
     }
 
     fn apply(&mut self, change: &Change) {
-        let (Change::Add(edges) | Change::Remove(edges)) = change;
-        for edge in edges {
+        for edge in change.edges() {
             for node in edge {
                 let in_force = self.edges_by_node.entry(node.clone()).or_default();
                 match change {
@@ -90,6 +95,11 @@ impl History {
                 };
             }
         }
+    }
+
+    /// Revisions count from 1.
+    pub fn entry(&self, revision: usize) -> Option<&Entry> {
+        self.entries.get(revision.checked_sub(1)?)
     }
 
     pub fn catalog(&self) -> Option<&str> {
@@ -121,7 +131,7 @@ impl History {
     }
 
     pub fn route_with_revisions(&self, revision: usize) -> Option<Vec<(Edge, usize)>> {
-        let entry = self.entries.get(revision.checked_sub(1)?)?;
+        let entry = self.entry(revision)?;
         let (Decision::Reject(route), Change::Add(requested)) = (&entry.decision, &entry.change)
         else {
             return None;
@@ -159,10 +169,8 @@ impl History {
     }
 
     pub fn names_approved(&self, node: &str) -> bool {
-        self.entries.iter().any(|entry| {
-            matches!(entry.decision, Decision::Approve(_))
-                && entry.change.names().any(|name| name == node)
-        })
+        let mut approved = self.entries.iter().filter(|entry| entry.is_approved());
+        approved.any(|entry| entry.change.names().any(|name| name == node))
     }
 
     pub(crate) fn check_similar_names<'a>(
@@ -172,10 +180,7 @@ impl History {
         let recorded: BTreeSet<&str> = self
             .entries
             .iter()
-            .flat_map(|entry| {
-                let (Change::Add(edges) | Change::Remove(edges)) = &entry.change;
-                edges.iter().flatten()
-            })
+            .flat_map(|entry| entry.change.names())
             .chain(&self.sources)
             .chain(&self.sinks)
             .map(String::as_str)

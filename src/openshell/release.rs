@@ -1,7 +1,6 @@
 use super::adapter::{Adapter, record};
 use super::events::{Basis, Event};
 use crate::error::{self, Error, Result};
-use crate::kernel::Decision;
 use crate::ledger::History;
 
 pub struct Release {
@@ -54,7 +53,7 @@ fn was_released(history: &History, release_point: &str, release: &Release) -> bo
     let mut bases = history
         .entries
         .iter()
-        .filter(|entry| matches!(entry.decision, Decision::Approve(_)))
+        .filter(|entry| entry.is_approved())
         .filter_map(|entry| entry.basis.as_ref())
         .filter(|basis| {
             basis

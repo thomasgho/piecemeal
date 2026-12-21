@@ -319,7 +319,13 @@ impl Catalog {
         self.entries_for_host(host).next().is_some()
     }
 
-    fn names(&self, kind: fn(&Role) -> bool) -> Vec<String> {
+    /// Every name the catalog gives, and no sandbox may have.
+    pub fn names(&self) -> BTreeSet<&str> {
+        let listed = self.places.values().filter_map(Role::node);
+        listed.chain([PUBLIC]).collect()
+    }
+
+    fn nodes(&self, kind: fn(&Role) -> bool) -> Vec<String> {
         let names: BTreeSet<&str> = self
             .places
             .values()
@@ -330,11 +336,7 @@ impl Catalog {
     }
 
     pub fn sources(&self) -> Vec<String> {
-        self.names(|role| matches!(role, Role::Source { .. }))
-    }
-
-    pub fn stores(&self) -> Vec<String> {
-        self.names(|role| matches!(role, Role::Store { .. }))
+        self.nodes(|role| matches!(role, Role::Source { .. }))
     }
 
     pub fn release_points(&self) -> Vec<ReleasePoint> {
@@ -348,16 +350,6 @@ impl Catalog {
         released.collect()
     }
 
-    pub fn nodes(&self) -> Vec<String> {
-        let mut nodes = self.stores();
-        nodes.extend(
-            self.release_points()
-                .into_iter()
-                .map(|released| released.node),
-        );
-        nodes
-    }
-
     pub fn address_of(&self, node: &str) -> Option<String> {
         let ((host, port), _) = self
             .places
@@ -367,7 +359,7 @@ impl Catalog {
     }
 
     pub fn sinks(&self) -> Vec<String> {
-        self.names(|role| matches!(role, Role::Sink { .. }))
+        self.nodes(|role| matches!(role, Role::Sink { .. }))
     }
 }
 
@@ -434,7 +426,8 @@ mod tests {
     fn reads_release_points() {
         let plain = Catalog::read(RELEASE.as_bytes()).unwrap();
         assert!(plain.release_points().is_empty());
-        assert_eq!(plain.nodes(), ["docs"]);
+        let names = ["customer-data", "docs", "public", "release-collector"];
+        assert!(plain.names().into_iter().eq(names));
 
         let endpoint = "    endpoint: https://collector.public.test:443";
         let serving = format!("{endpoint}\n    releases: http://releases.internal.test:8080");
@@ -453,7 +446,8 @@ mod tests {
             sink: "release-collector".into(),
         };
         assert_eq!(catalog.release_points(), [served]);
-        assert_eq!(catalog.nodes(), ["docs", "release-collector.releases"]);
+        let added = &catalog.names() - &plain.names();
+        assert!(added.into_iter().eq(["release-collector.releases"]));
         assert_eq!(catalog.sinks(), ["release-collector"]);
         assert_ne!(catalog.text(), plain.text());
 

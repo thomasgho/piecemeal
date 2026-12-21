@@ -3,6 +3,7 @@ use super::state::StateDirectory;
 use super::{in_file, print, read_catalog};
 use piecemeal::Kernel;
 use piecemeal::error::{self, Error, Result};
+use piecemeal::ledger::LedgerFile;
 use piecemeal::openshell::{self, Adapter, Mode};
 use std::fs::{self, File, OpenOptions};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -12,7 +13,7 @@ use std::process::ExitCode;
 pub(super) struct Options<'a> {
     pub(super) create: bool,
     pub(super) mode: Mode,
-    pub(super) expected_head: Option<&'a str>,
+    pub(super) expected_head: Option<String>,
     pub(super) trace: Option<&'a Path>,
 }
 
@@ -27,27 +28,21 @@ pub(super) fn serve(served: &ServedArgs, options: &Options) -> Result<ExitCode> 
         StateDirectory::open(&served.state)?
     };
     let _lock = state.lock_for_serving()?;
-    let (ledger, socket) = (state.ledger(), state.socket());
+    let socket = state.socket();
+    let ledger = LedgerFile {
+        path: state.ledger(),
+        expected_head: options.expected_head.clone(),
+    };
     let adapter = if options.create {
-        Adapter::start(kernel, catalog, ledger.clone(), options.mode)
+        Adapter::start(kernel, catalog, ledger.path.clone(), options.mode)
     } else {
-        Adapter::open(kernel, catalog, ledger.clone())
+        Adapter::open(kernel, catalog, ledger.path.clone())
     };
     let adapter = in_file(state.path(), adapter)?;
     in_file(state.path(), check_mode(adapter.mode(), options.mode))?;
+    let checked = adapter.read_history(|history| ledger.check_head(history));
+    in_file(&ledger.path, checked.flatten())?;
     let started = adapter.snapshot()?;
-    if options
-        .expected_head
-        .is_some_and(|head| head != started.head)
-    {
-        return in_file(
-            &ledger,
-            error::ledger(format!(
-                "the ledger has head {}, not the expected one",
-                started.head
-            )),
-        );
-    }
     let banner = format!(
         "Piecemeal interceptor · {} · fleet {}\n\
          Catalog  {}\n\
@@ -57,7 +52,7 @@ pub(super) fn serve(served: &ServedArgs, options: &Options) -> Result<ExitCode> 
         options.mode.name(),
         adapter.catalog().fleet(),
         served.catalog.display(),
-        ledger.display(),
+        ledger.path.display(),
         started.revision,
         started.head,
         socket.display(),
