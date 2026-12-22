@@ -5,7 +5,9 @@ pub enum Coverage {
     Unaffected(&'static str),
 }
 
+use crate::openshell::Mode;
 use Coverage::{Decided, Unaffected, Unresolved};
+use std::path::Path;
 
 const NARROWS: Coverage = Unaffected("takes reach away or ends a lifetime");
 const RESUMES: Coverage = Unaffected("resumes a sandbox with the grants it had");
@@ -104,13 +106,54 @@ pub fn never_approved(service: &str, method: &str) -> Option<&'static str> {
     }
 }
 
+const MAX_PATCHES: usize = 256;
+
+pub fn registration(socket: &Path, mode: Mode) -> String {
+    let service = |name: &str, failure_policy: &str| {
+        format!(
+            "[[openshell.gateway.interceptors]]\n\
+             name = \"{name}\"\n\
+             grpc_endpoint = \"unix://{}\"\n\
+             failure_policy = \"{failure_policy}\"\n\
+             binding_policy = \"allowlist\"\n\
+             max_patches = {MAX_PATCHES}\n\
+             timeout = \"2s\"\n",
+            socket.display()
+        )
+    };
+    let binding = |operation: &str, phases: &str| {
+        format!(
+            "\n[[openshell.gateway.interceptors.bindings]]\n\
+             rpc = \"{operation}\"\n\
+             phases = [{phases}]\n"
+        )
+    };
+    let asked: String = asked_about()
+        .map(|operation| {
+            if operation == IMPORT_PROFILES {
+                binding(operation, "\"modify_operation\", \"validate\"")
+            } else {
+                binding(operation, "\"validate\"")
+            }
+        })
+        .collect();
+    let reported: String = REPORTED
+        .map(|operation| binding(operation, "\"post_commit\""))
+        .concat();
+    let asking = service("piecemeal", mode.failure_policy());
+    let observing = service("piecemeal-observer", "fail_open");
+    format!("{asking}{asked}\n{observing}{reported}")
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{Coverage, OPERATIONS, asked_about};
+    use super::{Coverage, OPERATIONS, asked_about, registration};
+    use crate::openshell::Mode;
     use std::collections::BTreeSet;
+    use std::path::Path;
 
     const INTERCEPTABLE: &str =
-        include_str!("../../../../third_party/openshell/v0.1.12/interceptable.txt");
+        include_str!("../../../../../third_party/openshell/v0.1.12/interceptable.txt");
 
     #[test]
     fn covers_all_operations() {
@@ -127,5 +170,12 @@ mod tests {
             6
         );
         assert_eq!(asked_about().count(), 10);
+    }
+
+    #[test]
+    fn matches_example() {
+        let example = include_str!("../../../tests/fixtures/openshell/gateway.toml");
+        let socket = Path::new("/var/lib/piecemeal/interceptor.sock");
+        assert_eq!(registration(socket, Mode::Enforcing), example);
     }
 }

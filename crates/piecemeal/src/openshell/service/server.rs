@@ -1,4 +1,3 @@
-use super::adapter::{Adapter, Snapshot};
 use super::interceptor::Interceptor;
 use super::proto::gateway_interceptor_server::{GatewayInterceptor, GatewayInterceptorServer};
 use super::proto::{
@@ -6,6 +5,7 @@ use super::proto::{
     ProviderProfileSnapshot, ProviderProfileSnapshotRequest,
 };
 use crate::error::{Error, ErrorKind};
+use crate::openshell::{Adapter, Snapshot};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::PermissionsExt;

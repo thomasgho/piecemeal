@@ -1,13 +1,14 @@
+use super::operations;
 use super::proto::interceptor_evaluation::Phase;
 use super::proto::{
     DescribeRequest, GatewayInterceptorPhase, InterceptorBinding, InterceptorEvaluation,
     InterceptorManifest, InterceptorResult, InterceptorSelector, JsonPatch, PeerMetadata,
     ProtocolVersion, from_json, to_json,
 };
-use super::{Adapter, Caller, Mode, Snapshot, operations, requests};
 use crate::catalog::PUBLIC;
 use crate::decider::{Ruling, UNSAFE_FLOW};
 use crate::error;
+use crate::openshell::{Adapter, Caller, Mode, Snapshot, requests};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::BTreeMap;
