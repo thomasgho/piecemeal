@@ -6,5 +6,4 @@
 *.ilean
 .env
 .env.*
-*.pm
 *.sqlite*
