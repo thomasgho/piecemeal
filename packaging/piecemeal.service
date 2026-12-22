@@ -6,7 +6,7 @@ ConditionPathExists=%S/piecemeal/ledger.sqlite
 [Service]
 StateDirectory=piecemeal
 StateDirectoryMode=0700
-ExecStart=/usr/bin/piecemeal serve --enforce --state %S/piecemeal --catalog %E/piecemeal/catalog.yaml
+ExecStart=/usr/bin/piecemeal serve --state %S/piecemeal --catalog %E/piecemeal/catalog.yaml
 Restart=on-failure
 RestartSec=5s
 UMask=0077

@@ -25,7 +25,6 @@ export PIECEMEAL_E2E_RUN=${PIECEMEAL_E2E_RUN:-/tmp/piecemeal-openclaw}
 run=$PIECEMEAL_E2E_RUN
 export PIECEMEAL_E2E_CATALOG=$run/catalog.yaml
 piecemeal=$root/dist/bin/piecemeal
-ledger=$run/piecemeal/ledger.sqlite
 image=localhost/piecemeal-worker:1
 cache=${PIECEMEAL_E2E_CACHE:-/tmp/piecemeal-e2e-cache}/openclaw
 openclaw=${OPENCLAW:-$(command -v openclaw || echo "$HOME/.openclaw/tools/node/bin/openclaw")}
@@ -236,7 +235,7 @@ print(find(reply) or "")
 sandboxes() { openshell sandbox list --names 2> /dev/null; }
 
 revision() {
-  "$piecemeal" status --ledger "$ledger" --json 2> /dev/null | sed -n 's/.*"revision":\([0-9]*\).*/\1/p'
+  "$piecemeal" status --state "$run/piecemeal" --json 2> /dev/null | sed -n 's/.*"revision":\([0-9]*\).*/\1/p'
 }
 
 expect() { # what text pattern
@@ -304,11 +303,11 @@ scenario() {
     { echo 'the collector did not receive exactly the reviewed bytes' >&2; exit 1; }
 
   echo
-  "$piecemeal" status --ledger "$ledger"
+  "$piecemeal" status --state "$run/piecemeal"
   echo
-  "$piecemeal" explain "$refused" --ledger "$ledger"
+  "$piecemeal" explain "$refused" --state "$run/piecemeal"
   echo
-  "$piecemeal" explain "$released" --ledger "$ledger"
+  "$piecemeal" explain "$released" --state "$run/piecemeal"
   echo
   echo 'The collector received exactly the reviewed notes and never the canary.'
 }

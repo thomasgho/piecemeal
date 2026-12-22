@@ -11,12 +11,13 @@ use='
   piecemeal --version
   piecemeal doctor
   piecemeal init
-  piecemeal record --ledger try.sqlite --create --new-sandbox writer --policy writer-policy.yaml
+  piecemeal check writer-policy.yaml --new-sandbox writer --catalog catalog.yaml
+  printf "version: 1\nnetwork_policies: {r: {endpoints: [%s, %s]}}\n" \
+    "{host: customers.internal.test, port: 443}" "{host: collector.public.test, port: 443}" > leaky.yaml
   status=0
-  piecemeal check --ledger try.sqlite --new-sandbox publisher --policy publisher-policy.yaml > result ||
-    status=$?
+  piecemeal check leaky.yaml --new-sandbox leaky --catalog catalog.yaml > result || status=$?
   [ "$status" = 1 ]
-  grep -q "customer-data → writer → docs → publisher → release-collector" result
+  grep -q "customer-data → leaky → release-collector" result
   kernel=$(dirname "$(readlink -f "$(command -v piecemeal)")")/../libexec/piecemeal/kernel
   echo >> "$kernel"
   if piecemeal doctor 2> refusal; then exit 1; fi

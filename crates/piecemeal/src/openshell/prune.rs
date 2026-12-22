@@ -4,19 +4,28 @@ use crate::error::{self, Error, Result};
 use serde::Deserialize;
 use std::collections::BTreeSet;
 use std::io::{self, Write};
-use std::path::Path;
+use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::thread;
 use std::time::Duration;
 
-pub struct OpenshellCommand<'a> {
-    pub path: &'a Path,
-    pub gateway: &'a str,
+pub struct OpenshellCommand {
+    pub path: PathBuf,
+    pub gateway: String,
 }
 
-impl OpenshellCommand<'_> {
+impl OpenshellCommand {
+    pub fn new(gateway: String) -> Self {
+        Self {
+            path: "openshell".into(),
+            gateway,
+        }
+    }
+
     fn run(&self, args: &[&str]) -> Result<Output> {
-        let mut command = Command::new(self.path);
-        command.args(["--gateway", self.gateway]).args(args);
+        let mut command = Command::new(&self.path);
+        command.args(["--gateway", &self.gateway]).args(args);
         command
             .stdin(Stdio::null())
             .output()
@@ -178,4 +187,68 @@ pub fn prune(
         }
     }
     Ok(report)
+}
+
+const FIRST_SWEEP: Duration = Duration::from_secs(5);
+const SETTLED: Duration = Duration::from_secs(2);
+const LONGEST_WAIT: Duration = Duration::from_secs(300);
+
+/// Prunes once at the start, and after each deletion the gateway only accepted, until that
+/// sandbox is gone from the gateway.
+pub fn keep_pruning(adapter: &Adapter, openshell: &OpenshellCommand, accepted: &Receiver<String>) {
+    let mut pending = BTreeSet::new();
+    let mut swept = false;
+    let mut wait = FIRST_SWEEP;
+    loop {
+        let next = if swept && pending.is_empty() {
+            accepted.recv().map_err(|_| RecvTimeoutError::Disconnected)
+        } else {
+            accepted.recv_timeout(wait)
+        };
+        match next {
+            Ok(id) => {
+                pending.insert(id);
+                wait = SETTLED;
+                continue;
+            }
+            Err(RecvTimeoutError::Disconnected) => return,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+        wait = (wait * 2).min(LONGEST_WAIT);
+        match prune(adapter, openshell, thread::sleep).and_then(|report| {
+            log(&report);
+            adapter.snapshot()
+        }) {
+            Ok(ledger) => {
+                swept = true;
+                pending.retain(|id| ledger.sandboxes.contains_key(id));
+            }
+            Err(error) => eprintln!("piecemeal: no sandbox was taken to be gone: {error}"),
+        }
+    }
+}
+
+fn log(report: &PruneReport) {
+    for DeletedSandbox {
+        id,
+        name,
+        grants_ended_at,
+    } in &report.deleted
+    {
+        match grants_ended_at {
+            Some(revision) => eprintln!(
+                "piecemeal: {name} ({id}) is gone · its grants ended at revision {revision}"
+            ),
+            None => eprintln!(
+                "piecemeal: {name} ({id}) is gone · no grants were ended: it had none left, or \
+                 another sandbox may have its name"
+            ),
+        }
+    }
+    for (name, revision) in &report.freed_names {
+        eprintln!(
+            "piecemeal: no sandbox is named {name} · the grants under the name ended at revision \
+             {revision}"
+        );
+    }
 }

@@ -82,7 +82,7 @@ fn releases_a_file() {
     assert_eq!(fs::read_to_string(&served).unwrap(), "release notes\n");
     let mode = fs::metadata(&served).unwrap().permissions().mode();
     assert_eq!(mode & 0o777, 0o444);
-    let explained = said(&on_ledger(&["explain", "2"], &ledger, ""));
+    let explained = said(&on_ledger(&["explain", "2"], &ledger));
     let release = format!("the release of notes.md (SHA-256 {digest})");
     assert!(explained.contains(&release), "{explained}");
     assert!(explained.contains("public notes"), "{explained}");

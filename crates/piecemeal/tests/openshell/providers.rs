@@ -81,11 +81,6 @@ fn providers_add_endpoints() {
         Ruling::Rejected { route: found, .. } => assert_eq!(found, route),
         other => panic!("{other:?}"),
     }
-    let history = verified(&ledger).history;
-    let found = openshell::remedies(&kernel(), &ledger, &history, revision(&adapter)).unwrap();
-    let with_provider = strings(&["customers.internal.test:443", "the provider default/mine"]);
-    let sending = strings(&["collector.public.test:443"]);
-    assert_eq!(found.unwrap().without, [with_provider, sending]);
     approved(import("records", &[CUSTOMERS, DOCS]));
     match create("agent", &[], "mine") {
         Ruling::Approved { newly_exposed, .. } => {

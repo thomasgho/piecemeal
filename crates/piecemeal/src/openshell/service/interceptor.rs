@@ -8,12 +8,13 @@ use super::proto::{
 use crate::catalog::PUBLIC;
 use crate::decider::{Ruling, UNSAFE_FLOW};
 use crate::error;
-use crate::openshell::{Adapter, Caller, Mode, Snapshot, requests};
+use crate::openshell::{Adapter, Caller, Mode, Snapshot, requests, responses};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::Write;
+use std::sync::mpsc::Sender;
 
 const OPENSHELL_SERVICE: &str = "openshell.v1.OpenShell";
 const CONTRACT: &str = "openshell.gateway-interceptor.contract";
@@ -52,14 +53,20 @@ impl Outcome {
 pub struct Interceptor {
     adapter: Adapter,
     trace: Option<Mutex<File>>,
+    accepted_deletions: Sender<String>,
 }
 
 impl Interceptor {
-    pub fn new(adapter: Adapter, trace: Option<File>) -> Self {
+    pub fn new(adapter: Adapter, trace: Option<File>, accepted_deletions: Sender<String>) -> Self {
         Self {
             adapter,
             trace: trace.map(Mutex::new),
+            accepted_deletions,
         }
+    }
+
+    pub fn adapter(&self) -> &Adapter {
+        &self.adapter
     }
 
     pub fn snapshot(&self) -> error::Result<Snapshot> {
@@ -185,6 +192,10 @@ impl Interceptor {
             Some(Phase::Validate(_)) => self.decide(service, method, body, &evaluation.principal),
             Some(Phase::ModifyOperation(_)) if is_import => Ok(self.annotate_import(body)),
             Some(Phase::PostCommit(_)) if service == OPENSHELL_SERVICE => {
+                if let Some(id) = responses::accepted_deletion(method, body) {
+                    // Nobody may be listening: the gateway was not named.
+                    let _ = self.accepted_deletions.send(id);
+                }
                 let revision = self.adapter.observe(method, body)?;
                 Ok(self.allow(Outcome::Observed, revision))
             }
@@ -219,8 +230,8 @@ impl Interceptor {
             Ruling::Rejected { revision, route } => {
                 let explanation = match caller {
                     Caller::Person => format!(
-                        "{}. Asking again changes nothing. An operator can see what would, with \
-                         piecemeal explain {revision} --state DIR",
+                        "{}. Asking again changes nothing. An operator can see where each step \
+                         came from, with piecemeal explain {revision}",
                         self.explain_route(method, operation, &route)
                     ),
                     // A sandbox learns nothing about the rest of the fleet.
@@ -421,7 +432,8 @@ mod tests {
         for text in [
             format!("{UNSAFE_FLOW}: {REFUSED}"),
             format!("{UNSAFE_FLOW}: this would let"),
-            "Asking again changes nothing. An operator can see what would, with piecemeal explain"
+            "Asking again changes nothing. An operator can see where each step came from, with \
+             piecemeal explain"
                 .into(),
             format!("## {UNRESOLVED}: {UNCLASSIFIED}"),
         ] {

@@ -1,5 +1,6 @@
-use crate::support::command::{on_ledger, report, status};
+use crate::support::command::status;
 use crate::support::gateway::{adapter, create};
+use crate::support::plans::{record, rejects, start};
 use crate::support::{
     CATALOG, COLLECTOR, CUSTOMERS, DOCS, NEXT_PLAN, PLAN, Scratch, catalog, kernel, scratch_ledger,
     verified,
@@ -17,19 +18,19 @@ use std::thread;
 fn concurrent_create() {
     let scratch = Scratch::new("starting");
     for round in 0..25 {
-        let ledger = scratch.file(&format!("{round}.sqlite"));
+        let ledger = scratch.ledger_in(&round.to_string());
         let starting: Vec<_> = (0..2)
             .map(|_| {
                 let ledger = ledger.clone();
-                std::thread::spawn(move || on_ledger(&["record", "-", "--create"], &ledger, PLAN))
+                std::thread::spawn(move || start(&ledger, PLAN).map(|decided| rejects(&decided)))
             })
             .collect();
-        let mut codes: Vec<_> = starting
+        let mut started: Vec<_> = starting
             .into_iter()
-            .map(|process| process.join().unwrap().status.code())
+            .map(|thread| thread.join().unwrap().ok())
             .collect();
-        codes.sort();
-        assert_eq!(codes, [Some(1), Some(2)], "round {round}");
+        started.sort();
+        assert_eq!(started, [None, Some(true)], "round {round}");
         assert_eq!(status(&ledger)["revision"], 4, "round {round}");
     }
 }
@@ -38,23 +39,19 @@ fn concurrent_create() {
 fn concurrent_writers() {
     let scratch = Scratch::new("concurrent");
     let ledger = scratch.ledger();
-    on_ledger(&["record", "-", "--create"], &ledger, PLAN);
+    start(&ledger, PLAN).unwrap();
     let writers: Vec<_> = (0..6)
         .map(|writer| {
             let ledger = ledger.clone();
             std::thread::spawn(move || {
                 let plan = NEXT_PLAN.replace("fresh-publisher", &format!("publisher-{writer}"));
-                on_ledger(&["record", "-", "--json"], &ledger, &plan)
+                record(&ledger, &plan).unwrap().baseline
             })
         })
         .collect();
     let mut baselines: Vec<_> = writers
         .into_iter()
-        .map(|writer| {
-            report(&writer.join().unwrap())["baseline"]
-                .as_u64()
-                .unwrap()
-        })
+        .map(|writer| writer.join().unwrap())
         .collect();
     baselines.sort();
     assert_eq!(baselines, [4, 6, 8, 10, 12, 14]);

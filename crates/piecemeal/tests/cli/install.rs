@@ -86,26 +86,23 @@ fn init_never_overwrites() {
     ] {
         assert!(exists(&work, name), "{name}");
     }
-    let ledger = ["--ledger", "try.sqlite"];
-    let writer = [
-        "--create",
-        "--new-sandbox",
-        "writer",
-        "--policy",
-        "writer-policy.yaml",
-    ];
-    let recorded = installed.run(&[&["record"], &ledger[..], &writer].concat());
-    assert!(recorded.status.success());
-    let publisher = [
-        "--new-sandbox",
-        "publisher",
-        "--policy",
-        "publisher-policy.yaml",
-    ];
-    let checked = installed.run(&[&["check"], &ledger[..], &publisher].concat());
-    assert_eq!(checked.status.code(), Some(1));
-    let route = "customer-data → writer → docs → publisher → release-collector";
-    assert!(String::from_utf8(checked.stdout).unwrap().contains(route));
+    for (policy, sandbox) in [
+        ("writer-policy.yaml", "writer"),
+        ("publisher-policy.yaml", "publisher"),
+    ] {
+        let args = [
+            "check",
+            policy,
+            "--new-sandbox",
+            sandbox,
+            "--catalog",
+            "catalog.yaml",
+        ];
+        let checked = installed.run(&[&args[..], &["--state", "none"]].concat());
+        let told = String::from_utf8(checked.stdout).unwrap();
+        assert!(checked.status.success(), "{told}");
+        assert!(told.contains("APPROVE"), "{told}");
+    }
 
     fs::remove_file(work.join("writer-policy.yaml")).unwrap();
     assert!(!installed.run(&["init"]).status.success());
@@ -163,29 +160,32 @@ fn defaults_to_the_service_directories() {
         let output = command.output().unwrap();
         [output.stdout, output.stderr].concat()
     };
-    let socket = |state: Option<&str>| {
-        let said = run(&["gateway-config"], state, Some(&home));
-        let said = String::from_utf8(said).unwrap();
-        let path = said.split('"').find(|part| part.ends_with(".sock"));
-        PathBuf::from(path.unwrap().trim_start_matches("unix://"))
+    let said = |args: &[&str], state: Option<&str>| {
+        String::from_utf8(run(args, state, Some(&home))).unwrap()
     };
-    let in_home = home.join(".local/state/piecemeal/interceptor.sock");
-    assert_eq!(socket(None), in_home);
-    assert_eq!(socket(Some("relative")), in_home);
+    let ledger = |state: Option<&str>| {
+        let told = said(&["status"], state);
+        let path = told
+            .split(": ")
+            .find(|part| part.ends_with("ledger.sqlite"));
+        PathBuf::from(path.unwrap_or_else(|| panic!("{told}")))
+    };
+    let in_home = home.join(".local/state/piecemeal/ledger.sqlite");
+    assert_eq!(ledger(None), in_home);
+    assert_eq!(ledger(Some("relative")), in_home);
     let elsewhere = installed.scratch.file("state");
-    let set = socket(Some(elsewhere.to_str().unwrap()));
-    assert_eq!(set, elsewhere.join("piecemeal/interceptor.sock"));
+    let set = ledger(Some(elsewhere.to_str().unwrap()));
+    assert_eq!(set, elsewhere.join("piecemeal/ledger.sqlite"));
 
-    let said = |args: &[&str], home| String::from_utf8(run(args, None, home)).unwrap();
-    let ledger = home.join(".local/state/piecemeal/ledger.sqlite");
-    let status = said(&["status"], Some(&home));
-    assert!(
-        status.contains(&format!("{}: there is no ledger", ledger.display())),
-        "{status}"
-    );
     let catalog = home.join(".config/piecemeal/catalog.yaml");
-    let check = said(&["openclaw-check"], Some(&home));
-    assert!(check.contains(&catalog.display().to_string()), "{check}");
+    for args in [
+        &["check", "writer-policy.yaml", "--new-sandbox", "writer"][..],
+        &["serve", "--create"],
+    ] {
+        let told = said(args, None);
+        assert!(told.contains(&catalog.display().to_string()), "{told}");
+    }
+    let said = |args: &[&str], home| String::from_utf8(run(args, None, home)).unwrap();
     let unset = said(&["status"], None);
     assert!(
         unset.contains("neither XDG_STATE_HOME nor HOME is set"),

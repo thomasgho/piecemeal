@@ -77,8 +77,8 @@ fn ends_grants_of_missing_sandboxes() {
     let waited = Cell::new(None);
     let prune = |command: &Path| {
         let openshell = openshell::OpenshellCommand {
-            path: command,
-            gateway: "ours",
+            path: command.to_path_buf(),
+            gateway: "ours".into(),
         };
         openshell::prune(&pruning, &openshell, |wait| waited.set(Some(wait)))
     };
@@ -197,8 +197,8 @@ fn frees_a_name_no_sandbox_took() {
     );
     let command = openshell_with(ledger.parent().unwrap(), &answer, &[("", &[])]);
     let openshell = openshell::OpenshellCommand {
-        path: &command,
-        gateway: "ours",
+        path: command,
+        gateway: "ours".into(),
     };
     let report = openshell::prune(&serving, &openshell, |_| {}).unwrap();
     let freed = [("default/a".to_string(), standing.revision + 1)];

@@ -1,10 +1,10 @@
 use super::kernel;
 use crate::support::command::{on_ledger, report, run};
+use crate::support::plans::{check, record_with, start};
 use crate::support::random::Random;
-use crate::support::{Scratch, strings};
+use crate::support::{Scratch, kernel as installed_kernel};
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
-use std::process::Command;
 
 type Edge = (usize, usize);
 type State = BTreeSet<usize>;
@@ -156,30 +156,18 @@ fn ask_kernel(steps: &[Step], labels: &[&str]) -> Vec<Decision> {
         .collect()
 }
 
-fn expected_reports(decisions: &[Decision], labels: &[&str]) -> Vec<Value> {
+fn expected(decisions: &[Decision], labels: &[&str]) -> Vec<piecemeal::Decision> {
     decisions
         .iter()
         .map(|decision| {
-            let nodes: Vec<_> = decision.nodes.iter().map(|node| labels[*node]).collect();
+            let nodes = decision.nodes.iter().map(|node| labels[*node].to_string());
             if decision.approved {
-                json!({"decision": "approve", "newly_exposed": nodes})
+                piecemeal::Decision::Approve(nodes.collect())
             } else {
-                json!({"decision": "reject", "code": "PM001", "route": nodes})
+                piecemeal::Decision::Reject(nodes.collect())
             }
         })
         .collect()
-}
-
-fn check_command(steps: &[Step], decisions: &[Decision], labels: &[&str]) {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_piecemeal"));
-    command.args(["check", "-", "--json"]);
-    let output = run(&mut command, &plan(steps, labels).to_string());
-    let rejected = decisions.iter().any(|decision| !decision.approved);
-    assert_eq!(output.status.code(), Some(i32::from(rejected)));
-    assert_eq!(
-        report(&output)["steps"],
-        json!(expected_reports(decisions, labels))
-    );
 }
 
 fn check_ledger(
@@ -193,20 +181,22 @@ fn check_ledger(
     let scratch = Scratch::new("pieces");
     let ledger = scratch.ledger();
     let mut recorded = Vec::new();
-    let mut guard = strings(&["--create"]);
+    let mut head: Option<String> = None;
     while recorded.len() < steps.len() {
         let end = steps.len().min(recorded.len() + 1 + random.below(8));
         let piece = plan(&steps[recorded.len()..end], labels).to_string();
-        let mut args = vec!["record", "-", "--json"];
-        args.extend(guard.iter().map(String::as_str));
-        let report = report(&on_ledger(&args, &ledger, &piece));
-        assert_eq!(report["baseline"], recorded.len());
-        guard = strings(&["--expected-head", report["head"].as_str().unwrap()]);
-        recorded.extend(report["steps"].as_array().unwrap().clone());
+        let decided = match &head {
+            None => start(&ledger, &piece),
+            Some(head) => record_with(&installed_kernel(), &ledger, &piece, Some(head.as_str())),
+        };
+        let decided = decided.unwrap();
+        assert_eq!(decided.baseline, recorded.len());
+        head = Some(decided.head);
+        recorded.extend(decided.decisions);
     }
-    assert_eq!(recorded, expected_reports(decisions, labels));
+    assert_eq!(recorded, expected(decisions, labels));
 
-    let status = report(&on_ledger(&["status", "--json"], &ledger, ""));
+    let status = report(&on_ledger(&["status", "--json"], &ledger));
     assert_eq!(status["revision"], steps.len());
     let names =
         |value: &Value| -> BTreeSet<String> { serde_json::from_value(value.clone()).unwrap() };
@@ -224,7 +214,12 @@ fn check_history(seed: u64) {
     let steps = random_steps(&mut random);
     let labels = shuffled_labels(&mut random);
     let decisions = ask_kernel(&steps, &labels);
-    check_command(&steps, &decisions, &labels);
+    let checked = check(None, &plan(&steps, &labels).to_string()).unwrap();
+    assert_eq!(
+        checked.decisions,
+        expected(&decisions, &labels),
+        "seed {seed}"
+    );
 
     let mut states = BTreeSet::from([State::from(SOURCES)]);
     let mut revisions = vec![BTreeSet::new()];

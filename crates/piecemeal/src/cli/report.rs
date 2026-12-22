@@ -1,10 +1,9 @@
-use piecemeal::decider::UNSAFE_FLOW;
+use piecemeal::decider::{Ruling, UNSAFE_FLOW};
 use piecemeal::ledger::{Entry, History, Verified};
-use piecemeal::openshell::{Basis, Remedies};
+use piecemeal::openshell::Basis;
 use piecemeal::{Change, Decision, Edge, PROTOCOL};
 use serde::Serialize;
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
 use std::path::Path;
 
 fn decision_text(step: usize, decision: &Decision) -> String {
@@ -53,38 +52,34 @@ fn edges(edges: &[Edge]) -> Vec<String> {
         .collect()
 }
 
-pub(super) fn steps_text(title: String, first: usize, decisions: &[Decision]) -> String {
-    let steps = decisions
-        .iter()
-        .enumerate()
-        .map(|(index, decision)| decision_text(first + index, decision));
-    std::iter::once(title)
-        .chain(steps)
-        .collect::<Vec<_>>()
-        .join("\n")
+fn ruled(ruling: &Ruling) -> Decision {
+    match ruling {
+        Ruling::Rejected { route, .. } => Decision::Reject(route.clone()),
+        Ruling::Approved { newly_exposed, .. } => Decision::Approve(newly_exposed.clone()),
+        Ruling::Unaffected | Ruling::Unresolved(_) => Decision::Approve(Vec::new()),
+    }
 }
 
-pub(super) fn steps_json(
-    baseline: Option<usize>,
-    head: Option<&str>,
-    decisions: &[Decision],
-) -> String {
+pub(super) fn check_text(title: String, step: usize, ruling: &Ruling) -> String {
+    format!("{title}\n{}", decision_text(step, &ruled(ruling)))
+}
+
+pub(super) fn check_json(baseline: Option<usize>, ruling: &Ruling) -> String {
     #[derive(Serialize)]
     struct Report<'a> {
         version: u32,
         protocol: &'static str,
         #[serde(skip_serializing_if = "Option::is_none")]
         baseline: Option<usize>,
-        #[serde(skip_serializing_if = "Option::is_none")]
-        head: Option<&'a str>,
-        steps: Vec<DecisionJson<'a>>,
+        #[serde(flatten)]
+        decision: DecisionJson<'a>,
     }
+    let decision = ruled(ruling);
     json!(Report {
         version: 1,
         protocol: PROTOCOL,
         baseline,
-        head,
-        steps: decisions.iter().map(DecisionJson::from).collect(),
+        decision: DecisionJson::from(&decision),
     })
     .to_string()
 }
@@ -151,38 +146,11 @@ fn route_text(revision: usize, route: &[(Edge, usize)]) -> Vec<String> {
     labelled("Route   ", route.iter().map(step))
 }
 
-fn remedies_text(remedies: &Remedies) -> Vec<String> {
-    let mut lines = Vec::new();
-    if remedies.nothing_needed {
-        lines.push("if it were asked for again".to_string());
-    }
-    for left_out in &remedies.without {
-        lines.push(format!("without {}", left_out.join(" and ")));
-    }
-    for sandbox in &remedies.once_deleted {
-        lines.push(format!("once {sandbox} is deleted"));
-    }
-    if lines.is_empty() {
-        lines.push("by no single step".to_string());
-    }
-    labelled("Allowed ", lines)
-}
-
-fn sessions_text(sessions: &BTreeMap<String, String>) -> Vec<String> {
-    if sessions.is_empty() {
-        return labelled("OpenClaw", ["lists none of these sandboxes".to_string()]);
-    }
-    let session = |(sandbox, session)| format!("{sandbox}  session {session}");
-    labelled("OpenClaw", sessions.iter().map(session))
-}
-
 /// One revision, with what explains it.
 pub(super) struct Explanation<'a> {
     pub(super) revision: usize,
     pub(super) entry: &'a Entry,
     pub(super) history: &'a History,
-    pub(super) remedies: Option<&'a Remedies>,
-    pub(super) sessions: Option<&'a BTreeMap<String, String>>,
 }
 
 impl Explanation<'_> {
@@ -191,8 +159,6 @@ impl Explanation<'_> {
             revision,
             entry,
             history,
-            remedies,
-            sessions,
         } = *self;
         let (verb, changed) = match &entry.change {
             Change::Add(changed) => ("add", changed),
@@ -213,8 +179,6 @@ impl Explanation<'_> {
         if let Some(route) = history.route_with_revisions(revision) {
             lines.extend(route_text(revision, &route));
         }
-        lines.extend(remedies.map(remedies_text).unwrap_or_default());
-        lines.extend(sessions.map(sessions_text).unwrap_or_default());
         lines.join("\n")
     }
 
@@ -223,8 +187,6 @@ impl Explanation<'_> {
             revision,
             entry,
             history,
-            remedies,
-            sessions,
         } = *self;
         #[derive(Serialize)]
         struct RouteEdge {
@@ -243,10 +205,6 @@ impl Explanation<'_> {
             route_edges: Option<Vec<RouteEdge>>,
             #[serde(skip_serializing_if = "Option::is_none")]
             basis: Option<&'a Value>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            allowed: Option<&'a Remedies>,
-            #[serde(skip_serializing_if = "Option::is_none")]
-            openclaw_sessions: Option<&'a BTreeMap<String, String>>,
         }
         let route = history.route_with_revisions(revision);
         json!(Report {
@@ -259,8 +217,6 @@ impl Explanation<'_> {
                 .map(|(edge, granted_at)| RouteEdge { edge, granted_at })
                 .collect()),
             basis: entry.basis.as_ref(),
-            allowed: remedies,
-            openclaw_sessions: sessions,
         })
         .to_string()
     }

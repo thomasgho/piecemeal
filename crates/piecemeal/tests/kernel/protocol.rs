@@ -1,12 +1,10 @@
-use crate::support::command::run;
+use crate::support::plans::check;
+use crate::support::strings;
+use piecemeal::Decision;
 use serde_json::{Value, json};
-use std::process::{Command, Output};
 
-fn check(plan: &str) -> Output {
-    run(
-        Command::new(env!("CARGO_BIN_EXE_piecemeal")).args(["check", "-", "--json"]),
-        plan,
-    )
+fn decide(plan: &str) -> Vec<Decision> {
+    check(None, plan).unwrap().decisions
 }
 
 #[test]
@@ -27,22 +25,22 @@ fn matches_release_traces() {
             "nodes": fixtures["nodes"],
             "steps": changes,
         });
-        let result = check(&plan.to_string());
-        let rejected = steps.iter().any(|step| step["expect"] == "reject");
-        assert_eq!(result.status.code(), Some(i32::from(rejected)), "{case}");
-        let report: Value = serde_json::from_slice(&result.stdout).unwrap();
-        let outcomes = report["steps"].as_array().unwrap();
-        assert_eq!(outcomes.len(), steps.len());
-        for (observed, expected) in outcomes.iter().zip(steps) {
-            assert_eq!(observed["decision"], expected["expect"], "{case}");
-            assert_eq!(observed["route"], expected["route"], "{case}");
+        let decisions = decide(&plan.to_string());
+        assert_eq!(decisions.len(), steps.len());
+        for (observed, expected) in decisions.iter().zip(steps) {
+            let (decision, route) = match observed {
+                Decision::Approve(_) => ("approve", Value::Null),
+                Decision::Reject(route) => ("reject", json!(route)),
+            };
+            assert_eq!(decision, expected["expect"], "{case}");
+            assert_eq!(route, expected["route"], "{case}");
         }
     }
 }
 
 #[test]
 fn handles_cycles() {
-    let result = check(
+    let decisions = decide(
         "version: 1
 sources: [secret]
 sinks: [public]
@@ -53,19 +51,19 @@ steps:
   - remove: [[a, b]]
 ",
     );
-    assert_eq!(result.status.code(), Some(1));
-    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(report["steps"][0]["newly_exposed"], json!(["a", "b"]));
     assert_eq!(
-        report["steps"][1]["route"],
-        json!(["secret", "a", "b", "public"])
+        decisions,
+        [
+            Decision::Approve(strings(&["a", "b"])),
+            Decision::Reject(strings(&["secret", "a", "b", "public"])),
+            Decision::Approve(Vec::new()),
+        ]
     );
-    assert_eq!(report["steps"][2]["decision"], "approve");
 }
 
 #[test]
 fn quoted_scalars_are_names() {
-    let result = check(
+    let decisions = decide(
         "version: 1
 sources: [s]
 sinks: [t]
@@ -75,15 +73,13 @@ steps:
   - add: [[s, '1'], [s, '1e0'], [s, '16']]
 ",
     );
-    assert_eq!(result.status.code(), Some(1));
-    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
+    let route = ["s", "no", "1", "1.0", "null", "0x10", "True", "t"];
     assert_eq!(
-        report["steps"][0]["route"],
-        json!(["s", "no", "1", "1.0", "null", "0x10", "True", "t"])
-    );
-    assert_eq!(
-        report["steps"][1]["newly_exposed"],
-        json!(["1", "1e0", "16"])
+        decisions,
+        [
+            Decision::Reject(strings(&route)),
+            Decision::Approve(strings(&["1", "1e0", "16"])),
+        ]
     );
 }
 
@@ -91,10 +87,8 @@ steps:
 fn accepts_longest_name() {
     let name = format!("{}_-.:/Az09", "n".repeat(151));
     assert_eq!(name.len(), 160);
-    let result = check(&format!(
+    let decisions = decide(&format!(
         "version: 1\nsources: [s]\nsinks: [t]\nnodes: ['{name}', m]\nsteps:\n  - add: [[s, '{name}'], [m, t]]\n"
     ));
-    assert_eq!(result.status.code(), Some(0));
-    let report: Value = serde_json::from_slice(&result.stdout).unwrap();
-    assert_eq!(report["steps"][0]["newly_exposed"], json!([name]));
+    assert_eq!(decisions, [Decision::Approve(vec![name])]);
 }

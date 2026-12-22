@@ -5,12 +5,12 @@ use super::proto::{
     ProviderProfileSnapshot, ProviderProfileSnapshotRequest,
 };
 use crate::error::{Error, ErrorKind};
-use crate::openshell::{Adapter, Snapshot};
+use crate::openshell::{Adapter, OpenshellCommand, Snapshot, keep_pruning};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
 use tokio_stream::wrappers::UnixListenerStream;
@@ -60,10 +60,16 @@ fn status(error: &Error) -> Status {
 pub fn serve(
     adapter: Adapter,
     trace: Option<File>,
+    gateway: Option<OpenshellCommand>,
     socket: &Path,
     ready: impl FnOnce(),
 ) -> crate::error::Result<Snapshot> {
-    let interceptor = Arc::new(Interceptor::new(adapter, trace));
+    let (accepted, deletions) = mpsc::channel();
+    let interceptor = Arc::new(Interceptor::new(adapter, trace, accepted));
+    if let Some(gateway) = gateway {
+        let interceptor = Arc::clone(&interceptor);
+        std::thread::spawn(move || keep_pruning(interceptor.adapter(), &gateway, &deletions));
+    }
     let in_socket = |error: io::Error| Error::ledger(error).context(socket.display());
     match fs::remove_file(socket) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(in_socket(error)),

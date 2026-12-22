@@ -17,7 +17,6 @@ run=${PIECEMEAL_E2E_RUN:-/tmp/piecemeal-e2e}
 piecemeal=$root/dist/bin/piecemeal
 example=$root/examples
 catalog=${PIECEMEAL_E2E_CATALOG:-$example/catalog.yaml}
-ledger=$run/piecemeal/ledger.sqlite
 image=${PIECEMEAL_E2E_IMAGE:-docker.io/library/fedora:43}
 export XDG_CONFIG_HOME=$run/config XDG_STATE_HOME=$run/state
 export OPENSHELL_LOCAL_TLS_DIR=$run/state/openshell/tls
@@ -31,7 +30,7 @@ pids() { # those recorded at start that are still alive
 
 interceptor() {
   : > "$run/interceptor.out"
-  "$piecemeal" serve --enforce "$@" --catalog "$catalog" --state "$run/piecemeal" \
+  "$piecemeal" serve "$@" --gateway openshell --catalog "$catalog" --state "$run/piecemeal" \
     --trace "$run/trace.jsonl" > "$run/interceptor.out" 2>> "$run/interceptor.log" < /dev/null &
   echo $! | tee "$run/interceptor.pid" >> "$run/pids"
   for _ in $(seq 50); do
@@ -51,7 +50,7 @@ up() {
     printf '[openshell]\nversion = 2\n\n[openshell.gateway]\n'
     printf 'bind_address = "127.0.0.1:17690"\ncompute_driver = "podman"\n\n'
     printf '[openshell.drivers.podman]\nhealth_check_interval_secs = 10\n\n'
-    "$piecemeal" gateway-config --enforce --state "$run/piecemeal"
+    cat "$run/piecemeal/gateway.toml"
   } > "$run/config/openshell/gateway.toml"
   openshell-gateway config preflight > /dev/null
   (cd "$run" && exec nohup openshell-gateway --name piecemeal-e2e \
@@ -76,7 +75,7 @@ down() {
 }
 
 revision() {
-  "$piecemeal" status --ledger "$ledger" --json 2> /dev/null | sed -n 's/.*"revision":\([0-9]*\).*/\1/p'
+  "$piecemeal" status --state "$run/piecemeal" --json 2> /dev/null | sed -n 's/.*"revision":\([0-9]*\).*/\1/p'
 }
 
 await_revision() { # the gateway asks the interceptor before the create returns
@@ -208,31 +207,37 @@ scenario() {
   [[ $(revision) == 20 ]]
   if grep 'UpdateConfig unresolved' "$run/interceptor.log"; then exit 1; fi
 
-  "$piecemeal" status --ledger "$ledger"
-  "$piecemeal" explain 3 --ledger "$ledger"
+  "$piecemeal" status --state "$run/piecemeal"
+  "$piecemeal" explain 3 --state "$run/piecemeal"
   echo 'The gateway refused what the interceptor refused.'
 
   # The gateway reports the deletion of a running sandbox as accepted, and says nothing when
-  # it is done. It is asked instead, once it has shown that it asks this interceptor.
-  prune() { "$piecemeal" prune --gateway openshell --state "$run/piecemeal" --catalog "$catalog"; }
-  prune | grep 'has 3 of the 3 sandboxes'
+  # it is done. The interceptor asks it, once it has shown that it asks this interceptor.
+  grants() { "$piecemeal" status --state "$run/piecemeal" --json | sed 's/.*"grants"://'; }
+  grants | grep -q '"default/helper"'
   for name in writer reader; do
     openshell sandbox delete "$name" > /dev/null 2>&1 || true
   done
-  # Nobody hears of the last deletion.
-  kill "$(cat "$run/interceptor.pid")"
-  while kill -0 "$(cat "$run/interceptor.pid")" 2> /dev/null; do sleep 0.1; done
-  if prune 2> /dev/null; then echo 'pruned without an interceptor' >&2; exit 1; fi
-  openshell sandbox delete helper > /dev/null 2>&1 || true
-  interceptor
-  : > "$run/pruned"
-  for _ in $(seq 30); do
-    prune >> "$run/pruned"
-    "$piecemeal" status --ledger "$ledger" | grep -q '^Grants   none' && break
+  for _ in $(seq 60); do
+    grants | grep -qE '"default/(writer|reader)"' || break
     sleep 1
   done
-  grep 'default/helper (.*) is gone' "$run/pruned"
-  "$piecemeal" status --ledger "$ledger" | grep '^Grants   none'
+  if grants | grep -qE '"default/(writer|reader)"'; then
+    echo 'deleted sandboxes kept their grants' >&2
+    exit 1
+  fi
+  grants | grep -q '"default/helper"'
+  # Nobody hears of the last deletion, until the interceptor starts again.
+  kill "$(cat "$run/interceptor.pid")"
+  while kill -0 "$(cat "$run/interceptor.pid")" 2> /dev/null; do sleep 0.1; done
+  openshell sandbox delete helper > /dev/null 2>&1 || true
+  interceptor
+  for _ in $(seq 60); do
+    "$piecemeal" status --state "$run/piecemeal" | grep -q '^Grants   none' && break
+    sleep 1
+  done
+  grep 'default/helper (.*) is gone' "$run/interceptor.log"
+  "$piecemeal" status --state "$run/piecemeal" | grep '^Grants   none'
   grep -q 'ImportProviderProfiles probed' "$run/interceptor.log"
 
   # A name that was given back is of a new sandbox, once no change to the last is on its way.

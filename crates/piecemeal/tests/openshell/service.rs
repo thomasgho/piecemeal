@@ -16,7 +16,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 fn refuses_to_serve(state: &Path, catalog: &str) -> String {
-    refuses_with(state, &["--enforce", "--catalog", catalog])
+    refuses_with(state, &["--catalog", catalog])
 }
 
 fn refuses_with(state: &Path, flags: &[&str]) -> String {
@@ -47,11 +47,10 @@ fn head(state: &Path) -> String {
 }
 
 fn status(state: &Path) -> Value {
-    let ledger = state.join("ledger.sqlite");
     serde_json::from_slice(
         &Command::new(env!("CARGO_BIN_EXE_piecemeal"))
-            .args(["status", "--json", "--ledger"])
-            .arg(ledger)
+            .args(["status", "--json", "--state"])
+            .arg(state)
             .output()
             .unwrap()
             .stdout,
@@ -61,7 +60,7 @@ fn status(state: &Path) -> Value {
 
 #[test]
 fn describes_bindings() {
-    let served = Served::start("described", &["--enforce"]);
+    let served = Served::start("described", &[]);
     let manifest = served.describe(DescribeRequest::default()).unwrap();
     assert_eq!(manifest.name, "piecemeal");
     assert_eq!(manifest.failure_policy, "fail_closed");
@@ -116,7 +115,7 @@ fn describes_bindings() {
 
 #[test]
 fn rejects_unmet_requirements() {
-    let served = Served::start("unmet", &["--enforce"]);
+    let served = Served::start("unmet", &[]);
     let gateway = |major: u32, required: &[&str]| DescribeRequest {
         gateway: Some(PeerMetadata {
             protocol_version: Some(ProtocolVersion { major, minor: 3 }),
@@ -140,7 +139,7 @@ fn rejects_unmet_requirements() {
 
 #[test]
 fn annotates_imports_and_answers_probes() {
-    let served = Served::start("labelled", &["--enforce"]);
+    let served = Served::start("labelled", &[]);
     let import = json!({"workspaceScope": {"workspace": "team"},
         "profiles": [{"profile": {"id": "git", "annotations": {"own": "1"}}}]});
     let refused = served.evaluate("ImportProviderProfiles", "user", import.clone());
@@ -176,7 +175,7 @@ fn annotates_imports_and_answers_probes() {
 
 #[test]
 fn redacts_refusals() {
-    let served = Served::start("refusals", &["--enforce"]);
+    let served = Served::start("refusals", &[]);
     let writer = served.evaluate(
         "CreateSandbox",
         "user",
@@ -196,7 +195,7 @@ fn redacts_refusals() {
         publisher.reason,
         "PM001: this would let customer-data reach release-collector: customer-data → \
          default/writer → docs → default/publisher → release-collector. Asking again changes \
-         nothing. An operator can see what would, with piecemeal explain 3 --state DIR"
+         nothing. An operator can see where each step came from, with piecemeal explain 3"
     );
 
     let hidden = served.evaluate("CreateSandbox", "sandbox", create("probe", &["10.0.5.20"]));
@@ -221,7 +220,7 @@ fn redacts_refusals() {
         open.reason,
         "PM001: this would let customer-data reach public: customer-data → default/leaky → \
          public. public here is example.com:443, pypi.org:443. Asking again changes nothing. An \
-         operator can see what would, with piecemeal explain 4 --state DIR"
+         operator can see where each step came from, with piecemeal explain 4"
     );
     let mut elsewhere = create("publisher", &[DOCS, COLLECTOR]);
     elsewhere["workspaceScope"]["workspace"] = json!("partners");
@@ -230,7 +229,8 @@ fn redacts_refusals() {
         elsewhere.reason,
         "PM001: this would let customer-data reach release-collector: customer-data → \
          a sandbox of another workspace → docs → partners/publisher → release-collector. \
-         Asking again changes nothing. An operator can see what would, with piecemeal explain 5 --state DIR"
+         Asking again changes nothing. An operator can see where each step came from, with \
+         piecemeal explain 5"
     );
     let provider = served.evaluate("AttachSandboxProvider", "user", json!({"name": "writer"}));
     assert!(
@@ -243,7 +243,7 @@ fn redacts_refusals() {
 
 #[test]
 fn rejects_unbound_phases() {
-    let served = Served::start("unasked", &["--enforce"]);
+    let served = Served::start("unasked", &[]);
     let mut other = InterceptorEvaluation {
         service: "openshell.v1.SandboxUpdates".into(),
         method: "UpdateSandbox".into(),
@@ -265,7 +265,7 @@ fn rejects_unbound_phases() {
 
 #[test]
 fn refusal_names_public_hosts_only_when_asked_for() {
-    let served = Served::start("earlier", &["--enforce"]);
+    let served = Served::start("earlier", &[]);
     let open = served.evaluate("CreateSandbox", "user", create("builder", &["pypi.org"]));
     assert!(open.allowed);
     let metadata = json!({"id": "id-1", "name": "builder", "workspace": "default"});
@@ -288,7 +288,7 @@ fn refusal_names_public_hosts_only_when_asked_for() {
 
 #[test]
 fn sandbox_may_change_itself() {
-    let served = Served::start("speaking", &["--enforce"]);
+    let served = Served::start("speaking", &[]);
     let writer = served.evaluate(
         "CreateSandbox",
         "user",
@@ -348,7 +348,7 @@ fn sandbox_may_change_itself() {
 
 #[test]
 fn state_is_private() {
-    let served = Served::start("private", &["--enforce"]);
+    let served = Served::start("private", &[]);
     let trace = served.state.join("trace.jsonl");
     assert!(!trace.exists());
     let state = served.stop();
@@ -362,7 +362,7 @@ fn state_is_private() {
 
 #[test]
 fn detects_replaced_ledger() {
-    let served = Served::start("kept", &["--enforce"]);
+    let served = Served::start("kept", &[]);
     let made = |served: &Served, name: &str| {
         served.evaluate("CreateSandbox", "user", create(name, &[DOCS]))
     };
@@ -372,7 +372,7 @@ fn detects_replaced_ledger() {
     let ledger = state.join("ledger.sqlite");
     let older = fs::read(&ledger).unwrap();
 
-    let flags = ["--enforce", "--catalog", catalog, "--expected-head"];
+    let flags = ["--catalog", catalog, "--expected-head"];
     let expecting = |head: &str| [&flags[..], &[head]].concat().join(" ");
     let first = head(&state);
     let served = Served::resume(state, &expecting(&first).split(' ').collect::<Vec<_>>());
@@ -386,7 +386,7 @@ fn detects_replaced_ledger() {
     fs::write(&ledger, "").unwrap();
     let lost = refuses_to_serve(&state, catalog);
     assert!(lost.contains("there is no history here"), "{lost}");
-    let served = Served::resume(state, &["--create", "--enforce", "--catalog", catalog]);
+    let served = Served::resume(state, &["--create", "--catalog", catalog]);
     assert!(made(&served, "a").allowed);
     served.stop();
 }
@@ -394,7 +394,10 @@ fn detects_replaced_ledger() {
 #[test]
 fn advisory_mode_only_logs() {
     let trace = scratch_ledger("trace").with_file_name("trace.jsonl");
-    let served = Served::start("advisory", &["--trace", trace.to_str().unwrap()]);
+    let served = Served::start(
+        "advisory",
+        &["--advisory", "--trace", trace.to_str().unwrap()],
+    );
     let manifest = served.describe(DescribeRequest::default()).unwrap();
     assert_eq!(manifest.failure_policy, "fail_open");
 
@@ -446,8 +449,10 @@ fn advisory_mode_only_logs() {
             .code(),
         Some(2)
     );
-    let message = refuses_to_serve(&state, CATALOG_PATH);
-    assert!(message.contains("started in advisory mode"), "{message}");
+    let again = Served::resume(state, &["--catalog", catalog]);
+    let manifest = again.describe(DescribeRequest::default()).unwrap();
+    assert_eq!(manifest.failure_policy, "fail_open");
+    again.stop();
     let traced: Vec<Value> = fs::read_to_string(&trace)
         .unwrap()
         .lines()
@@ -465,7 +470,7 @@ fn advisory_mode_only_logs() {
 #[test]
 fn rebases_served_ledger() {
     let catalog = CATALOG_PATH;
-    let served = Served::start("rebased", &["--enforce"]);
+    let served = Served::start("rebased", &[]);
     let agent = |served: &Served, hosts: &[&str]| {
         served.evaluate("CreateSandbox", "user", create("agent", hosts))
     };
@@ -534,10 +539,7 @@ fn rebases_served_ledger() {
         "{message}"
     );
 
-    let again = Served::resume(
-        state,
-        &["--enforce", "--catalog", trusting.to_str().unwrap()],
-    );
+    let again = Served::resume(state, &["--catalog", trusting.to_str().unwrap()]);
     assert!(agent(&again, &["pypi.org", CUSTOMERS]).allowed);
     let gone = json!({"sandboxId": "id-7", "outcome": "DELETION_OUTCOME_COMPLETED"});
     let ended = again.observe("DeleteSandbox", gone);
@@ -546,15 +548,18 @@ fn rebases_served_ledger() {
 }
 
 #[test]
-fn prints_gateway_config() {
-    let config = |flags: &[&str]| {
-        let mut command = Command::new(installed());
-        command.args(["gateway-config", "--state", "/var/lib/piecemeal"]);
-        let output = command.args(flags).output().unwrap();
-        assert!(output.status.success());
-        String::from_utf8(output.stdout).unwrap()
-    };
+fn writes_gateway_config() {
     let enforcing = include_str!("../fixtures/openshell/gateway.toml");
-    assert_eq!(config(&["--enforce"]), enforcing);
-    assert_eq!(config(&[]), enforcing.replace("fail_closed", "fail_open"));
+    for (flags, failure_policy) in [(&[][..], "fail_closed"), (&["--advisory"], "fail_open")] {
+        let served = Served::start("configured", flags);
+        let state = fs::canonicalize(&served.state).unwrap();
+        let config = state.join("gateway.toml");
+        let expected = enforcing
+            .replace("/var/lib/piecemeal", state.to_str().unwrap())
+            .replace("fail_closed", failure_policy);
+        assert_eq!(fs::read_to_string(&config).unwrap(), expected);
+        let mode = fs::metadata(&config).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600);
+        served.stop();
+    }
 }

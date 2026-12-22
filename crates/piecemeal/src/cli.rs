@@ -1,7 +1,6 @@
 mod args;
 mod decide;
 mod inspect;
-mod prune;
 mod rebase;
 mod release;
 mod report;
@@ -13,10 +12,8 @@ use clap::Parser;
 use piecemeal::catalog::Catalog;
 use piecemeal::error::{self, Error, Result};
 use piecemeal::ledger::{self, LedgerFile, Verified};
-use piecemeal::openclaw::Installation;
 use piecemeal::openshell::Mode;
 use piecemeal::{Kernel, PROTOCOL};
-use state::{StateDirectory, catalog_or_default};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
@@ -27,67 +24,41 @@ pub fn run() -> Result<ExitCode> {
         Command::Init => init(),
         Command::Doctor => doctor(),
         Command::Check {
-            input,
-            ledger,
+            policy,
+            sandbox,
+            served,
             json,
-        } => decide::check(input.input(), ledger.file().as_ref(), json),
-        Command::Record {
-            input,
-            ledger,
-            create,
-            expected_head,
-            json,
-        } => {
-            let ledger = LedgerFile {
-                path: ledger,
-                expected_head,
-            };
-            decide::record(input.input(), &ledger, create, json)
-        }
-        Command::Status { ledger, json } => inspect::status(&ledger.file()?, json),
+        } => decide::check(&policy, sandbox.named(), &served.resolve()?, json),
+        Command::Status { state, json } => inspect::status(&state.resolve()?, json),
         Command::Explain {
             revision,
-            ledger,
-            json,
-            openclaw,
-        } => inspect::explain(revision as usize, &ledger.file()?, json, openclaw),
-        Command::Rebase {
-            ledger,
             state,
-            catalog,
-            out,
+            json,
+        } => inspect::explain(revision as usize, &state.resolve()?, json),
+        Command::Rebase {
+            served,
             expected_head,
-        } => match (ledger, out, state) {
-            (Some(path), Some(out), None) => {
-                let ledger = LedgerFile {
-                    path,
-                    expected_head,
-                };
-                rebase::to_file(&ledger, &catalog, &out)
-            }
-            (None, None, Some(state)) => rebase::in_state(&state, &catalog, expected_head),
-            _ => error::invalid("give --ledger and --out, or --state"),
-        },
+        } => rebase::rebase(&served.resolve()?, expected_head),
         Command::Serve {
             served,
             create,
-            enforce,
+            advisory,
+            gateway,
             expected_head,
             trace,
         } => {
             let options = serve::Options {
-                create,
-                mode: mode(enforce),
+                create: create.then_some(if advisory {
+                    Mode::Advisory
+                } else {
+                    Mode::Enforcing
+                }),
+                gateway,
                 expected_head,
                 trace: trace.as_deref(),
             };
             serve::serve(&served.resolve()?, &options)
         }
-        Command::GatewayConfig { state, enforce } => {
-            serve::gateway_config(&StateDirectory::or_default(state)?, mode(enforce))
-        }
-        Command::Prune { served, gateway } => prune::prune(&served.resolve()?, &gateway),
-        Command::OpenclawCheck { catalog } => openclaw_check(&catalog_or_default(catalog)?),
         Command::Release {
             file,
             digest,
@@ -95,14 +66,6 @@ pub fn run() -> Result<ExitCode> {
             reason,
             served,
         } => release::release(&served.resolve()?, &file, digest.as_deref(), &to, &reason),
-    }
-}
-
-fn mode(enforce: bool) -> Mode {
-    if enforce {
-        Mode::Enforcing
-    } else {
-        Mode::Advisory
     }
 }
 
@@ -127,8 +90,12 @@ fn read_catalog(path: &Path) -> Result<Catalog> {
     opened.and_then(Catalog::read).in_file(path)
 }
 
-fn read_verified(ledger: &LedgerFile) -> Result<Verified> {
-    ledger::read_verified(&Kernel::bundled()?, ledger).in_file(&ledger.path)
+fn read_verified(path: &Path, expected_head: Option<String>) -> Result<Verified> {
+    let ledger = LedgerFile {
+        path: path.to_path_buf(),
+        expected_head,
+    };
+    ledger::read_verified(&Kernel::bundled()?, &ledger).in_file(path)
 }
 
 fn doctor() -> Result<ExitCode> {
@@ -147,17 +114,6 @@ fn doctor() -> Result<ExitCode> {
             Ok(ExitCode::FAILURE)
         }
     }
-}
-
-fn openclaw_check(catalog: &Path) -> Result<ExitCode> {
-    let catalog = read_catalog(catalog)?;
-    eprintln!("Asking openclaw how its agents are set up. This takes some seconds.");
-    let warnings = Installation::read(Path::new("openclaw"))?.warnings(&catalog);
-    if warnings.is_empty() {
-        return print("Nothing was found that goes past the gateway.");
-    }
-    print(warnings.join("\n\n"))?;
-    Ok(ExitCode::FAILURE)
 }
 
 fn init() -> Result<ExitCode> {
@@ -187,8 +143,9 @@ fn init() -> Result<ExitCode> {
     }
     print(
         "Created catalog.yaml, which says what each place is, and two sandbox policies.\n\
-         Neither leaks alone. After the first, the second is refused (exit 1):\n  \
-         piecemeal record --ledger try.sqlite --create --new-sandbox writer --policy writer-policy.yaml\n  \
-         piecemeal check --ledger try.sqlite --new-sandbox publisher --policy publisher-policy.yaml",
+         Neither leaks alone:\n  \
+         piecemeal check writer-policy.yaml --new-sandbox writer --catalog catalog.yaml\n  \
+         piecemeal check publisher-policy.yaml --new-sandbox publisher --catalog catalog.yaml\n\
+         Once a gateway served with this catalog runs the writer, the publisher is refused.",
     )
 }

@@ -23,7 +23,7 @@ or `PM002` (sometimes wrapped across `│` lines by the CLI).
 The message either names a route:
 
 ```
-PM001: this would let customer-data reach collector: customer-data → default/oc-… → docs → default/oc-… → collector. Asking again changes nothing. An operator can see what would, with piecemeal explain 8 --state DIR
+PM001: this would let customer-data reach collector: customer-data → default/oc-… → docs → default/oc-… → collector. Asking again changes nothing. An operator can see where each step came from, with piecemeal explain 8
 ```
 
 or says only `PM001: refused by the fleet's information-flow rules`.
@@ -67,11 +67,9 @@ proxy `403`—with no `PM001` or `PM002` code.
 
 ## What the user or an operator can do
 
-- **Inspect the refusal and its remedies:** Run `piecemeal explain <revision>` (`--state DIR` in
-  the error is a placeholder needed only when `serve` uses a non-default state directory; on
-  OpenClaw, add `--openclaw` to map `default/oc-…` sandboxes to session keys). It shows which
-  revision opened each step and what would be allowed—such as dropping an endpoint/provider, or
-  deleting a finished sandbox (followed by `piecemeal prune --gateway <name>` if it was running).
+- **Inspect the refusal:** Run `piecemeal explain <revision>`. It shows which revision opened each
+  step of the route. A step through a sandbox ends when that sandbox is deleted; what a store or
+  sandbox could already have learned stays.
 - **Use a narrower session:** Run the step in a separate session that either never touches the
   secret/exposed store or has no external access.
 - **Release reviewed bytes:** After reviewing a specific file, run

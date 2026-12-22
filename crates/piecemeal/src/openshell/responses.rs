@@ -24,6 +24,13 @@ pub fn read(method: &str, response: &Value) -> Report {
     report.unwrap_or(Report::Other)
 }
 
+/// The id of a sandbox whose deletion was only accepted: nothing reports when it is done.
+pub fn accepted_deletion(method: &str, response: &Value) -> Option<String> {
+    let deleted: SandboxDeleted = parse(response).filter(|_| method == "DeleteSandbox")?;
+    let is_accepted = deleted.outcome == "DELETION_OUTCOME_ACCEPTED";
+    (is_accepted && !deleted.sandbox_id.is_empty()).then_some(deleted.sandbox_id)
+}
+
 fn parse<T: DeserializeOwned>(response: &Value) -> Option<T> {
     T::deserialize(response).ok()
 }
@@ -212,5 +219,17 @@ mod tests {
         assert_eq!(deletion("DELETION_OUTCOME_COMPLETED"), deleted);
         assert_eq!(deletion("DELETION_OUTCOME_ACCEPTED"), Report::Other);
         assert_eq!(read("StopSandbox", &json!({})), Report::Other);
+
+        let accepted = |method: &str, outcome: &str| {
+            let response = json!({"sandboxId": "id-1", "outcome": outcome});
+            super::accepted_deletion(method, &response)
+        };
+        let id = Some("id-1".to_string());
+        assert_eq!(accepted("DeleteSandbox", "DELETION_OUTCOME_ACCEPTED"), id);
+        assert_eq!(
+            accepted("DeleteSandbox", "DELETION_OUTCOME_COMPLETED"),
+            None
+        );
+        assert_eq!(accepted("StopSandbox", "DELETION_OUTCOME_ACCEPTED"), None);
     }
 }

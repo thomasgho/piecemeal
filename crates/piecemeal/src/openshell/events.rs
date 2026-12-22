@@ -139,10 +139,6 @@ impl Basis {
         &[]
     }
 
-    pub(super) fn is_creation(&self) -> bool {
-        matches!(self.event, Event::AccessRequested { creating: true, .. })
-    }
-
     pub fn policy(&self) -> Policy {
         policy_of(self.endpoints())
     }

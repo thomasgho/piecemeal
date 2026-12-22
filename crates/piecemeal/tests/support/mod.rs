@@ -1,5 +1,6 @@
 pub mod command;
 pub mod gateway;
+pub mod plans;
 pub mod random;
 pub mod served;
 
@@ -50,7 +51,14 @@ impl Scratch {
     }
 
     pub fn ledger(&self) -> PathBuf {
-        self.file("fleet.sqlite")
+        self.file("ledger.sqlite")
+    }
+
+    /// The ledger of a state directory of its own.
+    pub fn ledger_in(&self, state: &str) -> PathBuf {
+        let state = self.file(state);
+        fs::create_dir_all(&state).unwrap();
+        state.join("ledger.sqlite")
     }
 }
 

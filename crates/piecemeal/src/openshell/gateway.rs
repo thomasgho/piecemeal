@@ -152,13 +152,6 @@ impl GatewayState {
         Some(name)
     }
 
-    /// The name of the sandbox behind a node, if deleting it would end the node's grants.
-    pub fn name_ended_by_deletion(&self, node: &str) -> Option<&str> {
-        let mut names = self.names.keys();
-        let name = names.find(|name| self.node(name) == node)?;
-        (self.has_live_sandbox(name) && !self.is_shared(name)).then_some(name)
-    }
-
     pub fn is_shared(&self, name: &str) -> bool {
         self.names
             .get(name)

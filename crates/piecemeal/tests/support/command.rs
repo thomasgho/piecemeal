@@ -27,13 +27,17 @@ pub fn installed() -> PathBuf {
     env!("CARGO_BIN_EXE_piecemeal").into()
 }
 
-pub fn on_ledger(args: &[&str], ledger: &Path, input: &str) -> Output {
-    with_command(&installed(), args, ledger, input)
-}
-
-pub fn with_command(binary: &Path, args: &[&str], ledger: &Path, input: &str) -> Output {
-    let mut command = Command::new(binary);
-    run(command.args(args).arg("--ledger").arg(ledger), input)
+/// Runs a command on the state directory that holds the ledger.
+pub fn on_ledger(args: &[&str], ledger: &Path) -> Output {
+    assert!(ledger.ends_with("ledger.sqlite"), "{}", ledger.display());
+    let state = ledger.parent().unwrap();
+    run(
+        Command::new(installed())
+            .args(args)
+            .arg("--state")
+            .arg(state),
+        "",
+    )
 }
 
 pub fn report(output: &Output) -> Value {
@@ -42,7 +46,7 @@ pub fn report(output: &Output) -> Value {
 }
 
 pub fn status(ledger: &Path) -> Value {
-    let output = on_ledger(&["status", "--json"], ledger, "");
+    let output = on_ledger(&["status", "--json"], ledger);
     assert_eq!(output.status.code(), Some(0));
     report(&output)
 }

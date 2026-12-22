@@ -4,29 +4,29 @@ use super::{InFile, print, read_catalog};
 use piecemeal::Kernel;
 use piecemeal::error::{self, Error, Result};
 use piecemeal::ledger::LedgerFile;
-use piecemeal::openshell::{self, Adapter, Mode};
+use piecemeal::openshell::{self, Adapter, Mode, OpenshellCommand};
 use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 use std::process::ExitCode;
 
 pub(super) struct Options<'a> {
-    pub(super) create: bool,
-    pub(super) mode: Mode,
+    pub(super) create: Option<Mode>,
+    pub(super) gateway: Option<String>,
     pub(super) expected_head: Option<String>,
     pub(super) trace: Option<&'a Path>,
 }
 
 pub(super) fn serve(served: &Served, options: &Options) -> Result<ExitCode> {
-    check_history(&served.state, options.create).in_file(&served.state)?;
+    check_history(&served.state, options.create.is_some()).in_file(&served.state)?;
     let catalog = read_catalog(&served.catalog)?;
     let kernel = Kernel::bundled()?;
     kernel.self_test()?;
 
-    let state = if options.create {
-        StateDirectory::create(&served.state)?
-    } else {
-        StateDirectory::open(&served.state)?
+    let state = match options.create {
+        Some(_) => StateDirectory::create(&served.state)?,
+        None => StateDirectory::open(&served.state)?,
     };
     let _lock = state.lock_for_serving()?;
     let socket = state.socket();
@@ -35,52 +35,58 @@ pub(super) fn serve(served: &Served, options: &Options) -> Result<ExitCode> {
         expected_head: options.expected_head.clone(),
     };
 
-    let adapter = if options.create {
-        Adapter::start(kernel, catalog, ledger.path.clone(), options.mode)
-    } else {
-        Adapter::open(kernel, catalog, ledger.path.clone())
+    let adapter = match options.create {
+        Some(mode) => Adapter::start(kernel, catalog, ledger.path.clone(), mode),
+        None => Adapter::open(kernel, catalog, ledger.path.clone()),
     };
     let adapter = adapter.in_file(state.path())?;
-    check_mode(adapter.mode(), options.mode).in_file(state.path())?;
     let started = adapter.snapshot()?;
     ledger.check_head(&started.head).in_file(&ledger.path)?;
+    let config = state.path().join("gateway.toml");
+    let registration = openshell::registration(&socket, adapter.mode());
+    write_private(&config, registration.as_bytes()).in_file(&config)?;
 
     let banner = format!(
         "Piecemeal interceptor · {} · fleet {}\n\
          Catalog  {}\n\
          Ledger   {} · revision {} · head {}\n\
          Socket   {}\n\
-         Gateway  configured with: piecemeal gateway-config --state {}{}",
-        options.mode.name(),
+         Deleted  {}\n\
+         Gateway  configured with {}",
+        adapter.mode().name(),
         adapter.catalog().fleet(),
         served.catalog.display(),
         ledger.path.display(),
         started.revision,
         started.head,
         socket.display(),
-        state.path().display(),
-        match options.mode {
-            Mode::Advisory => "",
-            Mode::Enforcing => " --enforce",
-        }
+        match &options.gateway {
+            Some(name) => format!("as reported, and as listed by openshell --gateway {name}"),
+            None => "as reported. Some deletions are not: see --gateway".to_string(),
+        },
+        config.display(),
     );
 
     let trace = options.trace.map(open_trace).transpose()?;
-    let stopped = openshell::serve(adapter, trace, &socket, || _ = print(banner))?;
+    let gateway = options.gateway.clone().map(OpenshellCommand::new);
+    let stopped = openshell::serve(adapter, trace, gateway, &socket, || _ = print(banner))?;
     print(format!(
         "Stopped at revision {} · head {}",
         stopped.revision, stopped.head
     ))
 }
 
-pub(super) fn gateway_config(state: &Path, mode: Mode) -> Result<ExitCode> {
-    let path = state
-        .canonicalize()
-        .or_else(|_| std::path::absolute(state))
-        .map_err(Error::invalid)
-        .in_file(state)?;
-    let socket = StateDirectory::socket_in(&path);
-    print(openshell::registration(&socket, mode).trim_end())
+fn write_private(path: &Path, bytes: &[u8]) -> Result<()> {
+    let directory = path.parent().unwrap_or(Path::new("."));
+    let mut builder = tempfile::Builder::new();
+    let private = fs::Permissions::from_mode(0o600);
+    let mut file = builder
+        .permissions(private)
+        .tempfile_in(directory)
+        .map_err(Error::invalid)?;
+    file.write_all(bytes).map_err(Error::invalid)?;
+    file.persist(path).map_err(Error::invalid)?;
+    Ok(())
 }
 
 fn check_history(state: &Path, create: bool) -> Result<()> {
@@ -93,22 +99,6 @@ fn check_history(state: &Path, create: bool) -> Result<()> {
              history, for a fleet whose sandboxes and stores are new",
         ),
         (true, true) => error::invalid("there is a history here already. Serve without --create"),
-        _ => Ok(()),
-    }
-}
-
-fn check_mode(started_in: Mode, requested: Mode) -> Result<()> {
-    match (started_in, requested) {
-        (Mode::Advisory, Mode::Enforcing) => error::invalid(
-            "this ledger was started in advisory mode, when operations that were refused went \
-             ahead. Enforce from an empty state directory, on a fleet whose sandboxes are new. \
-             List a store that may hold a secret by now as a secret",
-        ),
-        (Mode::Enforcing, Mode::Advisory) => error::invalid(
-            "this ledger was started with --enforce, and without it operations would go ahead \
-             that the ledger does not hold. Serve without --enforce from an empty state \
-             directory",
-        ),
         _ => Ok(()),
     }
 }
