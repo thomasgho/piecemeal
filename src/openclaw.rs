@@ -1,4 +1,4 @@
-//! What an OpenClaw installation does that no OpenShell gateway is asked about.
+//! What an OpenClaw installation knows that no OpenShell gateway is told.
 
 use crate::catalog::{Catalog, Role, parse_endpoint};
 use crate::error::{Error, Result};
@@ -100,6 +100,32 @@ impl Models {
 struct Plugin {
     policy: Option<String>,
     mode: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Runtime {
+    container_name: String,
+    backend_id: Option<String>,
+    session_key: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct Runtimes {
+    containers: Vec<Runtime>,
+}
+
+/// The session of each OpenShell sandbox OpenClaw has, by the sandbox's name. It names a sandbox
+/// after the session alone, whatever the gateway's workspace.
+pub fn sessions(openclaw: &Path) -> Result<BTreeMap<String, String>> {
+    let listed: Runtimes = ask(openclaw, &["sandbox", "list", "--json"])?
+        .ok_or_else(|| Error::invalid("openclaw lists no sandboxes"))?;
+    Ok(listed
+        .containers
+        .into_iter()
+        .filter(|runtime| runtime.backend_id.as_deref() == Some("openshell"))
+        .map(|runtime| (runtime.container_name, runtime.session_key))
+        .collect())
 }
 
 pub struct Installation {

@@ -187,6 +187,12 @@ impl GatewayState {
     }
 }
 
+/// The sandbox's name without its workspace, or the count a name taken again is given.
+pub fn bare_name(node: &str) -> &str {
+    let name = node.rsplit_once('/').map_or(node, |(_, name)| name);
+    name.split_once(':').map_or(name, |(name, _)| name)
+}
+
 pub fn current_node(history: &History, name: &str) -> Result<String> {
     let mut state = GatewayState::default();
     state.apply(0, &history.entries)?;
@@ -201,7 +207,7 @@ pub fn current_node(history: &History, name: &str) -> Result<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GatewayState, NameUse};
+    use super::{GatewayState, NameUse, bare_name};
     use crate::graph::Change;
     use crate::kernel::Decision;
     use crate::ledger::Entry;
@@ -264,6 +270,13 @@ mod tests {
         let mut state = GatewayState::default();
         update(&mut state, entries);
         state
+    }
+
+    #[test]
+    fn bare_names() {
+        for node in ["oc-a", "team/oc-a", "team/oc-a:2"] {
+            assert_eq!(bare_name(node), "oc-a", "{node}");
+        }
     }
 
     #[test]

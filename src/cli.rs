@@ -48,7 +48,8 @@ pub fn run() -> Result<ExitCode> {
             revision,
             ledger,
             json,
-        } => inspect::explain(revision as usize, &ledger.file(), json),
+            openclaw,
+        } => inspect::explain(revision as usize, &ledger.file(), json, openclaw),
         Command::Rebase {
             ledger,
             state,

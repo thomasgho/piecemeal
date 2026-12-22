@@ -4,6 +4,7 @@ use piecemeal::openshell::{Basis, Remedies};
 use piecemeal::{Change, Decision, Edge, PROTOCOL};
 use serde::Serialize;
 use serde_json::{Value, json};
+use std::collections::BTreeMap;
 use std::path::Path;
 
 fn decision_text(step: usize, decision: &Decision) -> String {
@@ -131,17 +132,23 @@ fn basis_text(basis: &Value) -> String {
     }
 }
 
+/// The label on the first line only.
+fn labelled(label: &str, lines: impl IntoIterator<Item = String>) -> Vec<String> {
+    let blank = " ".repeat(label.len());
+    let line = |(index, line)| format!("{} {line}", if index == 0 { label } else { &blank });
+    lines.into_iter().enumerate().map(line).collect()
+}
+
 fn route_text(revision: usize, route: &[(Edge, usize)]) -> Vec<String> {
-    let step = |(index, ([from, to], granted)): (usize, &(Edge, usize))| {
-        let label = if index == 0 { "Route   " } else { "        " };
+    let step = |([from, to], granted): &(Edge, usize)| {
         let origin = if *granted == revision {
             "requested here".to_string()
         } else {
             format!("granted at revision {granted}")
         };
-        format!("{label} {from} → {to}  {origin}")
+        format!("{from} → {to}  {origin}")
     };
-    route.iter().enumerate().map(step).collect()
+    labelled("Route   ", route.iter().map(step))
 }
 
 fn remedies_text(remedies: &Remedies) -> Vec<String> {
@@ -158,11 +165,15 @@ fn remedies_text(remedies: &Remedies) -> Vec<String> {
     if lines.is_empty() {
         lines.push("by no single step".to_string());
     }
-    let label = |(index, line): (usize, String)| {
-        let label = if index == 0 { "Allowed " } else { "        " };
-        format!("{label} {line}")
-    };
-    lines.into_iter().enumerate().map(label).collect()
+    labelled("Allowed ", lines)
+}
+
+fn sessions_text(sessions: &BTreeMap<String, String>) -> Vec<String> {
+    if sessions.is_empty() {
+        return labelled("OpenClaw", ["lists none of these sandboxes".to_string()]);
+    }
+    let session = |(sandbox, session)| format!("{sandbox}  session {session}");
+    labelled("OpenClaw", sessions.iter().map(session))
 }
 
 pub(super) fn entry_text(
@@ -171,6 +182,7 @@ pub(super) fn entry_text(
     file: &Path,
     history: &History,
     remedies: Option<&Remedies>,
+    sessions: Option<&BTreeMap<String, String>>,
 ) -> String {
     let (verb, changed) = match &entry.change {
         Change::Add(changed) => ("add", changed),
@@ -192,6 +204,7 @@ pub(super) fn entry_text(
         lines.extend(route_text(revision, &route));
     }
     lines.extend(remedies.map(remedies_text).unwrap_or_default());
+    lines.extend(sessions.map(sessions_text).unwrap_or_default());
     lines.join("\n")
 }
 
@@ -200,6 +213,7 @@ pub(super) fn entry_json(
     entry: &Entry,
     history: &History,
     remedies: Option<&Remedies>,
+    sessions: Option<&BTreeMap<String, String>>,
 ) -> String {
     #[derive(Serialize)]
     struct RouteEdge {
@@ -220,6 +234,8 @@ pub(super) fn entry_json(
         basis: Option<&'a Value>,
         #[serde(skip_serializing_if = "Option::is_none")]
         allowed: Option<&'a Remedies>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        openclaw_sessions: Option<&'a BTreeMap<String, String>>,
     }
     let route = history.route_with_revisions(revision);
     json!(Report {
@@ -233,6 +249,7 @@ pub(super) fn entry_json(
             .collect()),
         basis: entry.basis.as_ref(),
         allowed: remedies,
+        openclaw_sessions: sessions,
     })
     .to_string()
 }

@@ -75,6 +75,9 @@ pub(super) enum Command {
         /// Print one line of JSON
         #[arg(long)]
         json: bool,
+        /// Name the OpenClaw session of each sandbox, as the openclaw command lists them
+        #[arg(long)]
+        openclaw: bool,
     },
     /// Decide a ledger's history again under another catalog
     ///

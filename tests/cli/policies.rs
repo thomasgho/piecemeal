@@ -1,4 +1,4 @@
-use crate::support::command::{installed, on_ledger, refused, report, status};
+use crate::support::command::{installed, on_ledger, refused, report, status, write_script};
 use crate::support::gateway;
 use crate::support::{CATALOG, PLAN, Scratch};
 use crate::support::{CUSTOMERS, DOCS};
@@ -436,6 +436,47 @@ fn explains_what_would_be_allowed() {
     let asked = "a policy for customers.internal.test:443, docs.internal.test:443, \
                  inference.internal.test:443\n";
     assert!(told.contains(asked), "{told}");
+}
+
+#[test]
+fn names_the_openclaw_session_of_each_sandbox() {
+    let ledger = Recorded::new();
+    let scratch = &ledger.scratch;
+    let script = "[ \"$*\" = 'sandbox list --json' ] && cat \"$(dirname \"$0\")/listed\"\n";
+    write_script(&scratch.file("openclaw"), script);
+    let explain = |revision: &str, listed: &str, json: bool| {
+        fs::write(scratch.file("listed"), listed).unwrap();
+        let mut command = Command::new(installed());
+        command.args(["explain", revision, "--openclaw", "--ledger"]);
+        command.arg(ledger.ledger()).args(json.then_some("--json"));
+        let path = format!("{}:/usr/bin:/bin", scratch.file("").display());
+        command.env("PATH", path).output().unwrap()
+    };
+    let text = |revision, listed| String::from_utf8(explain(revision, listed, false).stdout);
+    let listed = r#"{"containers": [
+        {"containerName": "writer", "backendId": "openshell", "sessionKey": "agent:w:main"},
+        {"containerName": "publisher", "backendId": "docker", "sessionKey": "agent:p:main"},
+        {"containerName": "docs", "sessionKey": "agent:d:main"}], "browsers": []}"#;
+    for (revision, named_by) in [("1", "its change"), ("2", "the route")] {
+        let sessions = report(&explain(revision, listed, true))["openclaw_sessions"].clone();
+        assert_eq!(sessions, json!({"writer": "agent:w:main"}), "{named_by}");
+    }
+    let told = text("2", listed).unwrap();
+    assert!(
+        told.ends_with("\nOpenClaw writer  session agent:w:main\n"),
+        "{told}"
+    );
+    let told = text("2", r#"{"containers": []}"#).unwrap();
+    assert!(
+        told.ends_with("\nOpenClaw lists none of these sandboxes\n"),
+        "{told}"
+    );
+    refused(
+        &explain("2", "{}", false),
+        "not an answer this version reads",
+    );
+    let explained = on_ledger(&["explain", "2", "--json"], &ledger.ledger(), "");
+    assert!(report(&explained)["openclaw_sessions"].is_null());
 }
 
 #[test]

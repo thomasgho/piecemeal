@@ -18,7 +18,7 @@ mod server;
 
 pub use adapter::{Adapter, Caller, Snapshot};
 pub use events::{Basis, Event, Mode, places};
-pub use gateway::{NameUse, current_node};
+pub use gateway::{NameUse, bare_name, current_node};
 pub(crate) use policy::Endpoint;
 pub use policy::Policy;
 pub use prune::{DeletedSandbox, OpenshellCommand, PruneReport, prune};

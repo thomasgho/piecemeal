@@ -18,7 +18,7 @@ impl Change {
         edges
     }
 
-    pub(crate) fn names(&self) -> impl Iterator<Item = &String> {
+    pub fn names(&self) -> impl Iterator<Item = &String> {
         self.edges().iter().flatten()
     }
 }
