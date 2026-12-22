@@ -103,12 +103,17 @@ pub(super) fn is_ledger(connection: &Connection) -> Result<bool> {
     let tables: i64 = connection
         .query_row("SELECT count(*) FROM sqlite_schema", [], |row| row.get(0))
         .map_err(Error::ledger)?;
-    let format = (pragma("application_id")?, pragma("user_version")?);
-    if format == (0, 0) && tables == 0 {
+    let (application, format) = (pragma("application_id")?, pragma("user_version")?);
+    if (application, format) == (0, 0) && tables == 0 {
         return Ok(false);
     }
-    if format != (APPLICATION_ID, FORMAT) {
-        return error::ledger("not a ledger this version can read");
+    if application != APPLICATION_ID {
+        return error::ledger("not a ledger");
+    }
+    if format != FORMAT {
+        return error::ledger(format!(
+            "a ledger of format {format}, and this version of piecemeal reads format {FORMAT} only"
+        ));
     }
     Ok(true)
 }

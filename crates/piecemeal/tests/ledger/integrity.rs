@@ -236,7 +236,7 @@ fn rejects_other_files() {
     connection.pragma_update(None, "user_version", 2).unwrap();
     refused(
         &on_ledger(&["status"], &later, ""),
-        "not a ledger this version can read",
+        "a ledger of format 2, and this version of piecemeal reads format 1 only",
     );
 
     let foreign = recorded(&scratch, "foreign.sqlite");
