@@ -12,11 +12,18 @@ RUN curl -fsSLO https://static.rust-lang.org/rustup/archive/1.29.4/x86_64-unknow
   && chmod +x rustup-init \
   && ./rustup-init -y --profile minimal --default-toolchain none \
   && rustup show active-toolchain || rustup toolchain install
+RUN about=cargo-about-0.9.3-x86_64-unknown-linux-musl \
+  && curl -fsSLO "https://github.com/EmbarkStudios/cargo-about/releases/download/0.9.3/$about.tar.gz" \
+  && echo "3ad1e94ea1e63d69d1961f4fb15ccbbe9575d906111f96d2cb4dce6df48f71b4  $about.tar.gz" | sha256sum --check \
+  && tar -xzf "$about.tar.gz" && install "$about/cargo-about" /usr/local/bin/
 WORKDIR /src
 COPY . .
 RUN make build
 COPY --from=nfpm /usr/bin/nfpm /usr/local/bin/nfpm
-RUN cp /opt/lean/LICENSES dist/LICENSES-lean && packaging/package.sh
+RUN cp /opt/lean/LICENSES dist/LICENSES-lean \
+  && cargo about generate --locked -c packaging/about.toml -m crates/piecemeal/Cargo.toml \
+    packaging/about.hbs -o dist/LICENSES-rust \
+  && packaging/package.sh
 
 FROM scratch
 COPY --from=build /src/dist/packages /

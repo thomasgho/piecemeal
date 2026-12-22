@@ -20,6 +20,8 @@ contents:
     dst: /usr/share/doc/piecemeal/LICENSE
   - src: dist/LICENSES-lean
     dst: /usr/share/doc/piecemeal/LICENSES-lean
+  - src: dist/LICENSES-rust
+    dst: /usr/share/doc/piecemeal/LICENSES-rust
 overrides:
   deb:
     depends:
