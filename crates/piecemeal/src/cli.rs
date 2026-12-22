@@ -16,6 +16,7 @@ use piecemeal::ledger::{self, LedgerFile, Verified};
 use piecemeal::openclaw::Installation;
 use piecemeal::openshell::Mode;
 use piecemeal::{Kernel, PROTOCOL};
+use state::{StateDirectory, catalog_or_default};
 use std::fs::File;
 use std::io::{self, Write};
 use std::path::Path;
@@ -43,13 +44,13 @@ pub fn run() -> Result<ExitCode> {
             };
             decide::record(input.input(), &ledger, create, json)
         }
-        Command::Status { ledger, json } => inspect::status(&ledger.file(), json),
+        Command::Status { ledger, json } => inspect::status(&ledger.file()?, json),
         Command::Explain {
             revision,
             ledger,
             json,
             openclaw,
-        } => inspect::explain(revision as usize, &ledger.file(), json, openclaw),
+        } => inspect::explain(revision as usize, &ledger.file()?, json, openclaw),
         Command::Rebase {
             ledger,
             state,
@@ -80,18 +81,20 @@ pub fn run() -> Result<ExitCode> {
                 expected_head,
                 trace: trace.as_deref(),
             };
-            serve::serve(&served, &options)
+            serve::serve(&served.resolve()?, &options)
         }
-        Command::GatewayConfig { state, enforce } => serve::gateway_config(&state, mode(enforce)),
-        Command::Prune { served, gateway } => prune::prune(&served, &gateway),
-        Command::OpenclawCheck { catalog } => openclaw_check(&catalog),
+        Command::GatewayConfig { state, enforce } => {
+            serve::gateway_config(&StateDirectory::or_default(state)?, mode(enforce))
+        }
+        Command::Prune { served, gateway } => prune::prune(&served.resolve()?, &gateway),
+        Command::OpenclawCheck { catalog } => openclaw_check(&catalog_or_default(catalog)?),
         Command::Release {
             file,
             digest,
             to,
             reason,
             served,
-        } => release::release(&served, &file, digest.as_deref(), &to, &reason),
+        } => release::release(&served.resolve()?, &file, digest.as_deref(), &to, &reason),
     }
 }
 

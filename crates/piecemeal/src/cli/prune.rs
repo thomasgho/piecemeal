@@ -1,4 +1,4 @@
-use super::args::ServedArgs;
+use super::args::Served;
 use super::state::StateDirectory;
 use super::{in_file, print, read_catalog};
 use piecemeal::Kernel;
@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-pub(super) fn prune(served: &ServedArgs, gateway: &str) -> Result<ExitCode> {
+pub(super) fn prune(served: &Served, gateway: &str) -> Result<ExitCode> {
     let ledger = StateDirectory::ledger_in(&served.state);
     if !ledger.exists() {
         return in_file(&ledger, error::invalid("there is no ledger here"));

@@ -1,5 +1,6 @@
 use super::in_file;
 use piecemeal::error::{self, Error, Result};
+use std::env;
 use std::fs::{self, DirBuilder, File, TryLockError};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -12,7 +13,27 @@ pub(super) struct Lock {
     _file: File,
 }
 
+/// Where the user service keeps its files: XDG_STATE_HOME or XDG_CONFIG_HOME, then a place in HOME.
+fn service_home(variable: &str, in_home: &str) -> Result<PathBuf> {
+    let set = env::var_os(variable).map(PathBuf::from);
+    let home = || env::var_os("HOME").map(|home| Path::new(&home).join(in_home));
+    let home = set.filter(|path| path.is_absolute()).or_else(home);
+    let home = home.ok_or_else(|| Error::invalid(format!("neither {variable} nor HOME is set")))?;
+    Ok(home.join("piecemeal"))
+}
+
+pub(super) fn catalog_or_default(given: Option<PathBuf>) -> Result<PathBuf> {
+    given.map_or_else(
+        || Ok(service_home("XDG_CONFIG_HOME", ".config")?.join("piecemeal.yaml")),
+        Ok,
+    )
+}
+
 impl StateDirectory {
+    pub(super) fn or_default(given: Option<PathBuf>) -> Result<PathBuf> {
+        given.map_or_else(|| service_home("XDG_STATE_HOME", ".local/state"), Ok)
+    }
+
     pub(super) fn ledger_in(directory: &Path) -> PathBuf {
         directory.join(LEDGER)
     }

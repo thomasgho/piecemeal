@@ -1,6 +1,7 @@
-use super::state::StateDirectory;
+use super::state::{StateDirectory, catalog_or_default};
 use clap::{ArgGroup, Args, Parser, Subcommand};
 use piecemeal::decider::ExpectedNode;
+use piecemeal::error::Result;
 use piecemeal::ledger::LedgerFile;
 use std::path::PathBuf;
 
@@ -60,7 +61,7 @@ pub(super) enum Command {
     /// Show the grants in force and what a secret could have reached
     Status {
         #[command(flatten)]
-        ledger: RequiredLedgerArgs,
+        ledger: InspectedLedgerArgs,
         /// Print one line of JSON
         #[arg(long)]
         json: bool,
@@ -71,7 +72,7 @@ pub(super) enum Command {
         #[arg(value_parser = clap::value_parser!(u32).range(1..))]
         revision: u32,
         #[command(flatten)]
-        ledger: RequiredLedgerArgs,
+        ledger: InspectedLedgerArgs,
         /// Print one line of JSON
         #[arg(long)]
         json: bool,
@@ -129,9 +130,9 @@ pub(super) enum Command {
     },
     /// Print what to add to the gateway's configuration, so that it asks serve
     GatewayConfig {
-        /// The directory that serve is given
+        /// The directory that serve is given [default: $XDG_STATE_HOME/piecemeal]
         #[arg(long, value_name = "DIR")]
-        state: PathBuf,
+        state: Option<PathBuf>,
         /// As given to serve. The gateway then refuses operations while serve is not running
         #[arg(long)]
         enforce: bool,
@@ -154,9 +155,10 @@ pub(super) enum Command {
     /// provider of the model and a workspace that agents share can carry data past every
     /// sandbox policy.
     OpenclawCheck {
-        /// What each place is that an agent could reach
-        #[arg(long, value_name = "FILE", default_value = "piecemeal.yaml")]
-        catalog: PathBuf,
+        /// What each place is that an agent could reach [default:
+        /// $XDG_CONFIG_HOME/piecemeal/piecemeal.yaml]
+        #[arg(long, value_name = "FILE")]
+        catalog: Option<PathBuf>,
     },
     /// Release a file that you reviewed, for one sink
     ///
@@ -260,11 +262,12 @@ impl LedgerArgs {
 }
 
 #[derive(Debug, Args)]
-#[command(group = ArgGroup::new("one_ledger").args(["ledger", "state"]).required(true))]
-pub(super) struct RequiredLedgerArgs {
+#[command(group = ArgGroup::new("one_ledger").args(["ledger", "state"]))]
+pub(super) struct InspectedLedgerArgs {
     #[arg(long, value_name = "FILE")]
     ledger: Option<PathBuf>,
-    /// The directory of a served gateway, for the ledger in it
+    /// The directory of a served gateway, for the ledger in it [default:
+    /// $XDG_STATE_HOME/piecemeal]
     #[arg(long, value_name = "DIR")]
     state: Option<PathBuf>,
     /// Stop unless the ledger has this head
@@ -272,26 +275,44 @@ pub(super) struct RequiredLedgerArgs {
     expected_head: Option<String>,
 }
 
-impl RequiredLedgerArgs {
-    pub(super) fn file(self) -> LedgerFile {
-        let args = LedgerArgs {
-            ledger: self.ledger,
-            state: self.state,
-            expected_head: self.expected_head,
+impl InspectedLedgerArgs {
+    pub(super) fn file(self) -> Result<LedgerFile> {
+        let path = match self.ledger {
+            Some(ledger) => ledger,
+            None => StateDirectory::ledger_in(&StateDirectory::or_default(self.state)?),
         };
-        args.file().expect("clap requires one of the two")
+        Ok(LedgerFile {
+            path,
+            expected_head: self.expected_head,
+        })
     }
 }
 
-/// The files of a served gateway.
+/// The files of a served gateway. The defaults are the user service's.
 #[derive(Debug, Args)]
 pub(super) struct ServedArgs {
-    /// The directory that holds the gateway's ledger and releases
+    /// The directory that holds the gateway's ledger and releases [default:
+    /// $XDG_STATE_HOME/piecemeal]
     #[arg(long, value_name = "DIR")]
+    state: Option<PathBuf>,
+    /// What each place is that a sandbox could reach [default:
+    /// $XDG_CONFIG_HOME/piecemeal/piecemeal.yaml]
+    #[arg(long, value_name = "FILE")]
+    catalog: Option<PathBuf>,
+}
+
+pub(super) struct Served {
     pub(super) state: PathBuf,
-    /// What each place is that a sandbox could reach
-    #[arg(long, value_name = "FILE", default_value = "piecemeal.yaml")]
     pub(super) catalog: PathBuf,
+}
+
+impl ServedArgs {
+    pub(super) fn resolve(self) -> Result<Served> {
+        Ok(Served {
+            state: StateDirectory::or_default(self.state)?,
+            catalog: catalog_or_default(self.catalog)?,
+        })
+    }
 }
 
 #[cfg(test)]
@@ -343,7 +364,7 @@ mod tests {
     fn ledger_from_file_or_state() {
         let ledger = |line: &str| match parse(line).unwrap() {
             Command::Check { ledger, .. } => ledger.file().map(|file| file.path),
-            Command::Status { ledger, .. } => Some(ledger.file().path),
+            Command::Status { ledger, .. } => Some(ledger.file().unwrap().path),
             other => panic!("{other:?}"),
         };
         assert_eq!(ledger("check p"), None);
@@ -365,7 +386,7 @@ mod tests {
             ("check", "<PLAN|--policy <FILE>>"),
             ("check p --expected-head h", "--ledger <FILE>|--state <DIR>"),
             ("check p --ledger l --state d", "cannot be used with"),
-            ("status", "--ledger <FILE>|--state <DIR>"),
+            ("status --ledger l --state d", "cannot be used with"),
             (
                 "record p --ledger l --create --expected-head h",
                 "cannot be used with",

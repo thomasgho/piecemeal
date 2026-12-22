@@ -1,4 +1,4 @@
-use super::args::ServedArgs;
+use super::args::Served;
 use super::state::{StateDirectory, owner};
 use super::{in_file, print, read_catalog};
 use piecemeal::Kernel;
@@ -12,7 +12,7 @@ use std::path::Path;
 use std::process::ExitCode;
 
 pub(super) fn release(
-    served: &ServedArgs,
+    served: &Served,
     file: &Path,
     digest: Option<&str>,
     sink: &str,

@@ -139,3 +139,47 @@ fn doctor_detects_broken_kernels() {
     fs::remove_file(installed.kernel()).unwrap();
     installed.doctor_fails("cannot start");
 }
+
+#[test]
+fn defaults_to_the_service_directories() {
+    let installed = Installation::debug();
+    let home = installed.scratch.file("home");
+    let run = |args: &[&str], state: Option<&str>, home: Option<&Path>| {
+        let mut command = Command::new(installed.scratch.file("bin/piecemeal"));
+        command.args(args).current_dir(installed.work());
+        command.env_remove("HOME").env_remove("XDG_STATE_HOME");
+        command.env_remove("XDG_CONFIG_HOME");
+        command.envs(home.map(|home| ("HOME", home)));
+        command.envs(state.map(|state| ("XDG_STATE_HOME", state)));
+        let output = command.output().unwrap();
+        [output.stdout, output.stderr].concat()
+    };
+    let socket = |state: Option<&str>| {
+        let said = run(&["gateway-config"], state, Some(&home));
+        let said = String::from_utf8(said).unwrap();
+        let path = said.split('"').find(|part| part.ends_with(".sock"));
+        PathBuf::from(path.unwrap().trim_start_matches("unix://"))
+    };
+    let in_home = home.join(".local/state/piecemeal/interceptor.sock");
+    assert_eq!(socket(None), in_home);
+    assert_eq!(socket(Some("relative")), in_home);
+    let elsewhere = installed.scratch.file("state");
+    let set = socket(Some(elsewhere.to_str().unwrap()));
+    assert_eq!(set, elsewhere.join("piecemeal/interceptor.sock"));
+
+    let said = |args: &[&str], home| String::from_utf8(run(args, None, home)).unwrap();
+    let ledger = home.join(".local/state/piecemeal/ledger.sqlite");
+    let status = said(&["status"], Some(&home));
+    assert!(
+        status.contains(&format!("{}: there is no ledger", ledger.display())),
+        "{status}"
+    );
+    let catalog = home.join(".config/piecemeal/piecemeal.yaml");
+    let check = said(&["openclaw-check"], Some(&home));
+    assert!(check.contains(&catalog.display().to_string()), "{check}");
+    let unset = said(&["status"], None);
+    assert!(
+        unset.contains("neither XDG_STATE_HOME nor HOME is set"),
+        "{unset}"
+    );
+}

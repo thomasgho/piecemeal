@@ -1,4 +1,4 @@
-use super::args::ServedArgs;
+use super::args::Served;
 use super::state::StateDirectory;
 use super::{in_file, print, read_catalog};
 use piecemeal::Kernel;
@@ -17,7 +17,7 @@ pub(super) struct Options<'a> {
     pub(super) trace: Option<&'a Path>,
 }
 
-pub(super) fn serve(served: &ServedArgs, options: &Options) -> Result<ExitCode> {
+pub(super) fn serve(served: &Served, options: &Options) -> Result<ExitCode> {
     in_file(&served.state, check_history(&served.state, options.create))?;
     let catalog = read_catalog(&served.catalog)?;
     let kernel = Kernel::bundled()?;
