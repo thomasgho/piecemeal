@@ -1,12 +1,12 @@
-use crate::support::Scratch;
 use crate::support::command::{installed, write_script};
+use crate::support::{CATALOG_PATH, Scratch};
 use std::fs;
 use std::process::Command;
 
 const AGENTS: &str = r#"[{"id": "main"}]"#;
 const SAFE: &str = r#"{"sandbox": {"mode": "all", "backend": "openshell",
     "sessionIsSandboxed": true, "effectiveHostWorkspaceRoot": "/w",
-    "tools": {"allow": ["exec", "read", "session_status", "github_read"],
+    "tools": {"allow": ["exec", "read", "session_status", "skills_read", "tool_search", "tool_describe", "dispatch_action", "github_read"],
     "deny": ["browser", "github_read"]}},
     "elevated": {"allowedByConfig": false, "alwaysAllowedByConfig": false}}"#;
 const MODELS: &str = r#"{"resolvedDefault": "local/m", "imageModel": null,
@@ -40,7 +40,7 @@ fn check(
     write_script(&openclaw, script);
     let path = format!("{}:/usr/bin:/bin", scratch.file("").display());
     let output = Command::new(installed())
-        .args(["openclaw-check", "--catalog", "examples/piecemeal.yaml"])
+        .args(["openclaw-check", "--catalog", CATALOG_PATH])
         .env("PATH", path)
         .output()
         .unwrap();
@@ -94,7 +94,10 @@ fn warns_of_what_passes_the_gateway() {
             "may carry data past it: github_search, brand_new",
         ),
         (
-            explained(r#"["exec", "read", "session_status", "github_read"]"#, "[]"),
+            explained(
+                r#"["exec", "read", "session_status", "skills_read", "tool_search", "tool_describe", "dispatch_action", "github_read"]"#,
+                "[]",
+            ),
             "allows every tool",
         ),
         (

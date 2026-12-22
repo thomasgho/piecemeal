@@ -18,13 +18,18 @@ const SANDBOXED_TOOLS: [&str; 8] = [
     "view_image",
     "write",
 ];
-/// These say something of the agent's own session, to that agent.
-const OWN_SESSION_TOOLS: [&str; 6] = [
+/// These say something of the agent's own session, read configured static skills, or discover
+/// and dispatch tools the session's policy already allows.
+const OWN_SESSION_TOOLS: [&str; 10] = [
     "create_goal",
+    "dispatch_action",
     "get_goal",
     "session_project",
     "session_status",
     "sessions_yield",
+    "skills_read",
+    "tool_describe",
+    "tool_search",
     "update_goal",
 ];
 

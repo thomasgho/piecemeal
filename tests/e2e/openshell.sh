@@ -15,8 +15,8 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 run=${PIECEMEAL_E2E_RUN:-/tmp/piecemeal-e2e}
 piecemeal=$root/dist/bin/piecemeal
-example=$root/crates/piecemeal/examples
-catalog=${PIECEMEAL_E2E_CATALOG:-$example/piecemeal.yaml}
+example=$root/examples
+catalog=${PIECEMEAL_E2E_CATALOG:-$example/catalog.yaml}
 ledger=$run/piecemeal/ledger.sqlite
 image=${PIECEMEAL_E2E_IMAGE:-docker.io/library/fedora:43}
 export XDG_CONFIG_HOME=$run/config XDG_STATE_HOME=$run/state
@@ -151,10 +151,10 @@ delete_providers() { # a provider cannot be deleted while a sandbox has it, nor 
 
 scenario() {
   local reader=$run/reader.yaml name
-  sed '/^  collector:/,$d' "$example/publisher.yaml" > "$reader"
+  sed '/^  collector:/,$d' "$example/publisher-policy.yaml" > "$reader"
   printf 'version: 1\nnetwork_policies: {}\n' > "$run/none.yaml"
   { printf 'version: 1\nnetwork_policies:\n'
-    sed -n '/^  collector:/,$p' "$example/publisher.yaml"; } > "$run/sender.yaml"
+    sed -n '/^  collector:/,$p' "$example/publisher-policy.yaml"; } > "$run/sender.yaml"
 
   # Sandboxes a run that was cut short left behind were not created through this
   # interceptor, and their names would be taken.
@@ -165,10 +165,10 @@ scenario() {
 
   # Every creation the gateway is allowed and every sandbox it reports is an entry, so
   # each step waits for the report of the one before it.
-  create writer "$example/writer.yaml"
+  create writer "$example/writer-policy.yaml"
   await_created 1
   await_revision 3
-  denied PM001 openshell sandbox create --name publisher --policy "$example/publisher.yaml" \
+  denied PM001 openshell sandbox create --name publisher --policy "$example/publisher-policy.yaml" \
     --from "$image" -- sleep 600
   await_revision 4
   create reader "$reader"

@@ -13,7 +13,7 @@ contents:
     dst: /usr/libexec/piecemeal/kernel
   - src: packaging/piecemeal.service
     dst: /usr/lib/systemd/user/piecemeal.service
-  - src: crates/piecemeal/examples
+  - src: examples
     dst: /usr/share/piecemeal/examples
     type: tree
   - src: LICENSE

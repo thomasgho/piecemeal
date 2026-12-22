@@ -11,9 +11,9 @@ use='
   piecemeal --version
   piecemeal doctor
   piecemeal init
-  piecemeal record --ledger try.sqlite --create --new-sandbox writer --policy writer.yaml
+  piecemeal record --ledger try.sqlite --create --new-sandbox writer --policy writer-policy.yaml
   status=0
-  piecemeal check --ledger try.sqlite --new-sandbox publisher --policy publisher.yaml > result ||
+  piecemeal check --ledger try.sqlite --new-sandbox publisher --policy publisher-policy.yaml > result ||
     status=$?
   [ "$status" = 1 ]
   grep -q "customer-data → writer → docs → publisher → release-collector" result

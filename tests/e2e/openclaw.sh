@@ -70,7 +70,7 @@ files() {
   cat > "$run/catalog.yaml" << EOF
 version: 1
 fleet: demonstration
-secret:
+secrets:
   customer-data:
     endpoint: http://host.openshell.internal:$customers
 stores:

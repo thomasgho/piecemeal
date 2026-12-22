@@ -1,5 +1,5 @@
 use crate::support::command::{on_ledger, refused, status};
-use crate::support::{NEXT_PLAN, PLAN, Scratch};
+use crate::support::{CATALOG_PATH, NEXT_PLAN, PLAN, Scratch, top};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -134,9 +134,9 @@ const WRITER: [&str; 8] = [
     "--new-sandbox",
     "writer",
     "--policy",
-    "examples/writer.yaml",
+    top!("examples/writer-policy.yaml"),
     "--catalog",
-    "examples/piecemeal.yaml",
+    CATALOG_PATH,
 ];
 
 #[test]

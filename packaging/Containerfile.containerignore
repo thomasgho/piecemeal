@@ -4,6 +4,7 @@
 !LICENSE
 !Makefile
 !crates
+!examples
 !kernel
 !packaging
 !rust-toolchain.toml

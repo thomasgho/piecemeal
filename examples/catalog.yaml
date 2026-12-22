@@ -1,6 +1,6 @@
 version: 1
-fleet: release
-secret:
+fleet: example
+secrets:
   customer-data:
     endpoint: https://customers.internal.test:443
 stores:

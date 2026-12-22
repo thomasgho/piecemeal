@@ -1,7 +1,7 @@
 use crate::support::command::installed;
 use crate::support::gateway::create;
 use crate::support::served::{Served, structure};
-use crate::support::{COLLECTOR, CUSTOMERS, DOCS, scratch_ledger};
+use crate::support::{CATALOG_PATH, COLLECTOR, CUSTOMERS, DOCS, scratch_ledger};
 use piecemeal::openshell::proto::interceptor_evaluation::Phase;
 use piecemeal::openshell::proto::{
     DescribeRequest, GatewayInterceptorPhase, InterceptorEvaluation, PeerMetadata,
@@ -333,7 +333,7 @@ fn state_is_private() {
     let ledger = fs::metadata(state.join("ledger.sqlite")).unwrap();
     assert_eq!(ledger.permissions().mode() & 0o777, 0o600);
     fs::set_permissions(&state, fs::Permissions::from_mode(0o750)).unwrap();
-    let message = refuses_to_serve(&state, "examples/piecemeal.yaml");
+    let message = refuses_to_serve(&state, CATALOG_PATH);
     assert!(message.contains("open to other users"), "{message}");
 }
 
@@ -344,7 +344,7 @@ fn detects_replaced_ledger() {
         served.evaluate("CreateSandbox", "user", create(name, &[DOCS]))
     };
     assert!(made(&served, "a").allowed);
-    let catalog = "examples/piecemeal.yaml";
+    let catalog = CATALOG_PATH;
     let state = served.stop();
     let ledger = state.join("ledger.sqlite");
     let older = fs::read(&ledger).unwrap();
@@ -397,13 +397,13 @@ fn advisory_mode_only_logs() {
     fs::set_permissions(&trace, fs::Permissions::from_mode(0o644)).unwrap();
     let flags = [
         "--catalog",
-        "examples/piecemeal.yaml",
+        CATALOG_PATH,
         "--trace",
         trace.to_str().unwrap(),
     ];
     assert!(refuses_with(&state, &flags).contains("open to other users"));
     fs::set_permissions(&trace, fs::Permissions::from_mode(0o600)).unwrap();
-    let catalog = "examples/piecemeal.yaml";
+    let catalog = CATALOG_PATH;
     let lost = refuses_to_serve(&state.join("elsewhere"), catalog);
     assert!(lost.contains("there is no history here"), "{lost}");
     assert!(!state.join("elsewhere").exists());
@@ -423,7 +423,7 @@ fn advisory_mode_only_logs() {
             .code(),
         Some(2)
     );
-    let message = refuses_to_serve(&state, "examples/piecemeal.yaml");
+    let message = refuses_to_serve(&state, CATALOG_PATH);
     assert!(message.contains("started in advisory mode"), "{message}");
     let traced: Vec<Value> = fs::read_to_string(&trace)
         .unwrap()
@@ -441,7 +441,7 @@ fn advisory_mode_only_logs() {
 
 #[test]
 fn rebases_served_ledger() {
-    let catalog = "examples/piecemeal.yaml";
+    let catalog = CATALOG_PATH;
     let served = Served::start("rebased", &["--enforce"]);
     let agent = |served: &Served, hosts: &[&str]| {
         served.evaluate("CreateSandbox", "user", create("agent", hosts))
@@ -467,7 +467,7 @@ fn rebases_served_ledger() {
             .output()
             .unwrap()
     };
-    let config = "examples/piecemeal.yaml";
+    let config = CATALOG_PATH;
     fs::rename(served.socket(), served.state.join("moved.sock")).unwrap();
     let second = refuses_to_serve(&served.state, config);
     assert!(

@@ -1,5 +1,5 @@
 use crate::support::command::{installed, on_ledger, refused, status};
-use crate::support::{Scratch, kernel};
+use crate::support::{CATALOG, Scratch, kernel};
 use piecemeal::catalog::Catalog;
 use piecemeal::openshell::{Adapter, Mode};
 use sha2::{Digest, Sha256};
@@ -11,10 +11,10 @@ use std::process::{Command, Output};
 fn releases_a_file() {
     let scratch = Scratch::new("release");
     let state = scratch.file("state");
-    let catalog = scratch.file("piecemeal.yaml");
+    let catalog = scratch.file("catalog.yaml");
     let endpoint = "    endpoint: https://collector.public.test:443";
     let serving = format!("{endpoint}\n    releases: https://releases.internal.test");
-    let listed = include_str!("../../examples/piecemeal.yaml").replace(endpoint, &serving);
+    let listed = CATALOG.replace(endpoint, &serving);
     fs::write(&catalog, listed).unwrap();
     let notes = scratch.file("notes.md");
     fs::write(&notes, "release notes\n").unwrap();

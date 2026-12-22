@@ -5,9 +5,9 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::graph::Edge;
 use std::collections::BTreeSet;
 
-const CATALOG: &str = include_str!("../../../examples/piecemeal.yaml");
-const WRITER: &str = include_str!("../../../examples/writer.yaml");
-const PUBLISHER: &str = include_str!("../../../examples/publisher.yaml");
+const CATALOG: &str = include_str!("../../../../../examples/catalog.yaml");
+const WRITER: &str = include_str!("../../../../../examples/writer-policy.yaml");
+const PUBLISHER: &str = include_str!("../../../../../examples/publisher-policy.yaml");
 
 fn is_unresolved(error: &Error) -> bool {
     error.kind() == ErrorKind::Unresolved

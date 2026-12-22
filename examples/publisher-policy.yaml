@@ -11,8 +11,5 @@ network_policies:
     endpoints:
       - host: collector.public.test
         port: 443
-        protocol: rest
-        enforcement: enforce
-        access: read-write
     binaries:
       - path: /usr/bin/curl

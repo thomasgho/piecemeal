@@ -162,9 +162,18 @@ fn openclaw_check(catalog: &Path) -> Result<ExitCode> {
 
 fn init() -> Result<ExitCode> {
     let files = [
-        ("piecemeal.yaml", include_str!("../examples/piecemeal.yaml")),
-        ("writer.yaml", include_str!("../examples/writer.yaml")),
-        ("publisher.yaml", include_str!("../examples/publisher.yaml")),
+        (
+            "catalog.yaml",
+            include_str!("../../../examples/catalog.yaml"),
+        ),
+        (
+            "writer-policy.yaml",
+            include_str!("../../../examples/writer-policy.yaml"),
+        ),
+        (
+            "publisher-policy.yaml",
+            include_str!("../../../examples/publisher-policy.yaml"),
+        ),
     ];
     let exists = |name: &str| Path::new(name).symlink_metadata().is_ok();
     if let Some((name, _)) = files.iter().find(|(name, _)| exists(name)) {
@@ -177,9 +186,9 @@ fn init() -> Result<ExitCode> {
             .in_file(Path::new(name))?;
     }
     print(
-        "Created piecemeal.yaml, which says what each place is, and two sandbox policies.\n\
+        "Created catalog.yaml, which says what each place is, and two sandbox policies.\n\
          Neither leaks alone. After the first, the second is refused (exit 1):\n  \
-         piecemeal record --ledger try.sqlite --create --new-sandbox writer --policy writer.yaml\n  \
-         piecemeal check --ledger try.sqlite --new-sandbox publisher --policy publisher.yaml",
+         piecemeal record --ledger try.sqlite --create --new-sandbox writer --policy writer-policy.yaml\n  \
+         piecemeal check --ledger try.sqlite --new-sandbox publisher --policy publisher-policy.yaml",
     )
 }

@@ -79,7 +79,11 @@ fn init_never_overwrites() {
     let work = installed.work();
     assert!(installed.run(&["doctor"]).status.success());
     assert!(installed.run(&["init"]).status.success());
-    for name in ["piecemeal.yaml", "writer.yaml", "publisher.yaml"] {
+    for name in [
+        "catalog.yaml",
+        "writer-policy.yaml",
+        "publisher-policy.yaml",
+    ] {
         assert!(exists(&work, name), "{name}");
     }
     let ledger = ["--ledger", "try.sqlite"];
@@ -88,19 +92,24 @@ fn init_never_overwrites() {
         "--new-sandbox",
         "writer",
         "--policy",
-        "writer.yaml",
+        "writer-policy.yaml",
     ];
     let recorded = installed.run(&[&["record"], &ledger[..], &writer].concat());
     assert!(recorded.status.success());
-    let publisher = ["--new-sandbox", "publisher", "--policy", "publisher.yaml"];
+    let publisher = [
+        "--new-sandbox",
+        "publisher",
+        "--policy",
+        "publisher-policy.yaml",
+    ];
     let checked = installed.run(&[&["check"], &ledger[..], &publisher].concat());
     assert_eq!(checked.status.code(), Some(1));
     let route = "customer-data → writer → docs → publisher → release-collector";
     assert!(String::from_utf8(checked.stdout).unwrap().contains(route));
 
-    fs::remove_file(work.join("writer.yaml")).unwrap();
+    fs::remove_file(work.join("writer-policy.yaml")).unwrap();
     assert!(!installed.run(&["init"]).status.success());
-    assert!(!exists(&work, "writer.yaml"));
+    assert!(!exists(&work, "writer-policy.yaml"));
 }
 
 #[test]
@@ -174,7 +183,7 @@ fn defaults_to_the_service_directories() {
         status.contains(&format!("{}: there is no ledger", ledger.display())),
         "{status}"
     );
-    let catalog = home.join(".config/piecemeal/piecemeal.yaml");
+    let catalog = home.join(".config/piecemeal/catalog.yaml");
     let check = said(&["openclaw-check"], Some(&home));
     assert!(check.contains(&catalog.display().to_string()), "{check}");
     let unset = said(&["status"], None);

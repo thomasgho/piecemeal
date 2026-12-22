@@ -154,9 +154,12 @@ pub(super) enum Command {
     /// Asks the openclaw command how each agent is set up. Tools that run on the host, the
     /// provider of the model and a workspace that agents share can carry data past every
     /// sandbox policy.
+    ///
+    /// To give sandboxed sessions the piecemeal refusal skill, add this installation's skills
+    /// directory (such as /usr/share/piecemeal/skills) to skills.load.extraDirs in openclaw.json.
     OpenclawCheck {
         /// What each place is that an agent could reach [default:
-        /// $XDG_CONFIG_HOME/piecemeal/piecemeal.yaml]
+        /// $XDG_CONFIG_HOME/piecemeal/catalog.yaml]
         #[arg(long, value_name = "FILE")]
         catalog: Option<PathBuf>,
     },
@@ -200,7 +203,7 @@ pub(super) struct InputArgs {
     #[arg(
         long,
         value_name = "FILE",
-        default_value = "piecemeal.yaml",
+        default_value = "catalog.yaml",
         requires = "policy"
     )]
     catalog: PathBuf,
@@ -296,7 +299,7 @@ pub(super) struct ServedArgs {
     #[arg(long, value_name = "DIR")]
     state: Option<PathBuf>,
     /// What each place is that a sandbox could reach [default:
-    /// $XDG_CONFIG_HOME/piecemeal/piecemeal.yaml]
+    /// $XDG_CONFIG_HOME/piecemeal/catalog.yaml]
     #[arg(long, value_name = "FILE")]
     catalog: Option<PathBuf>,
 }
@@ -352,7 +355,7 @@ mod tests {
         };
         assert_eq!(
             input("check --sandbox a --policy p"),
-            policy("a", ExpectedNode::Existing, "piecemeal.yaml")
+            policy("a", ExpectedNode::Existing, "catalog.yaml")
         );
         assert_eq!(
             input("check --new-sandbox a --policy p --catalog c"),

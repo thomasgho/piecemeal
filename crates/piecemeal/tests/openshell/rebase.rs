@@ -69,8 +69,8 @@ fn rebases_history() {
     ));
 
     let listing = CATALOG.replace(
-        "secret:",
-        "secret:\n  more:\n    endpoint: https://x.example",
+        "secrets:",
+        "secrets:\n  more:\n    endpoint: https://x.example",
     );
     let listing = Catalog::read(listing.as_bytes()).unwrap();
     let refused = ledger.with_file_name("listing.sqlite");
@@ -357,7 +357,7 @@ fn rebase_never_cleans_a_place() {
 
     let secret = CATALOG
         .replace(&format!("  {docs}\n"), "  wiki:\n    endpoint: https://wiki.test\n")
-        .replace("secret:\n", "secret:\n  docs:\n    endpoint: https://docs.internal.test\n    also: [https://mirror.test]\n");
+        .replace("secrets:\n", "secrets:\n  docs:\n    endpoint: https://docs.internal.test\n    also: [https://mirror.test]\n");
     let between = rebase(&recorded, "between", &secret).unwrap();
     let moved = mirrored.replace(CUSTOMERS, "new.internal.test");
     let error = rebase(&history(&between), "back", &moved).unwrap_err();
@@ -371,8 +371,8 @@ fn rebase_never_cleans_a_place() {
     let split = CATALOG
         .replace(docs, "docs:\n    endpoint: https://docs.internal.test")
         .replace(
-            "secret:\n",
-            "secret:\n  archive:\n    endpoint: https://mirror.test\n",
+            "secrets:\n",
+            "secrets:\n  archive:\n    endpoint: https://mirror.test\n",
         );
     let apart = rebase(&recorded, "apart", &split).unwrap();
     let archive = split

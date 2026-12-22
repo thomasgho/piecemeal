@@ -24,7 +24,7 @@ fn service_home(variable: &str, in_home: &str) -> Result<PathBuf> {
 
 pub(super) fn catalog_or_default(given: Option<PathBuf>) -> Result<PathBuf> {
     given.map_or_else(
-        || Ok(service_home("XDG_CONFIG_HOME", ".config")?.join("piecemeal.yaml")),
+        || Ok(service_home("XDG_CONFIG_HOME", ".config")?.join("catalog.yaml")),
         Ok,
     )
 }

@@ -9,7 +9,7 @@ use std::path::Path;
 
 const CATALOG: &str = "version: 1
 fleet: advice
-secret: {pay: {endpoint: 'https://pay.test'}, hr: {endpoint: 'https://hr.test'}}
+secrets: {pay: {endpoint: 'https://pay.test'}, hr: {endpoint: 'https://hr.test'}}
 stores: {a: {endpoint: 'https://a.test'}, b: {endpoint: 'https://b.test'}}
 sinks: {mail: {endpoint: 'https://mail.out.test'}, blog: {endpoint: 'https://blog.out.test'}}
 default: public

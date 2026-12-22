@@ -1,6 +1,6 @@
 use crate::support::command::{installed, on_ledger, refused, report, status, write_script};
 use crate::support::gateway;
-use crate::support::{CATALOG, PLAN, Scratch};
+use crate::support::{CATALOG, CATALOG_PATH, PLAN, Scratch, top};
 use crate::support::{CUSTOMERS, DOCS};
 use piecemeal::openshell::Caller;
 use serde_json::json;
@@ -41,7 +41,7 @@ impl Recorded {
     fn decide(&self, command: &str, sandbox: [&str; 2], policy: &str, more: &[&str]) -> Output {
         let mut args = vec![command, sandbox[0], sandbox[1], "--policy", policy];
         if !more.contains(&"--catalog") {
-            args.extend(["--catalog", LISTED]);
+            args.extend(["--catalog", CATALOG_PATH]);
         }
         args.extend(more);
         args.push("--json");
@@ -49,9 +49,8 @@ impl Recorded {
     }
 }
 
-const WRITER: &str = "examples/writer.yaml";
-const PUBLISHER: &str = "examples/publisher.yaml";
-const LISTED: &str = "examples/piecemeal.yaml";
+const WRITER: &str = top!("examples/writer-policy.yaml");
+const PUBLISHER: &str = top!("examples/publisher-policy.yaml");
 
 fn new(name: &str) -> [&str; 2] {
     ["--new-sandbox", name]
@@ -145,7 +144,7 @@ fn sandbox_names() {
             "--policy",
             WRITER,
             "--catalog",
-            LISTED,
+            CATALOG_PATH,
         ])
         .output()
         .unwrap();
@@ -178,7 +177,7 @@ fn rejects_other_catalog() {
         "--policy",
         WRITER,
         "--catalog",
-        LISTED,
+        CATALOG_PATH,
     ];
     refused(
         &on_ledger(&mismatched, &plain, ""),
@@ -256,7 +255,7 @@ fn empty_policy_checks_ledger() {
         "--policy",
         &idle,
         "--catalog",
-        LISTED,
+        CATALOG_PATH,
         "--create",
     ];
     refused(
@@ -276,7 +275,7 @@ fn rebases_to_new_file() {
         let out = out.to_str().unwrap();
         on_ledger(&["rebase", "--catalog", catalog, "--out", out], ledger, "")
     };
-    let again = rebase(&ledger.ledger(), LISTED, &rebased);
+    let again = rebase(&ledger.ledger(), CATALOG_PATH, &rebased);
     let said = String::from_utf8_lossy(&again.stdout);
     assert!(again.status.success());
     assert!(said.contains("Decided 1 entries again"), "{said}");
@@ -286,11 +285,11 @@ fn rebases_to_new_file() {
     );
     assert_eq!(status(&rebased)["revision"], 2);
     refused(
-        &rebase(&ledger.ledger(), LISTED, &rebased),
+        &rebase(&ledger.ledger(), CATALOG_PATH, &rebased),
         "there is a ledger here already",
     );
     refused(
-        &rebase(&plain, LISTED, &ledger.scratch.file("never.sqlite")),
+        &rebase(&plain, CATALOG_PATH, &ledger.scratch.file("never.sqlite")),
         "this ledger was not started with a catalog",
     );
     assert!(!ledger.scratch.file("never.sqlite").exists());
@@ -314,7 +313,7 @@ fn check_requires_gateway_names() {
             "--policy",
             PUBLISHER,
             "--catalog",
-            LISTED,
+            CATALOG_PATH,
         ];
         on_ledger(&args, &ledger, "")
     };
@@ -340,7 +339,7 @@ fn approval_names_unlisted_hosts() {
         "--policy",
         &policy,
         "--catalog",
-        LISTED,
+        CATALOG_PATH,
     ];
     let approved = on_ledger(&args, &ledger.ledger(), "");
     assert!(approved.status.success());
@@ -357,8 +356,8 @@ fn release_rule_applies_offline() {
     let ledger = scratch.ledger();
     let endpoint = "    endpoint: https://collector.public.test:443";
     let serving = format!("{endpoint}\n    releases: https://releases.internal.test");
-    let listed = include_str!("../../examples/piecemeal.yaml").replace(endpoint, &serving);
-    let catalog = scratch.file("piecemeal.yaml");
+    let listed = CATALOG.replace(endpoint, &serving);
+    let catalog = scratch.file("catalog.yaml");
     fs::write(&catalog, listed).unwrap();
     let policy = |name: &str, hosts: &[&str]| {
         let path = scratch.file(name);

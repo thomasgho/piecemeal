@@ -58,7 +58,7 @@ impl Fleet {
         let store =
             |name: &str, zone: &str| format!("{name}: {{endpoint: 'https://{name}.{zone}'}}");
         let text = format!(
-            "version: 1\nfleet: generated\nsecret: {{{}}}\nstores: {{{}}}\nsinks: {{{}}}\n\
+            "version: 1\nfleet: generated\nsecrets: {{{}}}\nstores: {{{}}}\nsinks: {{{}}}\n\
              trusted: [{}]\ndefault: public\n",
             entries(Kind::Secret, place),
             entries(Kind::Store, store),
