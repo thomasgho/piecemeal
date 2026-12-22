@@ -106,6 +106,13 @@ fn warns_of_what_passes_the_gateway() {
             "outside its sandbox",
         ),
         (
+            explained(
+                r#""alwaysAllowedByConfig": false"#,
+                r#""alwaysAllowedByConfig": true"#,
+            ),
+            "outside its sandbox",
+        ),
+        (
             check(two, SAFE, MODELS, PROVIDERS, PLUGIN),
             "a and b share the workspace /w",
         ),
@@ -123,6 +130,13 @@ fn warns_of_what_passes_the_gateway() {
         ),
         (
             models("null", r#""far/eyes""#),
+            "to the model provider far.",
+        ),
+        (
+            models(
+                r#""imageFallbacks": []"#,
+                r#""imageFallbacks": ["far/eyes"]"#,
+            ),
             "to the model provider far.",
         ),
         (

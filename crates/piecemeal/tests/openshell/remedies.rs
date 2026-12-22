@@ -81,6 +81,14 @@ fn never_advises_a_deletion_that_ends_nothing() {
 }
 
 #[test]
+fn advises_each_step_once() {
+    let fleet = Fleet::new();
+    assert!(!fleet.create("wide", &["*.internal.test"]));
+    let found = fleet.remedies(revision(&fleet.adapter)).unwrap();
+    assert_eq!(found.without, [["*.internal.test:443"]], "{found:?}");
+}
+
+#[test]
 fn has_none_for_a_sandbox_that_is_gone() {
     let fleet = Fleet::new();
     let ask = |hosts: &[&str]| {

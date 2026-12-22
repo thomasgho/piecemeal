@@ -32,6 +32,7 @@ kernel:
 test: kernel
 	cd kernel && lake test
 	cargo test --locked
+	cargo test --locked --lib --no-default-features
 
 build: kernel
 	install -Dm755 -s kernel/.lake/build/bin/kernel dist/libexec/piecemeal/kernel

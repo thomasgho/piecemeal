@@ -53,6 +53,25 @@ fn rejects_invalid_plans() {
 }
 
 #[test]
+fn needs_sources_sinks_and_steps() {
+    for plan in [
+        "version: 1\nsources: []\nsinks: [z]\nnodes: [x]\nsteps: [{add: [[x, z]]}]",
+        "version: 1\nsources: [x]\nsinks: []\nnodes: [z]\nsteps: [{add: [[x, z]]}]",
+        "version: 1\nsources: [x]\nsinks: [z]\nsteps: []",
+    ] {
+        let result = run(
+            Command::new(env!("CARGO_BIN_EXE_piecemeal")).args(["check", "-"]),
+            plan,
+        );
+        let message = String::from_utf8_lossy(&result.stderr);
+        assert!(
+            message.contains("must all be nonempty"),
+            "{plan}: {message}"
+        );
+    }
+}
+
+#[test]
 fn limits_yaml_aliases() {
     let edges = vec!["[data, node]"; 100].join(", ");
     let repeats = "  - add: *edges\n".repeat(5000);
