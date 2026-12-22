@@ -16,6 +16,9 @@ contents:
   - src: examples
     dst: /usr/share/piecemeal/examples
     type: tree
+  - src: skills
+    dst: /usr/share/piecemeal/skills
+    type: tree
   - src: LICENSE
     dst: /usr/share/doc/piecemeal/LICENSE
   - src: dist/LICENSES-lean

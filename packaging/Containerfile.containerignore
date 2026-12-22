@@ -5,6 +5,7 @@
 !Makefile
 !crates
 !examples
+!skills
 !kernel
 !packaging
 !rust-toolchain.toml

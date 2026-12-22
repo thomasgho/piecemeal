@@ -32,12 +32,14 @@ ubuntu=docker.io/library/ubuntu:22.04
 alma=docker.io/library/almalinux:9
 
 in_container "$ubuntu" 'dpkg --force-depends -i /packages/*.deb
-  dpkg-deb -c /packages/*.deb | grep -q LICENSES-rust || exit 1;' deb &
+  dpkg-deb -c /packages/*.deb | grep -q LICENSES-rust || exit 1
+  test -s /usr/share/piecemeal/skills/piecemeal/SKILL.md || exit 1;' deb &
 in_container "$alma" 'rpm -i --nodeps /packages/*.rpm
-  rpm -qlp /packages/*.rpm | grep -q LICENSES-rust || exit 1;' rpm &
+  rpm -qlp /packages/*.rpm | grep -q LICENSES-rust || exit 1
+  test -s /usr/share/piecemeal/skills/piecemeal/SKILL.md || exit 1;' rpm &
 in_container "$ubuntu" 'mkdir /opt/p; tar -xzf /packages/*.tar.gz -C /opt/p --strip-components=1
   ln -s /opt/p/bin/piecemeal /usr/local/bin/piecemeal
-  test -s /opt/p/LICENSES-rust || exit 1;' archive &
+  test -s /opt/p/LICENSES-rust && test -s /opt/p/skills/piecemeal/SKILL.md || exit 1;' archive &
 failed=0
 for job in $(jobs -p); do wait "$job" || failed=1; done
 exit "$failed"

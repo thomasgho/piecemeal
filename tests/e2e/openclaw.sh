@@ -161,7 +161,8 @@ instance() { # name [provider]: an instance whose sandboxes get the policy of th
   "plugins": {"entries": {"openshell": {"enabled": true, "config": {
     "from": "$image", "mode": "remote", "policy": "$run/$1.yaml",
     "providers": [$provider], "timeoutSeconds": 300}}}},
-  "tools": {"exec": {"mode": "full", "host": "sandbox"}}
+  "tools": {"exec": {"mode": "full", "host": "sandbox"}},
+  "skills": {"load": {"extraDirs": ["$root/skills"]}}
 }
 EOF
 }
@@ -244,6 +245,10 @@ expect() { # what text pattern
 
 scenario() {
   local said writer_box reader_box
+
+  mkdir -p "$run/openclaw/skills"
+  OPENCLAW_STATE_DIR=$run/openclaw/skills OPENCLAW_CONFIG_PATH=$run/openclaw/writer/openclaw.json \
+    "$openclaw" skills info piecemeal | grep 'piecemeal ✓ Ready' > /dev/null
 
   echo '1. The writer reads the customer record and pushes it to the docs repository.'
   said=$(turn writer write)
