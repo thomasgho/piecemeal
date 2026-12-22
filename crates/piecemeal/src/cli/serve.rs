@@ -1,6 +1,6 @@
 use super::args::Served;
 use super::state::StateDirectory;
-use super::{in_file, print, read_catalog};
+use super::{InFile, print, read_catalog};
 use piecemeal::Kernel;
 use piecemeal::error::{self, Error, Result};
 use piecemeal::ledger::LedgerFile;
@@ -18,10 +18,11 @@ pub(super) struct Options<'a> {
 }
 
 pub(super) fn serve(served: &Served, options: &Options) -> Result<ExitCode> {
-    in_file(&served.state, check_history(&served.state, options.create))?;
+    check_history(&served.state, options.create).in_file(&served.state)?;
     let catalog = read_catalog(&served.catalog)?;
     let kernel = Kernel::bundled()?;
     kernel.self_test()?;
+
     let state = if options.create {
         StateDirectory::create(&served.state)?
     } else {
@@ -33,15 +34,17 @@ pub(super) fn serve(served: &Served, options: &Options) -> Result<ExitCode> {
         path: state.ledger(),
         expected_head: options.expected_head.clone(),
     };
+
     let adapter = if options.create {
         Adapter::start(kernel, catalog, ledger.path.clone(), options.mode)
     } else {
         Adapter::open(kernel, catalog, ledger.path.clone())
     };
-    let adapter = in_file(state.path(), adapter)?;
-    in_file(state.path(), check_mode(adapter.mode(), options.mode))?;
+    let adapter = adapter.in_file(state.path())?;
+    check_mode(adapter.mode(), options.mode).in_file(state.path())?;
     let started = adapter.snapshot()?;
-    in_file(&ledger.path, ledger.check_head(&started.head))?;
+    ledger.check_head(&started.head).in_file(&ledger.path)?;
+
     let banner = format!(
         "Piecemeal interceptor · {} · fleet {}\n\
          Catalog  {}\n\
@@ -61,6 +64,7 @@ pub(super) fn serve(served: &Served, options: &Options) -> Result<ExitCode> {
             Mode::Enforcing => " --enforce",
         }
     );
+
     let trace = options.trace.map(open_trace).transpose()?;
     let stopped = openshell::serve(adapter, trace, &socket, || _ = print(banner))?;
     print(format!(
@@ -73,8 +77,9 @@ pub(super) fn gateway_config(state: &Path, mode: Mode) -> Result<ExitCode> {
     let path = state
         .canonicalize()
         .or_else(|_| std::path::absolute(state))
-        .map_err(Error::invalid);
-    let socket = StateDirectory::socket_in(&in_file(state, path)?);
+        .map_err(Error::invalid)
+        .in_file(state)?;
+    let socket = StateDirectory::socket_in(&path);
     print(openshell::registration(&socket, mode).trim_end())
 }
 
@@ -110,26 +115,21 @@ fn check_mode(started_in: Mode, requested: Mode) -> Result<()> {
 
 fn open_trace(path: &Path) -> Result<File> {
     let mut options = OpenOptions::new();
-    let file = in_file(
-        path,
-        options
-            .append(true)
-            .create(true)
-            .mode(0o600)
-            .open(path)
-            .map_err(Error::invalid),
-    )?;
-    match in_file(
-        path,
-        file.metadata()
-            .map(|found| found.permissions().mode())
-            .map_err(Error::invalid),
-    )? & 0o077
+    let file = options
+        .append(true)
+        .create(true)
+        .mode(0o600)
+        .open(path)
+        .map_err(Error::invalid)
+        .in_file(path)?;
+    match file
+        .metadata()
+        .map(|found| found.permissions().mode())
+        .map_err(Error::invalid)
+        .in_file(path)?
+        & 0o077
     {
         0 => Ok(file),
-        _ => in_file(
-            path,
-            error::invalid("it is open to other users. Make it 0600"),
-        ),
+        _ => error::invalid("it is open to other users. Make it 0600").in_file(path),
     }
 }

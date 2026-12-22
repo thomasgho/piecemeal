@@ -2,13 +2,14 @@ mod file;
 mod history;
 mod open;
 
+pub use file::{LedgerFile, with_lock_at_head};
+pub use history::{Entry, History};
+pub(crate) use open::OpenLedger;
+
 use crate::error::{self, Result};
 use crate::graph::{Change, Edge};
 use crate::kernel::{Decision, Kernel};
 use crate::plan::Plan;
-pub use file::{LedgerFile, with_lock_at_head};
-pub use history::{Entry, History};
-pub(crate) use open::OpenLedger;
 use std::collections::BTreeSet;
 
 /// A history that the kernel decided again, with what holds after it.

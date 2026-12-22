@@ -1,5 +1,5 @@
 use super::args::{Input, PolicyArgs};
-use super::{in_file, print, read_catalog, report};
+use super::{InFile, print, read_catalog, report};
 use piecemeal::catalog::PUBLIC;
 use piecemeal::decider::{Decider, ExpectedNode, Grant, Ruling, Transaction};
 use piecemeal::error::{self, Error, Result};
@@ -20,7 +20,7 @@ pub(super) fn check(input: Input, ledger: Option<&LedgerFile>, json: bool) -> Re
             let read = read_plan(&plan)?;
             if let (None, Some(name)) = (ledger, read.unused_source_or_sink()) {
                 let unused = format!("{name} is a source or sink that no step uses");
-                return in_file(&plan, error::invalid(unused));
+                return error::invalid(unused).in_file(&plan);
             }
             ledger::check_plan(&kernel, ledger, read).map(|decided| (title, decided.into()))
         }
@@ -32,8 +32,9 @@ pub(super) fn check(input: Input, ledger: Option<&LedgerFile>, json: bool) -> Re
                 .map(|decided| (request.title(), decided))
         }
     };
+
     let (title, decided) = match path {
-        Some(path) => in_file(path, decided)?,
+        Some(path) => decided.in_file(path)?,
         None => decided?,
     };
     let title = match path {
@@ -44,6 +45,7 @@ pub(super) fn check(input: Input, ledger: Option<&LedgerFile>, json: bool) -> Re
             path.display()
         ),
     };
+
     print(if json {
         report::steps_json(path.map(|_| decided.baseline), None, &decided.decisions)
     } else {
@@ -61,9 +63,9 @@ pub(super) fn record(
     let kernel = Kernel::bundled()?;
     let path = &ledger.path;
     if !create && !path.exists() {
-        let missing = error::invalid("there is no ledger here; pass --create to start one");
-        return in_file(path, missing);
+        return error::invalid("there is no ledger here; pass --create to start one").in_file(path);
     }
+
     let recorded = match input {
         Input::Plan(plan) => {
             let title = plan.display().to_string();
@@ -83,7 +85,8 @@ pub(super) fn record(
             decided.map(|decided| (request.title(), decided))
         }
     };
-    let (title, decided) = in_file(path, recorded)?;
+
+    let (title, decided) = recorded.in_file(path)?;
     print(if json {
         report::steps_json(
             Some(decided.baseline),
@@ -142,7 +145,7 @@ struct PolicyRequest {
 impl PolicyRequest {
     fn read(args: PolicyArgs, creates_ledger: bool) -> Result<Self> {
         let opened = File::open(&args.policy).map_err(Error::invalid);
-        let policy = in_file(&args.policy, opened.and_then(Policy::read))?;
+        let policy = opened.and_then(Policy::read).in_file(&args.policy)?;
         Ok(Self {
             args,
             policy,
@@ -231,5 +234,5 @@ fn read_plan(path: &Path) -> Result<Plan> {
             .map_err(Error::invalid)
             .and_then(Plan::read)
     };
-    in_file(path, plan)
+    plan.in_file(path)
 }

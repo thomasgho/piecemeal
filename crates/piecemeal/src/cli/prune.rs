@@ -1,6 +1,6 @@
 use super::args::Served;
 use super::state::StateDirectory;
-use super::{in_file, print, read_catalog};
+use super::{InFile, print, read_catalog};
 use piecemeal::Kernel;
 use piecemeal::error::{self, Result};
 use piecemeal::openshell::{self, Adapter, DeletedSandbox, OpenshellCommand};
@@ -11,12 +11,12 @@ use std::time::Duration;
 pub(super) fn prune(served: &Served, gateway: &str) -> Result<ExitCode> {
     let ledger = StateDirectory::ledger_in(&served.state);
     if !ledger.exists() {
-        return in_file(&ledger, error::invalid("there is no ledger here"));
+        return error::invalid("there is no ledger here").in_file(&ledger);
     }
     let state = StateDirectory::open(&served.state)?;
     let catalog = read_catalog(&served.catalog)?;
-    let opened = Adapter::open(Kernel::bundled()?, catalog, state.ledger());
-    let adapter = in_file(state.path(), opened)?;
+    let adapter =
+        Adapter::open(Kernel::bundled()?, catalog, state.ledger()).in_file(state.path())?;
     let openshell = OpenshellCommand {
         path: Path::new("openshell"),
         gateway,

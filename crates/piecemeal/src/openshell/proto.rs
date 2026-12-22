@@ -5,6 +5,7 @@ mod generated {
 
 pub use generated::openshell::extension::v1::*;
 pub use generated::openshell::gateway_interceptor::v1::*;
+
 use prost_types::value::Kind;
 use serde_json::Value;
 

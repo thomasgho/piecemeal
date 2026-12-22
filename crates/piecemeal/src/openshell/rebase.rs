@@ -33,6 +33,7 @@ pub fn rebase(
              sandboxes are new. List a store that may hold a secret by now as a secret",
         );
     }
+
     let exposed_places = exposed_places(ledger, &events)?;
     let replay = |transaction: &mut Transaction| {
         let mut count = 0;
@@ -57,6 +58,7 @@ pub fn rebase(
         check_still_exposed(transaction, &exposed_places)?;
         Ok(count)
     };
+
     let (_, count) = Decider::create(kernel, catalog, out.to_path_buf(), replay)?;
     Ok(count)
 }

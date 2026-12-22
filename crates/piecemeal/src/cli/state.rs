@@ -1,4 +1,4 @@
-use super::in_file;
+use super::InFile;
 use piecemeal::error::{self, Error, Result};
 use std::env;
 use std::fs::{self, DirBuilder, File, TryLockError};
@@ -44,22 +44,17 @@ impl StateDirectory {
 
     pub(super) fn create(path: &Path) -> Result<Self> {
         let created = DirBuilder::new().recursive(true).mode(0o700).create(path);
-        in_file(path, created.map_err(Error::invalid))?;
+        created.map_err(Error::invalid).in_file(path)?;
         Self::open(path)
     }
 
     pub(super) fn open(path: &Path) -> Result<Self> {
-        let directory = in_file(path, path.canonicalize().map_err(Error::invalid))?;
-        if in_file(
-            path,
-            fs::metadata(&directory)
-                .map(|found| found.permissions().mode())
-                .map_err(Error::invalid),
-        )? & 0o077
-            != 0
-        {
-            let open = error::invalid("it is open to other users. Make it 0700");
-            return in_file(path, open);
+        let directory = path.canonicalize().map_err(Error::invalid).in_file(path)?;
+        let metadata = fs::metadata(&directory)
+            .map_err(Error::invalid)
+            .in_file(path)?;
+        if metadata.permissions().mode() & 0o077 != 0 {
+            return error::invalid("it is open to other users. Make it 0700").in_file(path);
         }
         Ok(Self(directory))
     }
@@ -87,22 +82,20 @@ impl StateDirectory {
     pub(super) fn lock_for_serving(&self) -> Result<Lock> {
         let path = self.0.join("lock");
         let mut options = File::options();
-        let file = in_file(
-            &path,
-            options
-                .write(true)
-                .create(true)
-                .truncate(false)
-                .open(&path)
-                .map_err(Error::ledger),
-        )?;
+        let file = options
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&path)
+            .map_err(Error::ledger)
+            .in_file(&path)?;
         match file.try_lock() {
             Ok(()) => Ok(Lock { _file: file }),
             Err(TryLockError::WouldBlock) => {
                 let busy = "an interceptor is serving this state. Stop it first";
-                in_file(&self.0, error::ledger(busy))
+                error::ledger(busy).in_file(&self.0)
             }
-            Err(TryLockError::Error(error)) => in_file(&path, error::ledger(error)),
+            Err(TryLockError::Error(error)) => error::ledger(error).in_file(&path),
         }
     }
 }
@@ -114,14 +107,14 @@ pub(super) fn user() -> Result<(String, u32)> {
 }
 
 pub(super) fn owner(state: &Path) -> Result<String> {
-    let owner = in_file(state, fs::metadata(state).map_err(Error::invalid))?.uid();
+    let owner = fs::metadata(state)
+        .map_err(Error::invalid)
+        .in_file(state)?
+        .uid();
     let (name, uid) = user()?;
     if uid == owner {
         Ok(name)
     } else {
-        in_file(
-            state,
-            error::invalid("only the owner of the state may release"),
-        )
+        error::invalid("only the owner of the state may release").in_file(state)
     }
 }

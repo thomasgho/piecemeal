@@ -1,9 +1,10 @@
 mod session;
 
+pub use session::Session;
+
 use crate::error::{self, Error, Result};
 use crate::graph::Change;
 use serde::{Deserialize, Serialize};
-pub use session::Session;
 use sha2::{Digest, Sha256};
 use std::env;
 use std::fs::File;

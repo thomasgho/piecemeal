@@ -112,18 +112,23 @@ fn print(text: impl AsRef<str>) -> Result<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn in_file<T>(path: &Path, result: Result<T>) -> Result<T> {
-    result.map_err(|error| error.context(path.display()))
+trait InFile<T> {
+    fn in_file(self, path: &Path) -> Result<T>;
+}
+
+impl<T> InFile<T> for Result<T> {
+    fn in_file(self, path: &Path) -> Result<T> {
+        self.map_err(|error| error.context(path.display()))
+    }
 }
 
 fn read_catalog(path: &Path) -> Result<Catalog> {
     let opened = File::open(path).map_err(Error::invalid);
-    in_file(path, opened.and_then(Catalog::read))
+    opened.and_then(Catalog::read).in_file(path)
 }
 
 fn read_verified(ledger: &LedgerFile) -> Result<Verified> {
-    let read = ledger::read_verified(&Kernel::bundled()?, ledger);
-    in_file(&ledger.path, read)
+    ledger::read_verified(&Kernel::bundled()?, ledger).in_file(&ledger.path)
 }
 
 fn doctor() -> Result<ExitCode> {
@@ -166,12 +171,10 @@ fn init() -> Result<ExitCode> {
         return error::invalid(format!("{name} already exists"));
     }
     for (name, contents) in files {
-        in_file(
-            Path::new(name),
-            File::create_new(name)
-                .and_then(|mut file| file.write_all(contents.as_bytes()))
-                .map_err(Error::invalid),
-        )?;
+        File::create_new(name)
+            .and_then(|mut file| file.write_all(contents.as_bytes()))
+            .map_err(Error::invalid)
+            .in_file(Path::new(name))?;
     }
     print(
         "Created piecemeal.yaml, which says what each place is, and two sandbox policies.\n\

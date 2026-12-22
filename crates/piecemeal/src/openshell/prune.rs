@@ -143,6 +143,7 @@ pub fn prune(
     if ledger.sandboxes.is_empty() && ledger.uncertain_names.is_empty() {
         return Ok(report);
     }
+
     let existing = openshell.list_checked(&ledger)?;
     for (id, name) in &ledger.sandboxes {
         if !existing.ids.contains(id) {
@@ -153,6 +154,7 @@ pub fn prune(
             });
         }
     }
+
     let is_missing = |existing: &Existing, name: &String| !existing.names.contains(name);
     if ledger
         .uncertain_names

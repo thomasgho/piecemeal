@@ -23,6 +23,7 @@ pub fn release(adapter: &Adapter, release: &Release) -> Result<Option<usize>> {
     if release.reason.trim().is_empty() || release.reason.contains(char::is_control) {
         return error::invalid("a release needs a reason, in one line of text");
     }
+
     let address = |node: &str| {
         catalog
             .address_of(node)
@@ -40,6 +41,7 @@ pub fn release(adapter: &Adapter, release: &Release) -> Result<Option<usize>> {
         node: point.node,
         sandbox_name: String::new(),
     };
+
     adapter.transaction(|_, transaction| {
         if was_released(transaction.history(), &basis.node, release) {
             return Ok(None);

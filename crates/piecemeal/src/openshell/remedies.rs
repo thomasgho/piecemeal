@@ -108,12 +108,14 @@ pub fn remedies(
     let (Some(basis), Some(catalog)) = (refused.and_then(Basis::of), history.catalog()) else {
         return Ok(None);
     };
+
     let mut state = GatewayState::default();
     state.apply(0, &history.entries)?;
     let node = state.node(&basis.sandbox_name);
     if node != basis.node && !basis.is_creation() {
         return Ok(None);
     }
+
     let trial = Trial {
         kernel,
         ledger: LedgerFile {
@@ -124,6 +126,7 @@ pub fn remedies(
         state,
         node,
     };
+
     let policy = basis.policy();
     let mut found = Remedies::default();
     let route = match trial.ask(&policy, None)? {
@@ -134,6 +137,7 @@ pub fn remedies(
             return Ok(Some(found));
         }
     };
+
     // What breaks this route is not enough if another is open, and what does not is no use.
     for place in route.iter().filter(|place| **place != trial.node) {
         let (left, dropped) = trial.without(&basis, place)?;

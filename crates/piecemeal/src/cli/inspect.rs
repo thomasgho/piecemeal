@@ -1,4 +1,4 @@
-use super::{in_file, print, read_verified, report};
+use super::{InFile, print, read_verified, report};
 use piecemeal::error::{self, Result};
 use piecemeal::ledger::{self, Entry, LedgerFile};
 use piecemeal::openshell::{self, Basis, Remedies, bare_name};
@@ -23,21 +23,30 @@ pub(super) fn explain(
     openclaw: bool,
 ) -> Result<ExitCode> {
     let kernel = Kernel::bundled()?;
-    let history = in_file(&ledger.path, ledger::read_verified(&kernel, ledger))?.history;
+    let history = ledger::read_verified(&kernel, ledger)
+        .in_file(&ledger.path)?
+        .history;
     let Some(entry) = history.entry(revision) else {
         let last = history.entries.len();
-        let missing = error::invalid(format!("no revision {revision}, the last is {last}"));
-        return in_file(&ledger.path, missing);
+        return error::invalid(format!("no revision {revision}, the last is {last}"))
+            .in_file(&ledger.path);
     };
-    let remedies = openshell::remedies(&kernel, &ledger.path, &history, revision);
-    let remedies = in_file(&ledger.path, remedies)?;
-    let sessions = openclaw.then(|| openclaw_sessions(entry, remedies.as_ref()));
-    let sessions = sessions.transpose()?;
-    let (remedies, sessions) = (remedies.as_ref(), sessions.as_ref());
+    let remedies =
+        openshell::remedies(&kernel, &ledger.path, &history, revision).in_file(&ledger.path)?;
+    let sessions = openclaw
+        .then(|| openclaw_sessions(entry, remedies.as_ref()))
+        .transpose()?;
+    let explanation = report::Explanation {
+        revision,
+        entry,
+        history: &history,
+        remedies: remedies.as_ref(),
+        sessions: sessions.as_ref(),
+    };
     print(if json {
-        report::entry_json(revision, entry, &history, remedies, sessions)
+        explanation.json()
     } else {
-        report::entry_text(revision, entry, &ledger.path, &history, remedies, sessions)
+        explanation.text(&ledger.path)
     })
 }
 

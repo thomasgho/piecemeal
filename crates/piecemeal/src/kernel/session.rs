@@ -76,6 +76,7 @@ impl Session {
             .map_err(|error| Error::kernel(format!("cannot start {}: {error}", path.display())))?;
         let input = child.stdin.take().expect("piped stdin");
         let output = child.stdout.take().expect("piped stdout");
+
         let (found, lines) = mpsc::channel();
         thread::spawn(move || {
             let mut output = BufReader::new(output);
@@ -91,6 +92,7 @@ impl Session {
                 }
             }
         });
+
         let mut session = Self {
             child,
             input,
@@ -99,6 +101,7 @@ impl Session {
             sinks: sinks.to_vec(),
             names: BTreeSet::new(),
         };
+
         let opening = [
             format!("{PROTOCOL}\n"),
             session.name_line("sources", sources)?,

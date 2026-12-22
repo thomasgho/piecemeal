@@ -69,6 +69,7 @@ pub fn serve(
         Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(in_socket(error)),
         _ => {}
     }
+
     let runtime = tokio::runtime::Runtime::new().map_err(Error::ledger)?;
     let served = runtime.block_on(async {
         let listener = UnixListener::bind(socket).map_err(in_socket)?;
@@ -90,6 +91,7 @@ pub fn serve(
             .await
             .map_err(Error::ledger)
     });
+
     let _ = fs::remove_file(socket);
     served?;
     interceptor.snapshot()

@@ -123,6 +123,7 @@ pub(super) fn profile_name(workspace: &str, id: &str) -> Result<String> {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct SandboxPolicy {
     network_policies: BTreeMap<String, Rule>,
+
     _version: IgnoredAny,
     _filesystem: IgnoredAny,
     _landlock: IgnoredAny,
@@ -133,6 +134,7 @@ struct SandboxPolicy {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct Rule {
     endpoints: Vec<EndpointField>,
+
     _name: IgnoredAny,
     _binaries: IgnoredAny,
 }
@@ -144,6 +146,7 @@ struct EndpointField {
     port: Port,
     ports: Vec<Port>,
     allowed_ips: Vec<IgnoredAny>,
+
     _protocol: IgnoredAny,
     _tls: IgnoredAny,
     _enforcement: IgnoredAny,
@@ -212,6 +215,7 @@ struct CreateSandbox {
     spec: SandboxSpec,
     workload_template: Value,
     service_exposures: Value,
+
     _labels: IgnoredAny,
     _annotations: IgnoredAny,
     _await_main_process_attachment: IgnoredAny,
@@ -286,6 +290,7 @@ struct UpdateConfig {
     setting_key: Value,
     setting_value: Value,
     delete_setting: Value,
+
     _expected_resource_version: IgnoredAny,
     _annotations: IgnoredAny,
     _request_id: IgnoredAny,
@@ -306,6 +311,7 @@ enum MergeOperation {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct AddRule {
     rule: Rule,
+
     _rule_name: IgnoredAny,
 }
 
@@ -350,6 +356,7 @@ struct AttachProvider {
     workspace_scope: WorkspaceScope,
     sandbox: String,
     provider: String,
+
     _expected_resource_version: IgnoredAny,
     _request_id: IgnoredAny,
 }
@@ -371,6 +378,7 @@ impl AttachProvider {
 struct CreateProvider {
     workspace_scope: WorkspaceScope,
     provider: Provider,
+
     _request_id: IgnoredAny,
 }
 
@@ -380,6 +388,7 @@ struct Provider {
     metadata: ProviderMetadata,
     r#type: String,
     profile_workspace: String,
+
     _credentials: IgnoredAny,
     _config: IgnoredAny,
     _credential_expiration_times: IgnoredAny,
@@ -410,6 +419,7 @@ impl CreateProvider {
 struct ImportProfiles {
     workspace_scope: WorkspaceScope,
     profiles: Vec<ProfileItem>,
+
     _request_id: IgnoredAny,
 }
 
@@ -419,6 +429,7 @@ struct UpdateProfile {
     workspace_scope: WorkspaceScope,
     profile: ProfileItem,
     id: String,
+
     _expected_resource_version: IgnoredAny,
     _request_id: IgnoredAny,
 }
@@ -427,6 +438,7 @@ struct UpdateProfile {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct ProfileItem {
     profile: Profile,
+
     _source: IgnoredAny,
 }
 

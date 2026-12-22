@@ -220,12 +220,14 @@ impl Transaction<'_> {
                 "{subject} is a name the catalog gives to something else"
             ));
         }
+
         let mut named = grant.edges.iter().flatten();
         if let Some(unlisted) =
             named.find(|name| *name != subject && !listed.contains(name.as_str()))
         {
             return error::invalid(format!("{unlisted} is not in the catalog"));
         }
+
         if grant.typed_by_person {
             let key = similarity_key(subject);
             if let Some(other) = listed.iter().find(|other| similarity_key(other) == key) {
@@ -237,6 +239,7 @@ impl Transaction<'_> {
             let name = std::iter::once(subject.as_str());
             self.history().check_similar_names(name)?;
         }
+
         match grant.expected_node {
             ExpectedNode::New if self.history().names_approved(subject) => error::invalid(format!(
                 "{subject} is already in the ledger, so it is not new"

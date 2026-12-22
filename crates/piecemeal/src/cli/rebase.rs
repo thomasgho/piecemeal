@@ -1,5 +1,5 @@
 use super::state::{Lock, StateDirectory, user};
-use super::{in_file, print, read_catalog, read_verified};
+use super::{InFile, print, read_catalog, read_verified};
 use piecemeal::Kernel;
 use piecemeal::error::{Error, Result};
 use piecemeal::ledger::{self, History, LedgerFile, Verified};
@@ -38,10 +38,7 @@ pub(super) fn in_state(
 fn decide_again(ledger: &Verified, catalog: &Path, out: &Path) -> Result<usize> {
     let (by, _) = user()?;
     let catalog = read_catalog(catalog)?;
-    in_file(
-        out,
-        openshell::rebase(Kernel::bundled()?, ledger, catalog, &by, out),
-    )
+    openshell::rebase(Kernel::bundled()?, ledger, catalog, &by, out).in_file(out)
 }
 
 fn replace(ledger: &LedgerFile, history: &History, new: &Path) -> Result<PathBuf> {
@@ -60,8 +57,7 @@ fn replace(ledger: &LedgerFile, history: &History, new: &Path) -> Result<PathBuf
         }
         fs::rename(new, &ledger.path).map_err(Error::ledger)
     };
-    let swapped = ledger::with_lock_at_head(&ledger.path, &history.head, swap);
-    in_file(&ledger.path, swapped)?;
+    ledger::with_lock_at_head(&ledger.path, &history.head, swap).in_file(&ledger.path)?;
     Ok(backup)
 }
 
