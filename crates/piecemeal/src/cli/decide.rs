@@ -208,7 +208,9 @@ impl PolicyRequest {
             }
             Ruling::Rejected { revision, route } => {
                 let note = match route.as_slice() {
-                    [.., last, sink] if sink == PUBLIC && *last == grant.subject => {
+                    [.., last, sink]
+                        if sink == PUBLIC && *last == grant.subject && !unlisted.is_empty() =>
+                    {
                         format!("\n   {PUBLIC} here is {hosts}")
                     }
                     _ => String::new(),

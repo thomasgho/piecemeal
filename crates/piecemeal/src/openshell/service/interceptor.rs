@@ -246,7 +246,7 @@ impl Interceptor {
         };
         let found = self.adapter.unlisted_destinations(method, operation);
         let (node, unlisted) = found.unwrap_or_default();
-        let public = if sink == PUBLIC && node == *last {
+        let public = if sink == PUBLIC && node == *last && !unlisted.is_empty() {
             format!(". {PUBLIC} here is {}", unlisted.join(", "))
         } else {
             String::new()

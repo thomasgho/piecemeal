@@ -1,5 +1,5 @@
 use crate::support::command::installed;
-use crate::support::gateway::create;
+use crate::support::gateway::{create, policy, update};
 use crate::support::served::{Served, structure};
 use crate::support::{CATALOG_PATH, COLLECTOR, CUSTOMERS, DOCS, scratch_ledger};
 use piecemeal::openshell::proto::interceptor_evaluation::Phase;
@@ -260,6 +260,29 @@ fn rejects_unbound_phases() {
     other.phase = None;
     let unasked = served.answer(other);
     assert_eq!(unasked.unwrap_err().code(), tonic::Code::InvalidArgument);
+    served.stop();
+}
+
+#[test]
+fn refusal_names_public_hosts_only_when_asked_for() {
+    let served = Served::start("earlier", &["--enforce"]);
+    let open = served.evaluate("CreateSandbox", "user", create("builder", &["pypi.org"]));
+    assert!(open.allowed);
+    let metadata = json!({"id": "id-1", "name": "builder", "workspace": "default"});
+    assert!(
+        served
+            .observe("CreateSandbox", json!({"sandbox": {"metadata": metadata}}))
+            .allowed
+    );
+    let swap = update("builder", json!({"policy": policy(&[CUSTOMERS])}));
+    let swapped = served.evaluate("UpdateConfig", "user", swap);
+    assert!(
+        swapped
+            .reason
+            .contains("customer-data → default/builder → public. Asking again"),
+        "{}",
+        swapped.reason
+    );
     served.stop();
 }
 

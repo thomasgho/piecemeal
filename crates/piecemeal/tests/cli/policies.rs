@@ -351,6 +351,38 @@ fn approval_names_unlisted_hosts() {
 }
 
 #[test]
+fn refusal_names_public_hosts_only_when_asked_for() {
+    let ledger = Recorded::new();
+    let host = |host: &str| {
+        format!(
+            "version: 1\nnetwork_policies: {{r: {{endpoints: [{{host: {host}, port: 443}}]}}}}\n"
+        )
+    };
+    let open = ledger.file("open.yaml", &host("a.example"));
+    let closed = ledger.file("closed.yaml", &host("customers.internal.test"));
+    let record = |flag: &str, policy: &str| {
+        let args = [
+            "record",
+            flag,
+            "a",
+            "--policy",
+            policy,
+            "--catalog",
+            CATALOG_PATH,
+        ];
+        on_ledger(&args, &ledger.ledger(), "")
+    };
+    assert!(record("--new-sandbox", &open).status.success());
+    let refused = record("--sandbox", &closed);
+    assert_eq!(refused.status.code(), Some(1));
+    let text = String::from_utf8_lossy(&refused.stdout);
+    assert!(
+        text.contains("customer-data → a → public") && !text.contains("here is"),
+        "{text}"
+    );
+}
+
+#[test]
 fn release_rule_applies_offline() {
     let scratch = Scratch::new("held");
     let ledger = scratch.ledger();
