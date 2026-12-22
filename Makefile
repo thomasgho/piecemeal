@@ -51,8 +51,8 @@ dependencies:
 	cargo deny --locked check
 
 e2e: build
-	bash e2e/openshell.sh
-	bash e2e/openclaw.sh
+	bash tests/e2e/openshell.sh
+	bash tests/e2e/openclaw.sh
 
 mutants: kernel
 	cargo mutants --in-place

@@ -12,6 +12,6 @@ mkdir -p "$out"
 nfpm package --config packaging/nfpm.yaml --packager deb --target "$out/"
 nfpm package --config packaging/nfpm.yaml --packager rpm --target "$out/"
 tar -czf "$out/$name.tar.gz" --owner=0 --group=0 --sort=name --transform "s,^,$name/," \
-  -C dist bin libexec LICENSES-lean -C .. examples LICENSE
+  -C dist bin libexec LICENSES-lean -C ../crates/piecemeal examples -C ../.. LICENSE
 cd "$out"
 sha256sum -- * > SHA256SUMS

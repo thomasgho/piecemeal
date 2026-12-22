@@ -1,6 +1,6 @@
 #[cfg(feature = "openshell")]
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let pinned = "third_party/openshell/v0.1.12/proto";
+    let pinned = "../../third_party/openshell/v0.1.12/proto";
     println!("cargo:rerun-if-changed={pinned}");
     let includes = [pinned.to_string(), format!("{pinned}/stub")];
     let files = protox::compile(["gateway_interceptor.proto"], includes)?;

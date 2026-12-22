@@ -6,7 +6,7 @@
 # Each agent is an OpenClaw instance of its own, with its own state, workspace and sandbox
 # policy. Its model is model.py, which plays a script, so a run needs no model and no key
 # and is the same every time. Nothing here touches ~/.openclaw or another gateway: the
-# gateway is the one e2e/openshell.sh starts on port 17690.
+# gateway is the one tests/e2e/openshell.sh starts on port 17690.
 #
 # Needs openshell 0.1.12, podman, an openclaw command (OPENCLAW, or on PATH) and a built
 # bundle (make build). The first run builds a small image and fetches OpenClaw's OpenShell
@@ -19,8 +19,8 @@
 #   openclaw.sh down       stop everything
 set -euo pipefail
 
-root=$(cd "$(dirname "$0")/.." && pwd)
-here=$root/e2e/openclaw
+root=$(cd "$(dirname "$0")/../.." && pwd)
+here=$root/tests/e2e/openclaw
 export PIECEMEAL_E2E_RUN=${PIECEMEAL_E2E_RUN:-/tmp/piecemeal-openclaw}
 run=$PIECEMEAL_E2E_RUN
 export PIECEMEAL_E2E_CATALOG=$run/catalog.yaml
@@ -171,7 +171,7 @@ up() {
   files
   podman image exists "$image" || podman build -q -t "$image" -f "$here/Containerfile" "$here" > /dev/null
   plugin
-  bash "$root/e2e/openshell.sh" up
+  bash "$root/tests/e2e/openshell.sh" up
   clear_sandboxes
   import_profile
   python3 -I "$here/services.py" "$run" "$customers" "$docs" "$collector" \
@@ -199,7 +199,7 @@ clear_sandboxes() {
 down() {
   clear_sandboxes
   sleep 2
-  bash "$root/e2e/openshell.sh" down
+  bash "$root/tests/e2e/openshell.sh" down
 }
 
 # One agent turn. What the agent said at the end, which is what its tools returned. Words

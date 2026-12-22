@@ -1,4 +1,5 @@
 use super::session;
+use crate::support::top;
 use std::fs;
 use std::path::Path;
 use std::process::{Command, Output};
@@ -278,7 +279,7 @@ fn mutate((name, file, original, mutation): &Mutant) -> TempDir {
         ])
         .args(["lakefile.toml", "lake-manifest.json", "lean-toolchain"])
         .arg(copy.path())
-        .current_dir("kernel")
+        .current_dir(top!("kernel"))
         .status();
     assert!(copied.unwrap().success());
     let file = copy.path().join(file);

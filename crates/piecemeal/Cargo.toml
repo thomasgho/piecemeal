@@ -1,0 +1,88 @@
+[package]
+name = "piecemeal"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+autotests = false
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+indexing_slicing = "deny"
+panic = "deny"
+string_slice = "deny"
+todo = "deny"
+unreachable = "deny"
+unwrap_used = "deny"
+wildcard_enum_match_arm = "deny"
+match_bool = "deny"
+
+[features]
+default = ["openshell"]
+openshell = [
+  "dep:clap",
+  "dep:prost",
+  "dep:prost-types",
+  "dep:protox",
+  "dep:tokio",
+  "dep:tokio-stream",
+  "dep:tonic",
+  "dep:tonic-prost",
+  "dep:tonic-prost-build",
+  "dep:uuid",
+  "dep:wildmatch",
+]
+
+[[bin]]
+name = "piecemeal"
+path = "src/main.rs"
+required-features = ["openshell"]
+
+[dependencies]
+clap = { version = "4", default-features = false, features = [
+  "std",
+  "help",
+  "usage",
+  "error-context",
+  "suggestions",
+  "derive",
+], optional = true }
+parking_lot = "0.13.0"
+prost = { version = "0.14", optional = true }
+prost-types = { version = "0.14", optional = true }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde-saphyr = { version = "3", default-features = false, features = [
+  "deserialize",
+] }
+serde_json = "1"
+sha2 = "0.11"
+tempfile = "3"
+tokio = { version = "1", features = [
+  "rt-multi-thread",
+  "net",
+  "signal",
+  "sync",
+], optional = true }
+tokio-stream = { version = "0.1", features = ["net"], optional = true }
+tonic = { version = "0.14", default-features = false, features = [
+  "transport",
+  "router",
+  "codegen",
+], optional = true }
+tonic-prost = { version = "0.14", optional = true }
+uuid = { version = "1.29.3", default-features = false, features = [
+  "v4",
+], optional = true }
+wildmatch = { version = "2", optional = true }
+
+[[test]]
+name = "integration"
+path = "tests/main.rs"
+required-features = ["openshell"]
+
+[build-dependencies]
+protox = { version = "0.10", optional = true }
+tonic-prost-build = { version = "0.14", optional = true }

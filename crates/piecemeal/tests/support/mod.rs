@@ -11,7 +11,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
-pub const KERNEL: &str = "target/libexec/piecemeal/kernel";
+/// A path in the repository's top directory, where make builds.
+macro_rules! top {
+    ($path:literal) => {
+        concat!(env!("CARGO_MANIFEST_DIR"), "/../../", $path)
+    };
+}
+pub(crate) use top;
+
+pub const KERNEL: &str = top!("target/libexec/piecemeal/kernel");
 
 pub const CATALOG: &str = include_str!("../../examples/piecemeal.yaml");
 pub const CUSTOMERS: &str = "customers.internal.test";

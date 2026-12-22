@@ -1,5 +1,5 @@
 use crate::support::command::write_script;
-use crate::support::{KERNEL, Scratch};
+use crate::support::{KERNEL, Scratch, top};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -14,7 +14,10 @@ impl Installation {
     }
 
     fn release() -> Self {
-        Self::new("dist/bin/piecemeal", "dist/libexec/piecemeal/kernel")
+        Self::new(
+            top!("dist/bin/piecemeal"),
+            top!("dist/libexec/piecemeal/kernel"),
+        )
     }
 
     fn new(command: &str, kernel: &str) -> Self {
