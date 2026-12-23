@@ -146,36 +146,4 @@ pub fn registration(socket: &Path, mode: Mode) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::{Coverage, OPERATIONS, asked_about, registration};
-    use crate::openshell::Mode;
-    use std::collections::BTreeSet;
-    use std::path::Path;
-
-    const INTERCEPTABLE: &str =
-        include_str!("../../../../../third_party/openshell/v0.1.12/interceptable.txt");
-
-    #[test]
-    fn covers_all_operations() {
-        let upstream: BTreeSet<&str> = INTERCEPTABLE.lines().collect();
-        let classified: BTreeSet<&str> =
-            OPERATIONS.iter().map(|(operation, _)| *operation).collect();
-        assert_eq!(classified, upstream);
-        assert_eq!(classified.len(), OPERATIONS.len());
-        assert_eq!(
-            OPERATIONS
-                .iter()
-                .filter(|(_, coverage)| *coverage == Coverage::Decided)
-                .count(),
-            6
-        );
-        assert_eq!(asked_about().count(), 10);
-    }
-
-    #[test]
-    fn matches_example() {
-        let example = include_str!("../../../tests/fixtures/openshell/gateway.toml");
-        let socket = Path::new("/var/lib/piecemeal/interceptor.sock");
-        assert_eq!(registration(socket, Mode::Enforcing), example);
-    }
-}
+mod tests;

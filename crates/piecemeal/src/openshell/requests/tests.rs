@@ -241,11 +241,11 @@ fn rejects_unsupported_requests() {
         (with(|o| o["later"] = json!(1.0)), "unknown field `later`"),
         (
             with(|o| o["spec"]["policy"]["networkMiddlewares"] = json!({"m": {}})),
-            "unknown field `networkMiddlewares`",
+            "a network middleware",
         ),
         (
             with(|o| o["spec"]["policy"]["providerCredentialRules"] = json!({})),
-            "unknown field `providerCredentialRules`",
+            "provider credential rules are the gateway's own",
         ),
         (
             with(|o| o["spec"]["policy"]["networkPolicies"] = json!([])),
@@ -351,23 +351,23 @@ fn rejects_access_outside_policy() {
     for (found, expected) in [
         (
             created(|o| o["workspaceScope"] = json!({"allWorkspaces": {}})),
-            "unknown field `allWorkspaces`",
+            "for every workspace",
         ),
         (
             created(|o| o["spec"]["template"] = json!({"driverConfig": {"podman": {}}})),
-            "unknown field `driverConfig`",
+            "a template may set an image",
         ),
         (
             created(|o| o["spec"]["template"] = json!({"agentSocket": "/run/agent.sock"})),
-            "unknown field `agentSocket`",
+            "a template may set an image",
         ),
         (
             created(|o| o["spec"]["policy"]["cedarPolicy"] = json!({"text": "permit"})),
-            "unknown field `cedarPolicy`",
+            "a Cedar policy decides access",
         ),
         (
             created(|o| o["spec"]["policy"]["endpointSettings"] = json!([])),
-            "unknown field `endpointSettings`",
+            "endpoint settings go with a Cedar policy",
         ),
         (
             created(|o| o["serviceExposures"] = json!([{}])),
@@ -523,7 +523,7 @@ fn reads_provider_requests() {
     for (found, expected) in [
         (
             import(json!({"workspaceScope": {"allWorkspaces": {}}})),
-            "unknown field `allWorkspaces`",
+            "for every workspace",
         ),
         (import(json!({"profiles": {}})), "expected a sequence"),
         (
@@ -543,7 +543,7 @@ fn reads_provider_requests() {
     for (fields, expected) in [
         (
             json!({"credentials": [{"tokenGrant": {"tokenEndpoint": "https://sts.test"}}]}),
-            "unknown field `tokenGrant`",
+            "a token grant sends a credential",
         ),
         (
             json!({"endpoints": [{"host": "a.test", "port": 1.0, "allowedIps": ["10.0.0.1"]}]}),

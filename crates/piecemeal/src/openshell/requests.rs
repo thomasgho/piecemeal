@@ -1,5 +1,6 @@
-//! Every field of an OpenShell v0.1.12 request is named here; an unknown one is an error. Fields
-//! with a leading underscore cannot widen what a sandbox reaches.
+//! Every field of an OpenShell v0.1.12 request is named here, as upstream's schema has it; an
+//! unknown one is an error. Fields with a leading underscore cannot widen what a sandbox reaches,
+//! and those of type `Refused` are refused when present.
 
 use super::events::{RecordedEndpoint, recorded_endpoints};
 use super::{Endpoint, Policy};
@@ -44,6 +45,15 @@ fn parse<T: DeserializeOwned>(operation: &Value) -> Result<T> {
     parsed.map_err(|error| Error::unresolved(format!("the request is not understood: {error}")))
 }
 
+type Refused = Option<IgnoredAny>;
+
+fn refuse(fields: &[(&Refused, &str)]) -> Result<()> {
+    match fields.iter().find(|(field, _)| field.is_some()) {
+        Some((_, reason)) => error::unresolved(*reason),
+        None => Ok(()),
+    }
+}
+
 fn is_default(value: &Value) -> bool {
     match value {
         Value::Null => true,
@@ -59,11 +69,19 @@ fn is_default(value: &Value) -> bool {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct WorkspaceScope {
     workspace: String,
+    all_workspaces: Refused,
 }
 
 impl WorkspaceScope {
+    /// The workspace named, or "" for the platform's, as profiles may be.
+    fn named(&self) -> Result<&str> {
+        let every = "the operation is for every workspace, so it names no sandbox's own";
+        refuse(&[(&self.all_workspaces, every)])?;
+        Ok(&self.workspace)
+    }
+
     fn name(&self) -> Result<&str> {
-        match self.workspace.as_str() {
+        match self.named()? {
             "" => error::unresolved("the operation names no workspace"),
             workspace => dns_label(workspace),
         }
@@ -123,6 +141,10 @@ pub(super) fn profile_name(workspace: &str, id: &str) -> Result<String> {
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct SandboxPolicy {
     network_policies: BTreeMap<String, Rule>,
+    cedar_policy: Refused,
+    endpoint_settings: Refused,
+    network_middlewares: Refused,
+    provider_credential_rules: Refused,
 
     _version: IgnoredAny,
     _filesystem: IgnoredAny,
@@ -202,6 +224,24 @@ fn read_endpoints(fields: Vec<EndpointField>) -> Result<Vec<Endpoint>> {
 
 impl SandboxPolicy {
     fn endpoints(self) -> Result<Vec<Endpoint>> {
+        refuse(&[
+            (
+                &self.cedar_policy,
+                "a Cedar policy decides access, and this version does not read one",
+            ),
+            (
+                &self.endpoint_settings,
+                "endpoint settings go with a Cedar policy, which this version does not read",
+            ),
+            (
+                &self.network_middlewares,
+                "a network middleware can send traffic where no rule names",
+            ),
+            (
+                &self.provider_credential_rules,
+                "provider credential rules are the gateway's own, not a request's",
+            ),
+        ])?;
         let rules = self.network_policies.into_values();
         read_endpoints(rules.flat_map(|rule| rule.endpoints).collect())
     }
@@ -227,7 +267,7 @@ struct CreateSandbox {
 struct SandboxSpec {
     policy: Option<SandboxPolicy>,
     providers: Vec<String>,
-    _template: SandboxTemplate,
+    template: SandboxTemplate,
     _log_level: IgnoredAny,
     _environment: IgnoredAny,
     _resource_requirements: IgnoredAny,
@@ -240,14 +280,38 @@ struct SandboxSpec {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct SandboxTemplate {
+    runtime_class_name: Refused,
+    agent_socket: Refused,
+    labels: Refused,
+    annotations: Refused,
+    environment: Refused,
+    driver_config: Refused,
+
     _image: IgnoredAny,
     _resources: IgnoredAny,
     _user_namespaces: IgnoredAny,
 }
 
+impl SandboxTemplate {
+    fn check(&self) -> Result<()> {
+        let reason = "a template may set an image, resources and user namespaces, and nothing \
+                      else this version reads: the rest can change how the sandbox runs";
+        let fields = [
+            &self.runtime_class_name,
+            &self.agent_socket,
+            &self.labels,
+            &self.annotations,
+            &self.environment,
+            &self.driver_config,
+        ];
+        refuse(&fields.map(|field| (field, reason)))
+    }
+}
+
 impl CreateSandbox {
     fn request(self) -> Result<Request> {
         let sandbox_name = self.workspace_scope.sandbox(&self.name)?;
+        self.spec.template.check()?;
         if !is_default(&self.workload_template) {
             return error::unresolved("a workload template can bring a policy of its own");
         }
@@ -388,6 +452,7 @@ struct Provider {
     metadata: ProviderMetadata,
     r#type: String,
     profile_workspace: String,
+    credential_handles: Refused,
 
     _credentials: IgnoredAny,
     _config: IgnoredAny,
@@ -404,6 +469,8 @@ impl CreateProvider {
     fn request(self) -> Result<Request> {
         let workspace = self.workspace_scope.name()?;
         let provider = &self.provider;
+        let handles = "credential handles are the gateway's own, not a request's";
+        refuse(&[(&provider.credential_handles, handles)])?;
         if !["", workspace].contains(&provider.profile_workspace.as_str()) {
             return error::unresolved("the provider's profile is of another workspace");
         }
@@ -448,7 +515,7 @@ struct Profile {
     id: String,
     endpoints: Vec<EndpointField>,
     annotations: BTreeMap<String, String>,
-    _credentials: Vec<ProfileCredential>,
+    credentials: Vec<ProfileCredential>,
     _display_name: IgnoredAny,
     _description: IgnoredAny,
     _category: IgnoredAny,
@@ -464,6 +531,9 @@ struct Profile {
 #[derive(Default, Deserialize)]
 #[serde(default, deny_unknown_fields, rename_all = "camelCase")]
 struct ProfileCredential {
+    token_grant: Refused,
+    token_grant_owners: Refused,
+
     _name: IgnoredAny,
     _description: IgnoredAny,
     _env_vars: IgnoredAny,
@@ -480,6 +550,14 @@ const MAX_PROFILE_PLACES: usize = 1_000;
 
 impl Profile {
     fn recorded_endpoints(self) -> Result<Vec<RecordedEndpoint>> {
+        let grant =
+            "a token grant sends a credential to a token endpoint the profile does not list";
+        for credential in &self.credentials {
+            refuse(&[
+                (&credential.token_grant, grant),
+                (&credential.token_grant_owners, grant),
+            ])?;
+        }
         let endpoints = read_endpoints(self.endpoints)?;
         if endpoints.iter().any(|endpoint| endpoint.sets_allowed_ips) {
             return error::unresolved(
@@ -501,8 +579,9 @@ pub(super) const PROFILE_ANNOTATION: &str = "piecemeal/profile";
 impl ImportProfiles {
     fn request(self) -> Result<Request> {
         let mut profiles = Vec::new();
+        let workspace = self.workspace_scope.named()?;
         for item in self.profiles {
-            let name = profile_name(&self.workspace_scope.workspace, &item.profile.id)?;
+            let name = profile_name(workspace, &item.profile.id)?;
             if item.profile.annotations.get(PROFILE_ANNOTATION) != Some(&name) {
                 return error::unresolved(format!(
                     "the import of {name} lacks its annotation, which this interceptor adds in \
@@ -519,7 +598,7 @@ impl ImportProfiles {
 impl UpdateProfile {
     fn request(self) -> Result<Request> {
         let profile = self.profile.profile;
-        let workspace = &self.workspace_scope.workspace;
+        let workspace = self.workspace_scope.named()?;
         let name = profile_name(workspace, &profile.id)?;
         if !self.id.is_empty() && profile_name(workspace, &self.id)? != name {
             return error::unresolved("the profile has another id than the one it is to replace");
@@ -534,7 +613,8 @@ impl UpdateProfile {
 pub fn import_annotations(operation: &Value) -> Option<Vec<Value>> {
     let import: ImportProfiles = parse(operation).ok()?;
     let annotations = import.profiles.into_iter().map(|item| {
-        let name = profile_name(&import.workspace_scope.workspace, &item.profile.id).ok()?;
+        let workspace = import.workspace_scope.named().ok()?;
+        let name = profile_name(workspace, &item.profile.id).ok()?;
         let mut annotations = item.profile.annotations;
         annotations.insert(PROFILE_ANNOTATION.to_string(), name);
         serde_json::to_value(annotations).ok()
