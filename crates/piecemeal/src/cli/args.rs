@@ -25,8 +25,9 @@ pub(super) enum Command {
     Doctor,
     /// Decide whether a sandbox policy would be approved now, without recording it
     ///
-    /// It is decided on top of the ledger in the state directory, or on a fleet with no
-    /// flows if there is none. What providers would add to the policy is not counted here.
+    /// It is decided on top of the ledger in the state directory. If the default directory holds
+    /// none yet, it is decided on a fleet with no flows; a directory named with --state must
+    /// hold one. What providers would add to the policy is not counted here.
     Check {
         policy: PathBuf,
         #[command(flatten)]
@@ -168,6 +169,10 @@ pub(super) struct Served {
 }
 
 impl ServedArgs {
+    pub(super) fn names_state(&self) -> bool {
+        self.state.state.is_some()
+    }
+
     pub(super) fn resolve(self) -> Result<Served> {
         Ok(Served {
             state: self.state.resolve()?,

@@ -14,6 +14,7 @@ pub(super) fn check(
     path: &Path,
     (name, expected_node): (String, ExpectedNode),
     served: &Served,
+    empty_allowed: bool,
     json: bool,
 ) -> Result<ExitCode> {
     let kernel = Kernel::bundled()?;
@@ -21,6 +22,9 @@ pub(super) fn check(
     let opened = File::open(path).map_err(Error::invalid);
     let policy = opened.and_then(Policy::read).in_file(path)?;
     let ledger = Some(StateDirectory::ledger_in(&served.state)).filter(|ledger| ledger.exists());
+    if ledger.is_none() && !empty_allowed {
+        return error::invalid("there is no ledger here").in_file(&served.state);
+    }
     let request = Request {
         name,
         expected_node,

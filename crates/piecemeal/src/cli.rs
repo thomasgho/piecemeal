@@ -27,7 +27,17 @@ pub fn run() -> Result<ExitCode> {
             sandbox,
             served,
             json,
-        } => decide::check(&policy, sandbox.named(), &served.resolve()?, json),
+        } => {
+            // Only the default state may hold no ledger yet: a named one is likely a slip.
+            let empty_allowed = !served.names_state();
+            decide::check(
+                &policy,
+                sandbox.named(),
+                &served.resolve()?,
+                empty_allowed,
+                json,
+            )
+        }
         Command::Status { state, json } => inspect::status(&state.resolve()?, json),
         Command::Explain { entry, state, json } => {
             inspect::explain(entry as usize, &state.resolve()?, json)

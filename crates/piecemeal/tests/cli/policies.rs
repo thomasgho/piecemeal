@@ -56,8 +56,14 @@ impl Fleet {
 
     fn check(&self, sandbox: [&str; 2], policy: &str, more: &[&str]) -> Output {
         let mut command = Command::new(installed());
-        command.args(["check", policy, sandbox[0], sandbox[1], "--state"]);
-        command.arg(self.scratch.file(""));
+        command.args(["check", policy, sandbox[0], sandbox[1]]);
+        if self.ledger().exists() {
+            command.arg("--state").arg(self.scratch.file(""));
+        } else {
+            // Only the default state may hold no ledger yet.
+            command.env("HOME", self.scratch.file("home"));
+            command.env_remove("XDG_STATE_HOME");
+        }
         if !more.contains(&"--catalog") {
             command.args(["--catalog", CATALOG_PATH]);
         }
@@ -192,6 +198,25 @@ fn sandbox_names() {
         "{}",
         text(&approved)
     );
+}
+
+#[test]
+fn named_state_needs_a_ledger() {
+    let empty = Fleet::empty();
+    let named = Command::new(installed())
+        .args([
+            "check",
+            WRITER,
+            "--new-sandbox",
+            "writer",
+            "--catalog",
+            CATALOG_PATH,
+        ])
+        .arg("--state")
+        .arg(empty.scratch.file("typo"))
+        .output()
+        .unwrap();
+    refused(&named, "typo: there is no ledger here");
 }
 
 #[test]
