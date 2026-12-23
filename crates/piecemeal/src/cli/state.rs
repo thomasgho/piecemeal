@@ -38,10 +38,6 @@ impl StateDirectory {
         directory.join(LEDGER)
     }
 
-    pub(super) fn socket_in(directory: &Path) -> PathBuf {
-        directory.join("interceptor.sock")
-    }
-
     pub(super) fn create(path: &Path) -> Result<Self> {
         let created = DirBuilder::new().recursive(true).mode(0o700).create(path);
         created.map_err(Error::invalid).in_file(path)?;
@@ -65,10 +61,6 @@ impl StateDirectory {
 
     pub(super) fn ledger(&self) -> PathBuf {
         Self::ledger_in(&self.0)
-    }
-
-    pub(super) fn socket(&self) -> PathBuf {
-        Self::socket_in(&self.0)
     }
 
     pub(super) fn rebased_ledger(&self) -> PathBuf {

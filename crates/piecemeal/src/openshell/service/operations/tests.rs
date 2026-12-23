@@ -1,5 +1,5 @@
 use super::{Coverage, OPERATIONS, asked_about, registration};
-use crate::openshell::{Mode, requests};
+use crate::openshell::{Mode, Sockets, requests};
 use prost_reflect::{
     DescriptorPool, DynamicMessage, ExtensionDescriptor, FieldDescriptor, Kind, MapKey,
     MessageDescriptor, Value as ReflectValue,
@@ -29,8 +29,8 @@ fn covers_all_operations() {
 #[test]
 fn matches_example() {
     let example = include_str!("../../../../tests/fixtures/openshell/gateway.toml");
-    let socket = Path::new("/var/lib/piecemeal/interceptor.sock");
-    assert_eq!(registration(socket, Mode::Enforcing), example);
+    let sockets = Sockets::in_directory(Path::new("/var/lib/piecemeal"));
+    assert_eq!(registration(&sockets, Mode::Enforcing), example);
 }
 
 const SCHEMA: &str = concat!(

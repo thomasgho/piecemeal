@@ -4,7 +4,7 @@ use super::{InFile, print, read_catalog};
 use piecemeal::Kernel;
 use piecemeal::error::{self, Error, Result};
 use piecemeal::ledger::LedgerFile;
-use piecemeal::openshell::{self, Adapter, Mode, OpenshellCommand};
+use piecemeal::openshell::{self, Adapter, Mode, OpenshellCommand, Sockets};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -29,7 +29,7 @@ pub(super) fn serve(served: &Served, options: &Options) -> Result<ExitCode> {
         None => StateDirectory::open(&served.state)?,
     };
     let _lock = state.lock_for_serving()?;
-    let socket = state.socket();
+    let sockets = Sockets::in_directory(state.path());
     let ledger = LedgerFile {
         path: state.ledger(),
         expected_head: options.expected_head.clone(),
@@ -43,14 +43,14 @@ pub(super) fn serve(served: &Served, options: &Options) -> Result<ExitCode> {
     let started = adapter.snapshot()?;
     ledger.check_head(&started.head).in_file(&ledger.path)?;
     let config = state.path().join("gateway.toml");
-    let registration = openshell::registration(&socket, adapter.mode());
+    let registration = openshell::registration(&sockets, adapter.mode());
     write_private(&config, registration.as_bytes()).in_file(&config)?;
 
     let banner = format!(
         "Piecemeal interceptor · {} · fleet {}\n\
          Catalog  {}\n\
          Ledger   {} · revision {} · head {}\n\
-         Socket   {}\n\
+         Sockets  {} · {}\n\
          Deleted  {}\n\
          Gateway  configured with {}",
         adapter.mode().name(),
@@ -59,7 +59,8 @@ pub(super) fn serve(served: &Served, options: &Options) -> Result<ExitCode> {
         ledger.path.display(),
         started.revision,
         started.head,
-        socket.display(),
+        sockets.deciding.display(),
+        sockets.observing.display(),
         match &options.gateway {
             Some(name) => format!("as reported, and as listed by openshell --gateway {name}"),
             None => "as reported. Some deletions are not: see --gateway".to_string(),
@@ -69,7 +70,7 @@ pub(super) fn serve(served: &Served, options: &Options) -> Result<ExitCode> {
 
     let trace = options.trace.map(open_trace).transpose()?;
     let gateway = options.gateway.clone().map(OpenshellCommand::new);
-    let stopped = openshell::serve(adapter, trace, gateway, &socket, || _ = print(banner))?;
+    let stopped = openshell::serve(adapter, trace, gateway, &sockets, || _ = print(banner))?;
     print(format!(
         "Stopped at revision {} · head {}",
         stopped.revision, stopped.head

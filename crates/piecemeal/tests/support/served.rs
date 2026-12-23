@@ -9,7 +9,7 @@ use piecemeal::openshell::proto::{
 use prost_types::value::Kind;
 use serde_json::Value;
 use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
@@ -57,13 +57,26 @@ impl Served {
     }
 
     async fn client(&self) -> GatewayInterceptorClient<Channel> {
-        let address = format!("unix://{}", self.socket().display());
+        Self::client_at(&self.socket()).await
+    }
+
+    async fn client_at(socket: &Path) -> GatewayInterceptorClient<Channel> {
+        let address = format!("unix://{}", socket.display());
         GatewayInterceptorClient::connect(address).await.unwrap()
     }
 
     pub fn describe(&self, request: DescribeRequest) -> Result<InterceptorManifest, Status> {
+        self.describe_at(&self.socket(), request)
+    }
+
+    /// Asks the socket a gateway would, by its path in the registration.
+    pub fn describe_at(
+        &self,
+        socket: &Path,
+        request: DescribeRequest,
+    ) -> Result<InterceptorManifest, Status> {
         self.runtime.block_on(async {
-            let answer = self.client().await.describe(request).await;
+            let answer = Self::client_at(socket).await.describe(request).await;
             answer.map(tonic::Response::into_inner)
         })
     }

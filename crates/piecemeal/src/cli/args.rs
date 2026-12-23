@@ -70,9 +70,9 @@ pub(super) enum Command {
         #[arg(long, value_name = "HEAD", hide_short_help = true)]
         expected_head: Option<String>,
     },
-    /// Decide an OpenShell gateway's operations as it asks, on a socket in the state directory
+    /// Decide an OpenShell gateway's operations as it asks, on sockets in the state directory
     ///
-    /// Writes gateway.toml beside the socket: add it to the gateway's configuration. The
+    /// Writes gateway.toml beside them: add it to the gateway's configuration. The
     /// gateway has to run as the same user.
     ///
     /// A refusal begins with PM001 if a secret could reach a sink, or with PM002 if it cannot

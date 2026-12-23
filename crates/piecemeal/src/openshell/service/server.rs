@@ -1,4 +1,4 @@
-use super::interceptor::Interceptor;
+use super::interceptor::{Interceptor, Role};
 use super::proto::gateway_interceptor_server::{GatewayInterceptor, GatewayInterceptorServer};
 use super::proto::{
     DescribeRequest, InterceptorEvaluation, InterceptorManifest, InterceptorResult,
@@ -9,14 +9,31 @@ use crate::openshell::{Adapter, OpenshellCommand, Snapshot, keep_pruning};
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, mpsc};
 use tokio::net::UnixListener;
 use tokio::signal::unix::{SignalKind, signal};
+use tokio::sync::watch;
 use tokio_stream::wrappers::UnixListenerStream;
 use tonic::{Request, Response, Status};
 
-struct Service(Arc<Interceptor>);
+/// The gateway is asked on one socket and reports on the other: a binding that observes must fail
+/// open, and each socket's manifest must match its registration exactly.
+pub struct Sockets {
+    pub deciding: PathBuf,
+    pub observing: PathBuf,
+}
+
+impl Sockets {
+    pub fn in_directory(directory: &Path) -> Self {
+        Self {
+            deciding: directory.join("interceptor.sock"),
+            observing: directory.join("observer.sock"),
+        }
+    }
+}
+
+struct Service(Arc<Interceptor>, Role);
 
 #[tonic::async_trait]
 impl GatewayInterceptor for Service {
@@ -24,7 +41,9 @@ impl GatewayInterceptor for Service {
         &self,
         request: Request<DescribeRequest>,
     ) -> Result<Response<InterceptorManifest>, Status> {
-        self.0.describe(request.get_ref()).map(Response::new)
+        self.0
+            .describe(request.get_ref(), self.1)
+            .map(Response::new)
     }
 
     async fn snapshot_provider_profiles(
@@ -61,7 +80,7 @@ pub fn serve(
     adapter: Adapter,
     trace: Option<File>,
     gateway: Option<OpenshellCommand>,
-    socket: &Path,
+    sockets: &Sockets,
     ready: impl FnOnce(),
 ) -> crate::error::Result<Snapshot> {
     let (accepted, deletions) = mpsc::channel();
@@ -70,35 +89,63 @@ pub fn serve(
         let interceptor = Arc::clone(&interceptor);
         std::thread::spawn(move || keep_pruning(interceptor.adapter(), &gateway, &deletions));
     }
-    let in_socket = |error: io::Error| Error::ledger(error).context(socket.display());
-    match fs::remove_file(socket) {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => return Err(in_socket(error)),
-        _ => {}
+    let paths = [&sockets.deciding, &sockets.observing];
+    for socket in paths {
+        match fs::remove_file(socket) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(Error::ledger(error).context(socket.display()));
+            }
+            _ => {}
+        }
     }
 
     let runtime = tokio::runtime::Runtime::new().map_err(Error::ledger)?;
     let served = runtime.block_on(async {
-        let listener = UnixListener::bind(socket).map_err(in_socket)?;
-        fs::set_permissions(socket, fs::Permissions::from_mode(0o600)).map_err(in_socket)?;
-        let mut interrupt = signal(SignalKind::interrupt()).map_err(in_socket)?;
-        let mut terminate = signal(SignalKind::terminate()).map_err(in_socket)?;
-        let stop = async move {
+        let bind = |socket: &Path| {
+            let in_socket = |error: io::Error| Error::ledger(error).context(socket.display());
+            let listener = UnixListener::bind(socket).map_err(in_socket)?;
+            fs::set_permissions(socket, fs::Permissions::from_mode(0o600)).map_err(in_socket)?;
+            Ok::<_, Error>(UnixListenerStream::new(listener))
+        };
+        let (deciding, observing) = (bind(&sockets.deciding)?, bind(&sockets.observing)?);
+        let mut interrupt = signal(SignalKind::interrupt()).map_err(Error::ledger)?;
+        let mut terminate = signal(SignalKind::terminate()).map_err(Error::ledger)?;
+        let stop = Arc::new(watch::channel(false).0);
+        let signalled = Arc::clone(&stop);
+        tokio::spawn(async move {
             tokio::select! {
                 _ = interrupt.recv() => {}
                 _ = terminate.recv() => {}
             }
+            signalled.send_replace(true);
+        });
+        // Either stops both, so that one is never left serving alone.
+        let serve = |incoming, role| {
+            let mut stopping = stop.subscribe();
+            let stop = Arc::clone(&stop);
+            let service = Service(Arc::clone(&interceptor), role);
+            async move {
+                let served = tonic::transport::Server::builder()
+                    .add_service(GatewayInterceptorServer::new(service))
+                    .serve_with_incoming_shutdown(incoming, async move {
+                        let _ = stopping.wait_for(|stopped| *stopped).await;
+                    })
+                    .await;
+                stop.send_replace(true);
+                served
+            }
         };
         ready();
-        tonic::transport::Server::builder()
-            .add_service(GatewayInterceptorServer::new(Service(Arc::clone(
-                &interceptor,
-            ))))
-            .serve_with_incoming_shutdown(UnixListenerStream::new(listener), stop)
-            .await
-            .map_err(Error::ledger)
+        let (deciding, observing) = tokio::join!(
+            serve(deciding, Role::Deciding),
+            serve(observing, Role::Observing)
+        );
+        deciding.and(observing).map_err(Error::ledger)
     });
 
-    let _ = fs::remove_file(socket);
+    for socket in paths {
+        let _ = fs::remove_file(socket);
+    }
     served?;
     interceptor.snapshot()
 }

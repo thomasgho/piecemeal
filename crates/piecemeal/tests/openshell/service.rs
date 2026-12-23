@@ -8,7 +8,7 @@ use piecemeal::openshell::proto::{
     PostCommitEvaluation, ProtocolVersion, ValidateEvaluation, from_json,
 };
 use serde_json::{Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
@@ -83,10 +83,7 @@ fn describes_bindings() {
     };
     assert_eq!(
         phases("CreateSandbox"),
-        (
-            phases_of(&[P::Validate, P::PostCommit]),
-            "fail_closed".into()
-        )
+        (phases_of(&[P::Validate]), "fail_closed".into())
     );
     assert_eq!(
         phases("UpdateConfig"),
@@ -95,15 +92,20 @@ fn describes_bindings() {
     assert_eq!(
         phases("ImportProviderProfiles"),
         (
-            phases_of(&[P::ModifyOperation, P::Validate, P::PostCommit]),
+            phases_of(&[P::ModifyOperation, P::Validate]),
             "fail_closed".into()
         )
     );
-    assert_eq!(
-        phases("DeleteSandbox"),
-        (phases_of(&[P::PostCommit]), "fail_open".into())
-    );
-    assert_eq!(manifest.bindings.len(), 11);
+    assert_eq!(manifest.bindings.len(), 10);
+    let observing = served.state.join("observer.sock");
+    let reported = served.describe_at(&observing, DescribeRequest::default());
+    let reported = reported.unwrap();
+    assert_eq!(reported.failure_policy, "fail_open");
+    for binding in &reported.bindings {
+        assert_eq!(binding.phases, phases_of(&[P::PostCommit]));
+        assert_eq!(binding.failure_policy, "fail_open");
+    }
+    assert_eq!(reported.bindings.len(), 4);
     let extension = manifest.extension.unwrap();
     assert_eq!(extension.protocol_version.unwrap().major, 1);
     assert_eq!(
@@ -560,6 +562,53 @@ fn writes_gateway_config() {
         assert_eq!(fs::read_to_string(&config).unwrap(), expected);
         let mode = fs::metadata(&config).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
+        // What the gateway checks under binding_policy = "exact".
+        for (socket, bindings) in registered(&expected) {
+            let manifest = served.describe_at(Path::new(&socket), DescribeRequest::default());
+            let declared: Bindings = manifest
+                .unwrap()
+                .bindings
+                .iter()
+                .map(|binding| {
+                    let rpc = binding.selector.as_ref().unwrap().rpc.clone();
+                    let phases = binding.phases.iter().map(|phase| {
+                        let phase = GatewayInterceptorPhase::try_from(*phase).unwrap();
+                        let name = phase
+                            .as_str_name()
+                            .trim_start_matches("GATEWAY_INTERCEPTOR_PHASE_");
+                        name.to_ascii_lowercase()
+                    });
+                    (rpc, phases.collect())
+                })
+                .collect();
+            assert_eq!(declared, bindings, "{socket}");
+        }
         served.stop();
     }
+}
+
+/// Each registration's socket and bindings, from the lines `registration` writes.
+type Bindings = BTreeSet<(String, Vec<String>)>;
+
+fn registered(config: &str) -> Vec<(String, Bindings)> {
+    let quoted = |line: &str| {
+        line.split('"')
+            .skip(1)
+            .step_by(2)
+            .map(String::from)
+            .collect::<Vec<_>>()
+    };
+    let mut registered: Vec<(String, Bindings)> = Vec::new();
+    let mut rpc = String::new();
+    for line in config.lines() {
+        if let Some(endpoint) = line.strip_prefix("grpc_endpoint = \"unix://") {
+            registered.push((endpoint.trim_end_matches('"').to_string(), BTreeSet::new()));
+        } else if line.starts_with("rpc = ") {
+            rpc = quoted(line).remove(0);
+        } else if line.starts_with("phases = ") {
+            let (_, bindings) = registered.last_mut().unwrap();
+            bindings.insert((rpc.clone(), quoted(line)));
+        }
+    }
+    registered
 }

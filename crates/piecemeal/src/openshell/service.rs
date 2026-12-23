@@ -4,4 +4,4 @@ pub mod proto;
 mod server;
 
 pub use operations::registration;
-pub use server::serve;
+pub use server::{Sockets, serve};

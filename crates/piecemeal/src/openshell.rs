@@ -21,4 +21,4 @@ pub use reachability::{edges, unlisted_destinations};
 pub use rebase::rebase;
 pub use release::{Release, release};
 pub use requests::import_annotations;
-pub use service::{proto, registration, serve};
+pub use service::{Sockets, proto, registration, serve};

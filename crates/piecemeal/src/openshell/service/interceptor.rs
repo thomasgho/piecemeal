@@ -50,6 +50,13 @@ impl Outcome {
     }
 }
 
+/// Which socket the gateway called: one that is asked, or one that is told what was committed.
+#[derive(Clone, Copy)]
+pub enum Role {
+    Deciding,
+    Observing,
+}
+
 pub struct Interceptor {
     adapter: Adapter,
     trace: Option<Mutex<File>>,
@@ -76,9 +83,10 @@ impl Interceptor {
     pub fn describe(
         &self,
         request: &DescribeRequest,
+        role: Role,
     ) -> Result<InterceptorManifest, tonic::Status> {
         let Some(gateway) = &request.gateway else {
-            return Ok(self.manifest());
+            return Ok(self.manifest(role));
         };
         let version = gateway.protocol_version.as_ref();
         let major = version.map_or(1, |version| version.major);
@@ -93,7 +101,7 @@ impl Interceptor {
                          are unresolved"
                     );
                 }
-                Ok(self.manifest())
+                Ok(self.manifest(role))
             }
             (1, Some(missing)) => Err(tonic::Status::failed_precondition(format!(
                 "the gateway requires {missing}, which this interceptor does not offer"
@@ -104,19 +112,23 @@ impl Interceptor {
         }
     }
 
-    fn manifest(&self) -> InterceptorManifest {
-        let asked_about: Vec<&str> = operations::asked_about().collect();
-        let only_reported = operations::REPORTED
-            .iter()
-            .filter(|operation| !asked_about.contains(operation));
-        let binding = |operation: &&str| {
-            let is_asked_about = asked_about.contains(operation);
-            let modify = (*operation == operations::IMPORT_PROFILES)
-                .then_some(GatewayInterceptorPhase::ModifyOperation);
-            let validate = is_asked_about.then_some(GatewayInterceptorPhase::Validate);
-            let post_commit = operations::REPORTED
-                .contains(operation)
-                .then_some(GatewayInterceptorPhase::PostCommit);
+    fn manifest(&self, role: Role) -> InterceptorManifest {
+        let (operations, failure_policy) = match role {
+            Role::Deciding => (
+                operations::asked_about().collect(),
+                self.adapter.mode().failure_policy(),
+            ),
+            Role::Observing => (operations::REPORTED.to_vec(), "fail_open"),
+        };
+        let binding = |operation: &str| {
+            let phases = match role {
+                Role::Deciding if operation == operations::IMPORT_PROFILES => vec![
+                    GatewayInterceptorPhase::ModifyOperation,
+                    GatewayInterceptorPhase::Validate,
+                ],
+                Role::Deciding => vec![GatewayInterceptorPhase::Validate],
+                Role::Observing => vec![GatewayInterceptorPhase::PostCommit],
+            };
             InterceptorBinding {
                 id: operation
                     .rsplit('/')
@@ -127,26 +139,14 @@ impl Interceptor {
                     rpc: operation.to_string(),
                     ..Default::default()
                 }),
-                phases: [modify, validate, post_commit]
-                    .into_iter()
-                    .flatten()
-                    .map(i32::from)
-                    .collect(),
-                failure_policy: if is_asked_about {
-                    self.adapter.mode().failure_policy().into()
-                } else {
-                    "fail_open".into()
-                },
+                phases: phases.into_iter().map(i32::from).collect(),
+                failure_policy: failure_policy.into(),
             }
         };
         InterceptorManifest {
             name: "piecemeal".into(),
-            bindings: asked_about
-                .iter()
-                .chain(only_reported)
-                .map(binding)
-                .collect(),
-            failure_policy: self.adapter.mode().failure_policy().into(),
+            bindings: operations.into_iter().map(binding).collect(),
+            failure_policy: failure_policy.into(),
             extension: Some(PeerMetadata {
                 protocol_version: Some(ProtocolVersion { major: 1, minor: 0 }),
                 implementation_name: "piecemeal".into(),

@@ -2,7 +2,7 @@
 name = "piecemeal"
 grpc_endpoint = "unix:///var/lib/piecemeal/interceptor.sock"
 failure_policy = "fail_closed"
-binding_policy = "allowlist"
+binding_policy = "exact"
 max_patches = 256
 timeout = "2s"
 
@@ -48,9 +48,9 @@ phases = ["validate"]
 
 [[openshell.gateway.interceptors]]
 name = "piecemeal-observer"
-grpc_endpoint = "unix:///var/lib/piecemeal/interceptor.sock"
+grpc_endpoint = "unix:///var/lib/piecemeal/observer.sock"
 failure_policy = "fail_open"
-binding_policy = "allowlist"
+binding_policy = "exact"
 max_patches = 256
 timeout = "2s"
 

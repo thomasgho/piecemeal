@@ -5,6 +5,7 @@ pub enum Coverage {
     Unaffected(&'static str),
 }
 
+use super::server::Sockets;
 use crate::openshell::Mode;
 use Coverage::{Decided, Unaffected, Unresolved};
 use std::path::Path;
@@ -108,14 +109,14 @@ pub fn never_approved(service: &str, method: &str) -> Option<&'static str> {
 
 const MAX_PATCHES: usize = 256;
 
-pub fn registration(socket: &Path, mode: Mode) -> String {
-    let service = |name: &str, failure_policy: &str| {
+pub fn registration(sockets: &Sockets, mode: Mode) -> String {
+    let service = |name: &str, socket: &Path, failure_policy: &str| {
         format!(
             "[[openshell.gateway.interceptors]]\n\
              name = \"{name}\"\n\
              grpc_endpoint = \"unix://{}\"\n\
              failure_policy = \"{failure_policy}\"\n\
-             binding_policy = \"allowlist\"\n\
+             binding_policy = \"exact\"\n\
              max_patches = {MAX_PATCHES}\n\
              timeout = \"2s\"\n",
             socket.display()
@@ -140,8 +141,8 @@ pub fn registration(socket: &Path, mode: Mode) -> String {
     let reported: String = REPORTED
         .map(|operation| binding(operation, "\"post_commit\""))
         .concat();
-    let asking = service("piecemeal", mode.failure_policy());
-    let observing = service("piecemeal-observer", "fail_open");
+    let asking = service("piecemeal", &sockets.deciding, mode.failure_policy());
+    let observing = service("piecemeal-observer", &sockets.observing, "fail_open");
     format!("{asking}{asked}\n{observing}{reported}")
 }
 
