@@ -1,4 +1,14 @@
-# Piecemeal
+<p align="center">
+  <img src=".github/logo.png" alt="Piecemeal" width="140">
+</p>
+
+<h1 align="center">Piecemeal</h1>
+
+<p align="center">
+  <a href="https://github.com/thomasgho/piecemeal/actions/workflows/ci.yml"><img src="https://github.com/thomasgho/piecemeal/actions/workflows/ci.yml/badge.svg?branch=main" alt="CI"></a>
+  <a href="https://github.com/thomasgho/piecemeal/releases/latest"><img src="https://img.shields.io/github/v/release/thomasgho/piecemeal" alt="Latest release"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/thomasgho/piecemeal" alt="License"></a>
+</p>
 
 **Piecemeal provides information flow control for fleets of AI agent sandboxes.**
 
