@@ -33,6 +33,7 @@ pub fn read(method: &str, operation: &Value) -> Result<Request> {
         "ImportProviderProfiles" => parse(operation).and_then(ImportProfiles::request),
         "UpdateProviderProfiles" => parse(operation).and_then(UpdateProfile::request),
         "CreateProvider" => parse(operation).and_then(CreateProvider::request),
+        "SubmitPolicyAnalysis" => parse(operation).and_then(PolicyAnalysis::request),
         _ => {
             return error::unresolved(format!("{method} is not an operation this version decides"));
         }
@@ -413,6 +414,27 @@ impl UpdateConfig {
                 policy: Policy::from_endpoints(endpoints),
             })
         }
+    }
+}
+
+#[derive(Default, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "camelCase")]
+struct PolicyAnalysis {
+    proposed_chunks: Refused,
+
+    _workspace_scope: IgnoredAny,
+    _summaries: IgnoredAny,
+    _analysis_mode: IgnoredAny,
+    _name: IgnoredAny,
+    _network_activity_summaries: IgnoredAny,
+}
+
+impl PolicyAnalysis {
+    /// What a sandbox saw is recorded; only a proposed rule can be put in force.
+    fn request(self) -> Result<Request> {
+        let proposed = "the gateway can put a proposed rule in force without another call";
+        refuse(&[(&self.proposed_chunks, proposed)])?;
+        Ok(Request::NothingNew)
     }
 }
 

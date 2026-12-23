@@ -580,3 +580,24 @@ fn recognizes_probes() {
     );
     assert_eq!(super::probed_revision(&json!({})), None);
 }
+
+#[test]
+fn takes_policy_analyses_that_propose_nothing() {
+    let analysis = |fields: Value| {
+        let mut operation = json!({
+            "workspaceScope": {"workspace": "default"},
+            "name": "agent",
+            "analysisMode": "activity",
+            "networkActivitySummaries": [{"networkActivityCount": "4"}],
+        });
+        let fields = fields.as_object().unwrap().clone();
+        operation.as_object_mut().unwrap().extend(fields);
+        read("SubmitPolicyAnalysis", &operation)
+    };
+    assert_eq!(analysis(json!({})).unwrap(), Request::NothingNew);
+    let denied = json!({"analysisMode": "mechanistic", "summaries": [{"host": "a.test"}]});
+    assert_eq!(analysis(denied).unwrap(), Request::NothingNew);
+    let proposed = json!({"proposedChunks": [{"ruleName": "a"}]});
+    let found = reason(analysis(proposed));
+    assert!(found.contains("put a proposed rule in force"), "{found}");
+}

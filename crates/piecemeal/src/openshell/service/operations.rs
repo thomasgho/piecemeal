@@ -26,10 +26,7 @@ pub const OPERATIONS: [(&str, Coverage); 30] = [
         "openshell.v1.OpenShell/ExposeService",
         Unresolved("an exposed service answers callers the policy does not name"),
     ),
-    (
-        "openshell.v1.OpenShell/SubmitPolicyAnalysis",
-        Unresolved("the gateway can approve what it proposes without another call"),
-    ),
+    ("openshell.v1.OpenShell/SubmitPolicyAnalysis", Decided),
     (
         "openshell.v1.OpenShell/ApproveDraftChunk",
         Unresolved("merges a proposed rule into the policy in force"),

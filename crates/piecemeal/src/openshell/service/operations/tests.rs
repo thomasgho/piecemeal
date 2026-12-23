@@ -44,7 +44,7 @@ fn covers_all_operations() {
             .iter()
             .filter(|(_, coverage)| *coverage == Coverage::Decided)
             .count(),
-        6
+        7
     );
     assert_eq!(asked_about().count(), 10);
 }
