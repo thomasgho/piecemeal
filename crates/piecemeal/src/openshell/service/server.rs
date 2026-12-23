@@ -101,6 +101,10 @@ pub fn serve(
 
     let runtime = tokio::runtime::Runtime::new().map_err(Error::ledger)?;
     let served = runtime.block_on(async {
+        // Before a socket exists, so that whoever sees one can stop serve: a signal tokio
+        // receives before it listens for it is lost.
+        let mut interrupt = signal(SignalKind::interrupt()).map_err(Error::ledger)?;
+        let mut terminate = signal(SignalKind::terminate()).map_err(Error::ledger)?;
         let bind = |socket: &Path| {
             let in_socket = |error: io::Error| Error::ledger(error).context(socket.display());
             let listener = UnixListener::bind(socket).map_err(in_socket)?;
@@ -108,8 +112,6 @@ pub fn serve(
             Ok::<_, Error>(UnixListenerStream::new(listener))
         };
         let (deciding, observing) = (bind(&sockets.deciding)?, bind(&sockets.observing)?);
-        let mut interrupt = signal(SignalKind::interrupt()).map_err(Error::ledger)?;
-        let mut terminate = signal(SignalKind::terminate()).map_err(Error::ledger)?;
         let stop = Arc::new(watch::channel(false).0);
         let signalled = Arc::clone(&stop);
         tokio::spawn(async move {
