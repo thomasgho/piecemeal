@@ -1,0 +1,9 @@
+// Stands in for upstream's openshell.proto, one directory up, which gateway_interceptor.proto
+// imports for one message. That message belongs to a call this interceptor does not serve, and
+// the build would otherwise generate upstream's whole API.
+
+syntax = "proto3";
+
+package openshell.v1;
+
+message ProviderProfile {}

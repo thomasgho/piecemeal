@@ -226,6 +226,7 @@ fn rejects_unsupported_requests() {
             with(|o| o["serviceExposures"] = json!([{"port": 80.0}])),
             "exposed service",
         ),
+        (with(|o| o["parent"] = json!("lead")), "a child sandbox"),
         (
             with(|o| o["spec"]["providers"] = json!([""])),
             "names no provider",

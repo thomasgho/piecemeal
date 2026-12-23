@@ -11,7 +11,7 @@ use Coverage::{Decided, Unaffected, Unresolved};
 use std::path::Path;
 
 /// The OpenShell releases whose schema is in third_party/openshell, and is tested.
-pub const GATEWAYS: [&str; 2] = ["0.1.12", "0.1.13"];
+pub const GATEWAYS: [&str; 3] = ["0.1.12", "0.1.13", "0.1.14"];
 
 const NARROWS: Coverage = Unaffected("takes reach away or ends a lifetime");
 const RESUMES: Coverage = Unaffected("resumes a sandbox with the flows it had");

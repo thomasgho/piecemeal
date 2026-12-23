@@ -258,6 +258,7 @@ struct CreateSandbox {
     spec: SandboxSpec,
     workload_template: Value,
     service_exposures: Value,
+    parent: Refused,
 
     _labels: IgnoredAny,
     _annotations: IgnoredAny,
@@ -314,6 +315,11 @@ impl SandboxTemplate {
 impl CreateSandbox {
     fn request(self) -> Result<Request> {
         let sandbox_name = self.workspace_scope.sandbox(&self.name)?;
+        refuse(&[(
+            &self.parent,
+            "a child sandbox follows its parent's policy and runs what its parent asks, which \
+             this version does not track",
+        )])?;
         self.spec.template.check()?;
         if !is_default(&self.workload_template) {
             return error::unresolved("a workload template can bring a policy of its own");
