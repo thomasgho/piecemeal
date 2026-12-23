@@ -179,5 +179,5 @@ fn rejects_unreadable_entry() {
     unknown.basis = Some(serde_json::json!({"node": "a", "event": {"kind": "renamed"}}));
     let mut state = GatewayState::default();
     let error = state.apply(3, &[unknown]).unwrap_err().to_string();
-    assert!(error.contains("revision 4 was not recorded by"), "{error}");
+    assert!(error.contains("entry 4 was not recorded by"), "{error}");
 }

@@ -927,7 +927,7 @@ fn play(seed: u64) -> BTreeMap<&'static str, usize> {
             *counts.entry("taken").or_insert(0) += 1;
         }
         (Err((revision, why)), Err(error)) => {
-            let expected = format!("revision {revision} {why}");
+            let expected = format!("entry {revision} {why}");
             assert!(
                 error.to_string().contains(&expected),
                 "seed {seed}: {error}"

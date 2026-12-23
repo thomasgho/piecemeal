@@ -233,11 +233,11 @@ scenario() {
   openshell sandbox delete helper > /dev/null 2>&1 || true
   interceptor
   for _ in $(seq 60); do
-    "$piecemeal" status --state "$run/piecemeal" | grep '^Grants   none' > /dev/null && break
+    "$piecemeal" status --state "$run/piecemeal" | grep '^Flows    none' > /dev/null && break
     sleep 1
   done
   grep 'default/helper (.*) is gone' "$run/interceptor.log"
-  "$piecemeal" status --state "$run/piecemeal" | grep '^Grants   none'
+  "$piecemeal" status --state "$run/piecemeal" | grep '^Flows    none'
   grep -q 'ImportProviderProfiles probed' "$run/interceptor.log"
 
   # A name that was given back is of a new sandbox, once no change to the last is on its way.

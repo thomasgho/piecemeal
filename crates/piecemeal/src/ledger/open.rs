@@ -112,7 +112,7 @@ impl OpenLedger {
             let decision = self.session.decide(&entry.change)?;
             if decision != entry.decision {
                 return error::ledger(format!(
-                    "revision {} was recorded as {} and replays as {}",
+                    "entry {} was recorded as {} and replays as {}",
                     index + 1,
                     to_json(&entry.decision)?,
                     to_json(&decision)?

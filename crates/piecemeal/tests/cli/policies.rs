@@ -120,7 +120,7 @@ fn decides_against_earlier_grants() {
 
     let told = text(&fleet.check(new("default/publisher"), PUBLISHER, &[]));
     let ledger = fleet.ledger();
-    let title = format!("after revision 3 of {}", ledger.display());
+    let title = format!("after entry 3 of {}", ledger.display());
     assert!(told.contains(&title), "{told}");
     assert!(told.contains("4  REJECT   PM001"), "{told}");
 }
@@ -183,12 +183,12 @@ fn sandbox_names() {
     }
     refused(
         &empty.check(known("writer"), WRITER, &[]),
-        "writer is not known without a history",
+        "writer is not known without a ledger",
     );
     let approved = empty.check(new("writer"), WRITER, &[]);
     assert!(approved.status.success());
     assert!(
-        text(&approved).contains("· no history in"),
+        text(&approved).contains("· no ledger in"),
         "{}",
         text(&approved)
     );
@@ -352,6 +352,6 @@ fn defaults_to_the_service_files() {
         said.contains(&format!("Ledger   {}", ledger.display())),
         "{said}"
     );
-    assert!(text(&run(&["explain", "2"])).contains("Revision 2 of"));
+    assert!(text(&run(&["explain", "2"])).contains("Entry 2 of"));
     assert!(Path::new(&ledger).exists());
 }

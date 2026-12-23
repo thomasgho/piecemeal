@@ -235,8 +235,8 @@ impl Interceptor {
             Ruling::Rejected { revision, route } => {
                 let explanation = match caller {
                     Caller::Person => format!(
-                        "{}. Asking again changes nothing. An operator can see where each step \
-                         came from, with piecemeal explain {revision}",
+                        "{}. Asking again changes nothing. An operator can see which entry \
+                         permitted each flow, with piecemeal explain {revision}",
                         self.explain_route(method, operation, &route)
                     ),
                     // A sandbox learns nothing about the rest of the fleet.
@@ -263,7 +263,7 @@ impl Interceptor {
         let found = self.adapter.unlisted_destinations(method, operation);
         let (node, unlisted) = found.unwrap_or_default();
         let public = if sink == PUBLIC && node == *last && !unlisted.is_empty() {
-            format!(". {PUBLIC} here is {}", unlisted.join(", "))
+            format!(". {PUBLIC} here means {}", unlisted.join(", "))
         } else {
             String::new()
         };
@@ -376,7 +376,7 @@ impl Interceptor {
         let reason = error.as_deref().unwrap_or(annotation("piecemeal.reason"));
         let revision = match annotation("piecemeal.revision") {
             "" => String::new(),
-            revision => format!("revision {revision}"),
+            revision => format!("entry {revision}"),
         };
         let parts = [
             "piecemeal:",

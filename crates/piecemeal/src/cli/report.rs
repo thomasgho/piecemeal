@@ -13,7 +13,7 @@ fn decision_text(step: usize, decision: &Decision) -> String {
         }
         Decision::Approve(newly_exposed) => {
             let nodes = newly_exposed.join(", ");
-            format!("{step}  APPROVE  Newly exposed: {nodes}")
+            format!("{step}  APPROVE  Newly tainted: {nodes}")
         }
         Decision::Reject(route) => {
             format!("{step}  REJECT   {UNSAFE_FLOW}  {}", route.join(" → "))
@@ -89,12 +89,12 @@ pub(super) fn status_text(file: &Path, ledger: &Verified) -> String {
     let count = history.entries.len();
     let grants = edges(&ledger.grants);
     let mut lines = vec![
-        format!("Ledger   {} · revision {count}", file.display()),
+        format!("Ledger   {} · entry {count}", file.display()),
         format!("Head     {}", history.head),
         format!("Sources  {}", history.sources.join(", ")),
         format!("Sinks    {}", history.sinks.join(", ")),
-        format!("Exposed  {}", ledger.exposed.join(", ")),
-        format!("Grants   {}", grants.first().map_or("none", String::as_str)),
+        format!("Tainted  {}", ledger.exposed.join(", ")),
+        format!("Flows    {}", grants.first().map_or("none", String::as_str)),
     ];
     lines.extend(
         grants
@@ -139,11 +139,11 @@ fn route_text(revision: usize, route: &[(Edge, usize)]) -> Vec<String> {
         let origin = if *granted == revision {
             "requested here".to_string()
         } else {
-            format!("granted at revision {granted}")
+            format!("permitted at entry {granted}")
         };
         format!("{from} → {to}  {origin}")
     };
-    labelled("Route   ", route.iter().map(step))
+    labelled("Path    ", route.iter().map(step))
 }
 
 /// One revision, with what explains it.
@@ -165,7 +165,7 @@ impl Explanation<'_> {
             Change::Remove(changed) => ("remove", changed),
         };
         let mut lines = vec![
-            format!("Revision {revision} of {}", file.display()),
+            format!("Entry {revision} of {}", file.display()),
             if changed.is_empty() {
                 "Change   none: recorded for what it was decided from".to_string()
             } else {

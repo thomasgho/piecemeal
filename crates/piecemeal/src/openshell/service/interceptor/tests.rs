@@ -7,7 +7,7 @@ fn skill_quotes_refusals() {
     for text in [
         format!("{UNSAFE_FLOW}: {REFUSED}"),
         format!("{UNSAFE_FLOW}: this would let"),
-        "Asking again changes nothing. An operator can see where each step came from, with \
+        "Asking again changes nothing. An operator can see which entry permitted each flow, with \
          piecemeal explain"
             .into(),
         format!("## {UNRESOLVED}: {UNCLASSIFIED}"),

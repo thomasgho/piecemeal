@@ -194,9 +194,7 @@ pub(super) fn read_new_entries(connection: &Connection, history: &mut History) -
                 .transpose()?,
         })?;
         if revision != history.entries.len() as i64 || head != history.head {
-            return error::ledger(format!(
-                "revision {revision} does not match its recorded head"
-            ));
+            return error::ledger(format!("entry {revision} does not match its recorded head"));
         }
     }
     Ok(())

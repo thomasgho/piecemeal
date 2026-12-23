@@ -75,8 +75,7 @@ fn rebases_history() {
     let listing = Catalog::read(listing.as_bytes()).unwrap();
     let refused = ledger.with_file_name("listing.sqlite");
     let error = openshell::rebase(kernel(), &before, listing, "operator", &refused).unwrap_err();
-    let expected =
-        "under this catalog revision 7 would have been refused: more → default/sender → ";
+    let expected = "under this catalog entry 7 would have been refused: more → default/sender → ";
     assert!(error.to_string().contains(expected), "{error}");
     assert_eq!(error.kind(), piecemeal::ErrorKind::Invalid);
     assert!(!refused.exists());
@@ -181,7 +180,7 @@ fn rebase_applies_release_rules() {
     let catalog = Catalog::read(CATALOG.replace(endpoint, &serving).as_bytes()).unwrap();
     let out = ledger.with_file_name("out.sqlite");
     let error = openshell::rebase(kernel(), &before, catalog, "operator", &out).unwrap_err();
-    let expected = "revision 4 cannot be classified: a sandbox that reads what was released";
+    let expected = "entry 4 cannot be classified: a sandbox that reads what was released";
     assert!(error.to_string().contains(expected), "{error}");
 }
 

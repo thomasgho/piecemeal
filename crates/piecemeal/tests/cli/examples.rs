@@ -1,5 +1,5 @@
-//! The examples' histories, made as an interceptor makes them, and the commands their guides
-//! show, run as shown. PIECEMEAL_WRITE_EXAMPLES=1 writes the histories again.
+//! The examples' ledgers, made as an interceptor makes them, and the commands their guides
+//! show, run as shown. PIECEMEAL_WRITE_EXAMPLES=1 writes the ledgers again.
 
 use crate::support::command::installed;
 use crate::support::gateway::{created, deleted, with_catalog};
@@ -20,7 +20,7 @@ enum Step {
 
 use Step::{Create, Delete};
 
-const HISTORIES: [(&str, &str, &[Step]); 6] = [
+const LEDGERS: [(&str, &str, &[Step]); 6] = [
     ("shared-store", "empty", &[]),
     ("shared-store", "writer-running", &[Create("writer")]),
     (
@@ -92,26 +92,23 @@ fn play(example: &Path, ledger: &Path, steps: &[Step]) {
 }
 
 #[test]
-fn histories_are_made_as_recorded() {
+fn ledgers_are_made_as_recorded() {
     let scratch = Scratch::new("examples");
-    for (name, history, steps) in HISTORIES {
+    for (name, kept, steps) in LEDGERS {
         let example = example(name);
-        let shipped = example
-            .join("histories")
-            .join(history)
-            .join("ledger.sqlite");
+        let shipped = example.join("ledgers").join(kept).join("ledger.sqlite");
         if std::env::var_os("PIECEMEAL_WRITE_EXAMPLES").is_some() {
             let _ = fs::remove_file(&shipped);
             fs::create_dir_all(shipped.parent().unwrap()).unwrap();
             play(&example, &shipped, steps);
         }
-        let made = scratch.ledger_in(&format!("{name}-{history}"));
+        let made = scratch.ledger_in(&format!("{name}-{kept}"));
         play(&example, &made, steps);
         // The first entry names the ledger, which is never the same twice.
         let after_start = |ledger: &Path| verified(ledger).history.entries.split_off(1);
         let again = "PIECEMEAL_WRITE_EXAMPLES=1 writes it again";
         let made_again = after_start(&shipped) == after_start(&made);
-        assert!(made_again, "{name}/{history}: {again}");
+        assert!(made_again, "{name}/{kept}: {again}");
     }
 }
 

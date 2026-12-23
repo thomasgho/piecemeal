@@ -266,18 +266,18 @@ fn log(report: &PruneReport) {
     } in &report.deleted
     {
         match grants_ended_at {
-            Some(revision) => eprintln!(
-                "piecemeal: {name} ({id}) is gone · its grants ended at revision {revision}"
-            ),
+            Some(revision) => {
+                eprintln!("piecemeal: {name} ({id}) is gone · its flows ended at entry {revision}")
+            }
             None => eprintln!(
-                "piecemeal: {name} ({id}) is gone · no grants were ended: it had none left, or \
+                "piecemeal: {name} ({id}) is gone · no flows were ended: it had none left, or \
                  another sandbox may have its name"
             ),
         }
     }
     for (name, revision) in &report.freed_names {
         eprintln!(
-            "piecemeal: no sandbox is named {name} · the grants under the name ended at revision \
+            "piecemeal: no sandbox is named {name} · the flows under the name ended at entry \
              {revision}"
         );
     }

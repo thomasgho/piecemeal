@@ -22,14 +22,19 @@ the sandbox that wrote it is gone.
   (what one sandbox writes there, another can read), and which are **sinks** outside. A host it
   does not list counts as `public`.
 - **Policy**: an OpenShell sandbox's network policy, as a YAML file.
-- **History**: the record Piecemeal kept at a gateway, a file called `ledger.sqlite`. The examples
-  come with a few, so you can try everything without a gateway.
-- **`piecemeal check`**: would this policy be approved, after this history? It prints `APPROVE`
-  or `REJECT`, and exits with 0 or 1.
-- **`piecemeal status`**: what may hold a secret by now (`Exposed`) and what access is in force
-  (`Grants`).
+- **Ledger**: the record Piecemeal keeps at a gateway, a file called `ledger.sqlite`. Each
+  **entry** is one decision, numbered in order, and the entries are hash-chained, so that a
+  change to an old one is detected. The examples come with a few ledgers, so you can try
+  everything without a gateway.
+- **Flow**: `A → B`, data that may move from A to B, as a policy permits it. A flow ends when the
+  sandbox it belongs to is deleted.
+- **Tainted**: a sandbox or store that may hold a secret by now. It stays tainted after the flows
+  that tainted it end: a store keeps what was written to it.
+- **`piecemeal check`**: would this policy be approved, after the entries in this ledger? It
+  prints `APPROVE` or `REJECT`, and exits with 0 or 1.
+- **`piecemeal status`**: what is tainted, and which flows are in force.
 
-A refusal shows the **route** a secret could take: `A → B` means data could move from A to B.
+A refusal shows the **path** a secret could take, from its source to a sink.
 Sandboxes are named `default/NAME`, after OpenShell's default workspace.
 
 ## Trying them

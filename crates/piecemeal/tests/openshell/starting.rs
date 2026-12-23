@@ -59,7 +59,7 @@ fn rejects_unknown_entry_fields() {
         drop(Decider::create(kernel(), catalog(), ledger.clone(), first).unwrap());
         let error = Adapter::open(kernel(), catalog(), ledger);
         let error = error.err().unwrap().to_string();
-        assert!(error.contains("revision 1 was not recorded by"), "{error}");
+        assert!(error.contains("entry 1 was not recorded by"), "{error}");
     }
 }
 

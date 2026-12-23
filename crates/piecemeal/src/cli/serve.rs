@@ -49,7 +49,7 @@ pub(super) fn serve(served: &Served, options: &Options) -> Result<ExitCode> {
     let banner = format!(
         "Piecemeal interceptor · {} · fleet {}\n\
          Catalog  {}\n\
-         Ledger   {} · revision {} · head {}\n\
+         Ledger   {} · entry {} · head {}\n\
          Sockets  {} · {}\n\
          Deleted  {}\n\
          Gateway  configured with {}",
@@ -72,7 +72,7 @@ pub(super) fn serve(served: &Served, options: &Options) -> Result<ExitCode> {
     let gateway = options.gateway.clone().map(OpenshellCommand::new);
     let stopped = openshell::serve(adapter, trace, gateway, &sockets, || _ = print(banner))?;
     print(format!(
-        "Stopped at revision {} · head {}",
+        "Stopped at entry {} · head {}",
         stopped.revision, stopped.head
     ))
 }
@@ -95,11 +95,11 @@ fn check_history(state: &Path, create: bool) -> Result<()> {
     let exists = fs::metadata(ledger).is_ok_and(|file| file.len() > 0);
     match (exists, create) {
         (false, false) => error::invalid(
-            "there is no history here. If this fleet was served before, its ledger is missing \
+            "there is no ledger here. If this fleet was served before, its ledger is missing \
              and what its sandboxes and stores may hold is not known. Pass --create to start a \
-             history, for a fleet whose sandboxes and stores are new",
+             ledger, for a fleet whose sandboxes and stores are new",
         ),
-        (true, true) => error::invalid("there is a history here already. Serve without --create"),
+        (true, true) => error::invalid("there is a ledger here already. Serve without --create"),
         _ => Ok(()),
     }
 }

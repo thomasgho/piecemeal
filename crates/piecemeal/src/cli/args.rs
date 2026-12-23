@@ -25,8 +25,8 @@ pub(super) enum Command {
     Doctor,
     /// Decide whether a sandbox policy would be approved now, without recording it
     ///
-    /// It is decided on top of the history in the state directory, or on a fleet with no
-    /// grants if there is none. What providers would add to the policy is not counted here.
+    /// It is decided on top of the ledger in the state directory, or on a fleet with no
+    /// flows if there is none. What providers would add to the policy is not counted here.
     Check {
         policy: PathBuf,
         #[command(flatten)]
@@ -37,7 +37,7 @@ pub(super) enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Show the grants in force and what a secret could have reached
+    /// Show the flows in force and what is tainted
     Status {
         #[command(flatten)]
         state: StateArgs,
@@ -45,18 +45,18 @@ pub(super) enum Command {
         #[arg(long)]
         json: bool,
     },
-    /// Show one recorded decision, and where each step of a refused route came from
+    /// Show one entry of the ledger, and which entry permitted each flow on a refused path
     Explain {
         /// Counted from 1
         #[arg(value_parser = clap::value_parser!(u32).range(1..))]
-        revision: u32,
+        entry: u32,
         #[command(flatten)]
         state: StateArgs,
         /// Print one line of JSON
         #[arg(long)]
         json: bool,
     },
-    /// Decide the history again under a changed catalog
+    /// Decide the ledger again under a changed catalog
     ///
     /// The ledger is replaced only if the catalog would have approved everything that was
     /// approved, and takes no place for clean that may hold a secret. The old one is kept
@@ -78,16 +78,16 @@ pub(super) enum Command {
     Serve {
         #[command(flatten)]
         served: ServedArgs,
-        /// Start the history. Only the first time, and only for a fleet whose sandboxes and
+        /// Start the ledger. Only the first time, and only for a fleet whose sandboxes and
         /// stores are new: what older ones hold is not known
         #[arg(long, conflicts_with = "expected_head")]
         create: bool,
-        /// Allow every operation, and only log what would have been refused. The history
+        /// Allow every operation, and only log what would have been refused. The ledger
         /// then holds less than the sandboxes can reach, so it can never be enforced
         #[arg(long, requires = "create")]
         advisory: bool,
         /// The name the gateway is registered under with openshell. Its sandboxes are then
-        /// listed, as a platform administrator, to end the grants of those that are gone: the
+        /// listed, as a platform administrator, to end the flows of those that are gone: the
         /// gateway does not always report it
         #[arg(long, value_name = "NAME")]
         gateway: Option<String>,
@@ -122,10 +122,10 @@ pub(super) enum Command {
 #[derive(Debug, Args)]
 #[command(group = ArgGroup::new("sandbox_name").required(true))]
 pub(super) struct SandboxArgs {
-    /// A sandbox the history holds, by WORKSPACE/NAME
+    /// A sandbox the ledger holds, by WORKSPACE/NAME
     #[arg(long, value_name = "NAME", group = "sandbox_name")]
     sandbox: Option<String>,
-    /// A sandbox the history does not hold yet
+    /// A sandbox the ledger does not hold yet
     #[arg(long, value_name = "NAME", group = "sandbox_name")]
     new_sandbox: Option<String>,
 }
@@ -141,7 +141,7 @@ impl SandboxArgs {
 
 #[derive(Debug, Args)]
 pub(super) struct StateArgs {
-    /// The directory of the gateway's history [default: $XDG_STATE_HOME/piecemeal]
+    /// The directory that holds the gateway's ledger [default: $XDG_STATE_HOME/piecemeal]
     #[arg(long, value_name = "DIR")]
     state: Option<PathBuf>,
 }

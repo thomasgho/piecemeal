@@ -38,12 +38,8 @@ pub(super) fn check(
         report::check_json(ledger.as_ref().map(|_| decided.baseline), &decided.ruling)
     } else {
         let on = match &ledger {
-            Some(ledger) => format!(
-                "after revision {} of {}",
-                decided.baseline,
-                ledger.display()
-            ),
-            None => format!("no history in {}, so no grants", served.state.display()),
+            Some(ledger) => format!("after entry {} of {}", decided.baseline, ledger.display()),
+            None => format!("no ledger in {}, so no flows", served.state.display()),
         };
         let title = format!("Check · {} as {} · {on}", path.display(), request.name);
         report::check_text(title, decided.baseline + 1, &decided.ruling) + &decided.note
@@ -74,7 +70,7 @@ impl Request {
         let name = &self.name;
         if !self.has_history && self.expected_node == ExpectedNode::Existing {
             return error::invalid(format!(
-                "{name} is not known without a history. Use --new-sandbox to add it"
+                "{name} is not known without a ledger. Use --new-sandbox to add it"
             ));
         }
         let baseline = transaction.history().entries.len();
@@ -102,7 +98,7 @@ impl Request {
                 [.., last, sink]
                     if sink == PUBLIC && *last == grant.subject && !unlisted.is_empty() =>
                 {
-                    format!("\n   {PUBLIC} here is {hosts}")
+                    format!("\n   {PUBLIC} here means {hosts}")
                 }
                 _ => String::new(),
             },

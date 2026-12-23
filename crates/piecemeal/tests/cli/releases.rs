@@ -73,7 +73,7 @@ fn releases_a_file() {
 
     let reviewed = ["--digest", &digest];
     let released = release(notes, "release-collector", "public notes", &reviewed);
-    assert!(said(&released).contains("for release-collector · revision 2"));
+    assert!(said(&released).contains("for release-collector · entry 2"));
     assert!(said(&to_collector()).contains("it was released before"));
     assert_eq!(status(&ledger)["revision"], 2);
 

@@ -45,7 +45,7 @@ impl GatewayState {
         for (index, entry) in entries.iter().enumerate() {
             let Some(basis) = Basis::of(entry) else {
                 return error::ledger(format!(
-                    "revision {} was not recorded by an interceptor this version can follow",
+                    "entry {} was not recorded by an interceptor this version can follow",
                     from + index + 1
                 ));
             };

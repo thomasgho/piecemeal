@@ -29,11 +29,9 @@ pub fn run() -> Result<ExitCode> {
             json,
         } => decide::check(&policy, sandbox.named(), &served.resolve()?, json),
         Command::Status { state, json } => inspect::status(&state.resolve()?, json),
-        Command::Explain {
-            revision,
-            state,
-            json,
-        } => inspect::explain(revision as usize, &state.resolve()?, json),
+        Command::Explain { entry, state, json } => {
+            inspect::explain(entry as usize, &state.resolve()?, json)
+        }
         Command::Rebase {
             served,
             expected_head,

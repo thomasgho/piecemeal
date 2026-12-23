@@ -56,7 +56,7 @@ pub(super) fn release(
             error.context("the release is recorded but not served yet. Run this again to serve it")
         })?;
     let recorded = match revision {
-        Some(revision) => format!("revision {revision}"),
+        Some(revision) => format!("entry {revision}"),
         None => "it was released before".into(),
     };
     print(format!(

@@ -114,7 +114,7 @@ fn detects_altered_entry() {
     let head = status(&ledger)["head"].as_str().unwrap().to_string();
     let forgery = Forgery::of(&ledger);
     forgery.set(FORGE, &[APPROVE]);
-    let altered = "revision 4 does not match its recorded head";
+    let altered = "entry 4 does not match its recorded head";
     for args in [&["status"][..], &["explain", "1"]] {
         refused(&on_ledger(args, &ledger), altered);
     }
@@ -123,7 +123,7 @@ fn detects_altered_entry() {
     forgery.chain_again();
     refused(
         &on_ledger(&["status"], &ledger),
-        "revision 4 was recorded as {\"approve\":[]} and replays as {\"reject\":",
+        "entry 4 was recorded as {\"approve\":[]} and replays as {\"reject\":",
     );
 
     forgery.set("DELETE FROM entry WHERE revision = 4", &[]);
@@ -186,7 +186,7 @@ fn detects_replaced_rows() {
     connection.execute(replace, []).unwrap();
     refused(
         &on_ledger(&["status"], &replaced),
-        "revision 4 does not match its recorded head",
+        "entry 4 does not match its recorded head",
     );
 
     let swallowing = recorded(&scratch, "swallowing");
@@ -261,8 +261,5 @@ fn rejects_injected_names() {
     let forged = r#"{"approve":["docs publisher"]}"#;
     let statement = "UPDATE entry SET decision = ?1 WHERE revision = 3";
     forgery.set(statement, &[forged]).chain_again();
-    refused(
-        &on_ledger(&["status"], &ledger),
-        "revision 3 was recorded as",
-    );
+    refused(&on_ledger(&["status"], &ledger), "entry 3 was recorded as");
 }

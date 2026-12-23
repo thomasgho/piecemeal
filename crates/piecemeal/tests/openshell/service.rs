@@ -194,7 +194,7 @@ fn redacts_refusals() {
         publisher.reason,
         "PM001: this would let customer-data reach release-collector: customer-data → \
          default/writer → docs → default/publisher → release-collector. Asking again changes \
-         nothing. An operator can see where each step came from, with piecemeal explain 3"
+         nothing. An operator can see which entry permitted each flow, with piecemeal explain 3"
     );
 
     let hidden = served.evaluate("CreateSandbox", "sandbox", create("probe", &["10.0.5.20"]));
@@ -218,8 +218,8 @@ fn redacts_refusals() {
     assert_eq!(
         open.reason,
         "PM001: this would let customer-data reach public: customer-data → default/leaky → \
-         public. public here is example.com:443, pypi.org:443. Asking again changes nothing. An \
-         operator can see where each step came from, with piecemeal explain 4"
+         public. public here means example.com:443, pypi.org:443. Asking again changes nothing. An \
+         operator can see which entry permitted each flow, with piecemeal explain 4"
     );
     let mut elsewhere = create("publisher", &[DOCS, COLLECTOR]);
     elsewhere["workspaceScope"]["workspace"] = json!("partners");
@@ -228,7 +228,7 @@ fn redacts_refusals() {
         elsewhere.reason,
         "PM001: this would let customer-data reach release-collector: customer-data → \
          a sandbox of another workspace → docs → partners/publisher → release-collector. \
-         Asking again changes nothing. An operator can see where each step came from, with \
+         Asking again changes nothing. An operator can see which entry permitted each flow, with \
          piecemeal explain 5"
     );
     let provider = served.evaluate("AttachSandboxProvider", "user", json!({"name": "writer"}));
@@ -384,7 +384,7 @@ fn detects_replaced_ledger() {
 
     fs::write(&ledger, "").unwrap();
     let lost = refuses_to_serve(&state, catalog);
-    assert!(lost.contains("there is no history here"), "{lost}");
+    assert!(lost.contains("there is no ledger here"), "{lost}");
     let served = Served::resume(state, &["--create", "--catalog", catalog]);
     assert!(made(&served, "a").allowed);
     served.stop();
@@ -430,13 +430,13 @@ fn advisory_mode_only_logs() {
     fs::set_permissions(&trace, fs::Permissions::from_mode(0o600)).unwrap();
     let catalog = CATALOG_PATH;
     let lost = refuses_to_serve(&state.join("elsewhere"), catalog);
-    assert!(lost.contains("there is no history here"), "{lost}");
+    assert!(lost.contains("there is no ledger here"), "{lost}");
     assert!(!state.join("elsewhere").exists());
     let ledger = state.join("ledger.sqlite");
     fs::rename(&ledger, state.join("kept")).unwrap();
     assert!(state.join("lock").exists());
     let lost = refuses_to_serve(&state, catalog);
-    assert!(lost.contains("there is no history here"), "{lost}");
+    assert!(lost.contains("there is no ledger here"), "{lost}");
     fs::rename(state.join("kept"), &ledger).unwrap();
     assert_eq!(
         Command::new(env!("CARGO_BIN_EXE_piecemeal"))

@@ -14,15 +14,15 @@ listed, so it counts as `public`.
 
 ## 1. One after the other
 
-In `histories/sequential` the builder ran and was deleted, then the debug agent ran and was
+In `ledgers/sequential` the builder ran and was deleted, then the debug agent ran and was
 deleted. The packager is allowed:
 
 ```sh
-piecemeal check packager-policy.yaml --new-sandbox default/packager --catalog catalog.yaml --state histories/sequential
+piecemeal check packager-policy.yaml --new-sandbox default/packager --catalog catalog.yaml --state ledgers/sequential
 ```
 
 ```text
-Check · packager-policy.yaml as default/packager · after revision 7 of histories/sequential/ledger.sqlite
+Check · packager-policy.yaml as default/packager · after entry 7 of ledgers/sequential/ledger.sqlite
 8  APPROVE
    Not in the catalog, so taken to hold no secret: upload.pypi.org:443
 ```
@@ -31,33 +31,33 @@ The builder was gone before the debug agent could write anything from the databa
 
 ## 2. At the same time
 
-In `histories/overlapping` the same two ran at the same time, and were then deleted. Nothing is
-running in either history, yet here the packager is refused:
+In `ledgers/overlapping` the same two ran at the same time, and were then deleted. Nothing is
+running after either, yet here the packager is refused:
 
 ```sh
-piecemeal check packager-policy.yaml --new-sandbox default/packager --catalog catalog.yaml --state histories/overlapping
+piecemeal check packager-policy.yaml --new-sandbox default/packager --catalog catalog.yaml --state ledgers/overlapping
 ```
 
 ```text
-Check · packager-policy.yaml as default/packager · after revision 7 of histories/overlapping/ledger.sqlite
+Check · packager-policy.yaml as default/packager · after entry 7 of ledgers/overlapping/ledger.sqlite
 8  REJECT   PM001  prod-db → default/debug-agent → git → default/builder → build-cache → default/packager → public
-   public here is upload.pypi.org:443
+   public here means upload.pypi.org:443
 ```
 
 While both ran, the builder could copy what the debug agent wrote to git into the build cache.
-The build cache is among what may hold the secret:
+The build cache is tainted:
 
 ```sh
-piecemeal status --state histories/overlapping
+piecemeal status --state ledgers/overlapping
 ```
 
 ```text
-Ledger   histories/overlapping/ledger.sqlite · revision 7
+Ledger   ledgers/overlapping/ledger.sqlite · entry 7
 Head     c9630ff458e9cb6311aac3365da2f9d2ae094a48f8810f2eccd1d74d85e89c0b
 Sources  prod-db
 Sinks    public
-Exposed  prod-db, default/debug-agent, git, default/builder, build-cache
-Grants   none
+Tainted  prod-db, default/debug-agent, git, default/builder, build-cache
+Flows    none
 ```
 
 A check of what is running now would allow the packager both times. A check of every policy
@@ -65,15 +65,15 @@ ever given would refuse it both times.
 
 ## 3. A bridge
 
-In `histories/bridged` the builder and the packager are running. The debug agent reaches nothing
+In `ledgers/bridged` the builder and the packager are running. The debug agent reaches nothing
 outside, and is refused all the same:
 
 ```sh
-piecemeal check debug-agent-policy.yaml --new-sandbox default/debug-agent --catalog catalog.yaml --state histories/bridged
+piecemeal check debug-agent-policy.yaml --new-sandbox default/debug-agent --catalog catalog.yaml --state ledgers/bridged
 ```
 
 ```text
-Check · debug-agent-policy.yaml as default/debug-agent · after revision 5 of histories/bridged/ledger.sqlite
+Check · debug-agent-policy.yaml as default/debug-agent · after entry 5 of ledgers/bridged/ledger.sqlite
 6  REJECT   PM001  prod-db → default/debug-agent → git → default/builder → build-cache → default/packager → public
 ```
 

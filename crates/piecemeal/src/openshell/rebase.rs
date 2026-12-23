@@ -112,12 +112,12 @@ fn check_still_exposed(transaction: &mut Transaction, places: &[(Place, String)]
 fn decide_again(transaction: &mut Transaction, revision: usize, entry: &Entry) -> Result<()> {
     let Some(basis) = Basis::of(entry) else {
         return error::invalid(format!(
-            "revision {revision} was not decided from a policy, so it cannot be decided again"
+            "entry {revision} was not decided from a policy, so it cannot be decided again"
         ));
     };
     let unresolved = |reason: Error| {
         Error::unresolved(format!(
-            "under this catalog revision {revision} cannot be classified: {reason}"
+            "under this catalog entry {revision} cannot be classified: {reason}"
         ))
     };
     match &basis.event {
@@ -166,7 +166,7 @@ fn decide_again(transaction: &mut Transaction, revision: usize, entry: &Entry) -
         Ruling::Approved { .. } | Ruling::Unaffected => Ok(()),
         Ruling::Unresolved(reason) => Err(unresolved(Error::unresolved(reason))),
         Ruling::Rejected { route, .. } => error::invalid(format!(
-            "under this catalog revision {revision} would have been refused: {}",
+            "under this catalog entry {revision} would have been refused: {}",
             route.join(" → ")
         )),
     }

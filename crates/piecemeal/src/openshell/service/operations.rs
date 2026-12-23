@@ -14,7 +14,7 @@ use std::path::Path;
 pub const GATEWAYS: [&str; 2] = ["0.1.12", "0.1.13"];
 
 const NARROWS: Coverage = Unaffected("takes reach away or ends a lifetime");
-const RESUMES: Coverage = Unaffected("resumes a sandbox with the grants it had");
+const RESUMES: Coverage = Unaffected("resumes a sandbox with the flows it had");
 const CREDENTIAL: Coverage = Unaffected("changes a credential, not where traffic goes");
 const DRAFT: Coverage = Unaffected("changes a proposal that is not in force until approved");
 

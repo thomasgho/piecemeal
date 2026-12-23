@@ -1,6 +1,6 @@
 ---
 name: piecemeal
-description: What to do when a sandboxed tool fails with PM001 or PM002, or when the sandbox blocks a network connection. If your first sandboxed tool call fails with PM001 or PM002, your sandbox was not created and no sandboxed tool (including read) will work in this session; open this skill only with a host skill tool such as skills_read or skill_view if you have one, never retry, and never try other tools, hosts or sessions—tell the user the code, route and revision number, and stop.
+description: What to do when a sandboxed tool fails with PM001 or PM002, or when the sandbox blocks a network connection. If your first sandboxed tool call fails with PM001 or PM002, your sandbox was not created and no sandboxed tool (including read) will work in this session; open this skill only with a host skill tool such as skills_read or skill_view if you have one, never retry, and never try other tools, hosts or sessions—tell the user the code, path and entry number, and stop.
 ---
 
 # When Piecemeal or the sandbox refuses
@@ -20,10 +20,10 @@ or `PM002` (sometimes wrapped across `│` lines by the CLI).
 
 ## PM001: the change would let data out
 
-The message either names a route:
+The message either names the path the data could take:
 
 ```
-PM001: this would let customer-data reach collector: customer-data → default/oc-… → docs → default/oc-… → collector. Asking again changes nothing. An operator can see where each step came from, with piecemeal explain 8
+PM001: this would let customer-data reach collector: customer-data → default/oc-… → docs → default/oc-… → collector. Asking again changes nothing. An operator can see which entry permitted each flow, with piecemeal explain 8
 ```
 
 or says only `PM001: refused by the fleet's information-flow rules`.
@@ -33,14 +33,14 @@ or says only `PM001: refused by the fleet's information-flow rules`.
   earlier or concurrent sandbox with secret access could write stays off limits to any sandbox
   that can publish, even after that earlier sandbox is deleted. Names like `default/oc-…`
   (OpenClaw session sandboxes) or `a sandbox of another workspace` belong to other sessions.
-- **Unlisted hosts count as `public`:** When the message adds `public here is …`, those hosts are
+- **Unlisted hosts count as `public`:** When the message adds `public here means …`, those hosts are
   not listed as `trusted` in the catalog. Public package registries and APIs (`pypi.org`,
   `registry.npmjs.org`, `crates.io`, `github.com`) are `public` unless trusted, so a session that
   can reach confidential data cannot install public packages or fetch from them.
-- **Do not retry or route around it:** The same request gets the same answer. Do not try other
+- **Do not retry or work around it:** The same request gets the same answer. Do not try other
   tools, hosts, or sessions to carry out the refused step.
 - **What to tell the user:** State what you were trying to do, the code (`PM001`), and—when
-  shown—the route (joining any wrapped lines), what `public` refers to, and the revision number.
+  shown—the path (joining any wrapped lines), what `public` refers to, and the entry number.
 
 ## PM002: the change cannot be classified
 
@@ -67,8 +67,8 @@ proxy `403`—with no `PM001` or `PM002` code.
 
 ## What the user or an operator can do
 
-- **Inspect the refusal:** Run `piecemeal explain <revision>`. It shows which revision opened each
-  step of the route. A step through a sandbox ends when that sandbox is deleted; what a store or
+- **Inspect the refusal:** Run `piecemeal explain <entry>`. It shows which entry of the ledger
+  permitted each flow on the path. A flow through a sandbox ends when that sandbox is deleted; what a store or
   sandbox could already have learned stays.
 - **Use a narrower session:** Run the step in a separate session that either never touches the
   secret/exposed store or has no external access.

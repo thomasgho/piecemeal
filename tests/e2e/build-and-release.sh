@@ -90,7 +90,7 @@ made debug-agent debug-agent
 gone builder
 gone debug-agent
 refused packager packager
-"$piecemeal" status --state "$(state)" | grep '^Exposed' | sed 's/^/  /'
+"$piecemeal" status --state "$(state)" | grep '^Tainted' | sed 's/^/  /'
 gateway down
 
 start bridged

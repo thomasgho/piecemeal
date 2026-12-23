@@ -74,7 +74,7 @@ fn continues_a_ledger() {
     let told = on_ledger(&["explain", "6"], &ledger);
     let told = String::from_utf8_lossy(&told.stdout);
     assert!(
-        told.contains("Route    customer-data → writer  granted at revision 1"),
+        told.contains("Path     customer-data → writer  permitted at entry 1"),
         "{told}"
     );
     assert!(
@@ -86,7 +86,7 @@ fn continues_a_ledger() {
         rejected["change"],
         json!({"add": [["docs", "fresh-publisher"]]})
     );
-    refused(&on_ledger(&["explain", "7"], &ledger), "no revision 7");
+    refused(&on_ledger(&["explain", "7"], &ledger), "no entry 7");
 }
 
 #[test]

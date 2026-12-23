@@ -19,8 +19,7 @@ pub(super) fn explain(revision: usize, state: &Path, json: bool) -> Result<ExitC
     let history = read_verified(&ledger, None)?.history;
     let Some(entry) = history.entry(revision) else {
         let last = history.entries.len();
-        return error::invalid(format!("no revision {revision}, the last is {last}"))
-            .in_file(&ledger);
+        return error::invalid(format!("no entry {revision}, the last is {last}")).in_file(&ledger);
     };
     let explanation = report::Explanation {
         revision,

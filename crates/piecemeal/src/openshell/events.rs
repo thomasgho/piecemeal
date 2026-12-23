@@ -221,7 +221,7 @@ impl fmt::Display for Basis {
                 name_shared: false,
             } => format!("the deletion of sandbox {id}"),
             Event::SandboxDeleted { id, .. } => format!(
-                "the deletion of sandbox {id}. Another may have its name, so no grant was ended"
+                "the deletion of sandbox {id}. Another may have its name, so no flow was ended"
             ),
             Event::NameFreed {} => {
                 format!(
