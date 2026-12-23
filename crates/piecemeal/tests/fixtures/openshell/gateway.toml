@@ -1,3 +1,7 @@
+# Piecemeal's interceptors, for the gateway's gateway.d. The gateway does not combine
+# interceptor lists from different files: the last file that sets one wins, so a
+# gateway with other interceptors needs them all in one file.
+
 [openshell]
 version = 2
 

@@ -109,6 +109,10 @@ pub fn never_approved(service: &str, method: &str) -> Option<&'static str> {
 
 const MAX_PATCHES: usize = 256;
 
+const COMMENT: &str = "# Piecemeal's interceptors, for the gateway's gateway.d. The gateway does not combine\n\
+                       # interceptor lists from different files: the last file that sets one wins, so a\n\
+                       # gateway with other interceptors needs them all in one file.\n\n";
+
 pub fn registration(sockets: &Sockets, mode: Mode) -> String {
     let service = |name: &str, socket: &Path, failure_policy: &str| {
         format!(
@@ -143,7 +147,7 @@ pub fn registration(sockets: &Sockets, mode: Mode) -> String {
         .concat();
     let asking = service("piecemeal", &sockets.deciding, mode.failure_policy());
     let observing = service("piecemeal-observer", &sockets.observing, "fail_open");
-    format!("[openshell]\nversion = 2\n\n{asking}{asked}\n{observing}{reported}")
+    format!("{COMMENT}[openshell]\nversion = 2\n\n{asking}{asked}\n{observing}{reported}")
 }
 
 #[cfg(test)]
