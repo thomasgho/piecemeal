@@ -1,0 +1,15 @@
+version: 1
+
+network_policies:
+  database:
+    endpoints:
+      - host: db.internal.test
+        port: 5432
+    binaries:
+      - path: /usr/bin/psql
+  git:
+    endpoints:
+      - host: git.internal.test
+        port: 443
+    binaries:
+      - path: /usr/bin/git

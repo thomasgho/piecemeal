@@ -22,8 +22,8 @@ pub(crate) use top;
 
 pub const KERNEL: &str = top!("target/libexec/piecemeal/kernel");
 
-pub const CATALOG_PATH: &str = top!("examples/catalog.yaml");
-pub const CATALOG: &str = include_str!(top!("examples/catalog.yaml"));
+pub const CATALOG_PATH: &str = top!("examples/shared-store/catalog.yaml");
+pub const CATALOG: &str = include_str!(top!("examples/shared-store/catalog.yaml"));
 pub const CUSTOMERS: &str = "customers.internal.test";
 pub const DOCS: &str = "docs.internal.test";
 pub const COLLECTOR: &str = "collector.public.test";

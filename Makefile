@@ -54,6 +54,7 @@ dependencies:
 e2e: build
 	bash tests/e2e/openshell.sh
 	bash tests/e2e/openclaw.sh
+	bash tests/e2e/build-and-release.sh
 
 mutants: kernel
 	cargo mutants --in-place

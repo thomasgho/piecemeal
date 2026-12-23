@@ -10,8 +10,8 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const WRITER: &str = top!("examples/writer-policy.yaml");
-const PUBLISHER: &str = top!("examples/publisher-policy.yaml");
+const WRITER: &str = top!("examples/shared-store/writer-policy.yaml");
+const PUBLISHER: &str = top!("examples/shared-store/publisher-policy.yaml");
 
 /// A served fleet where the writer was approved and the publisher refused.
 struct Fleet {

@@ -1,6 +1,6 @@
 use super::{Catalog, ReleasePoint, Role, is_address};
 
-const EXAMPLE: &str = include_str!("../../../../examples/catalog.yaml");
+const EXAMPLE: &str = include_str!("../../../../examples/shared-store/catalog.yaml");
 
 #[test]
 fn reads_example() {

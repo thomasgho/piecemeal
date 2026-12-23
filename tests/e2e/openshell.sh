@@ -15,7 +15,7 @@ set -euo pipefail
 root=$(cd "$(dirname "$0")/../.." && pwd)
 run=${PIECEMEAL_E2E_RUN:-/tmp/piecemeal-e2e}
 piecemeal=$root/dist/bin/piecemeal
-example=$root/examples
+example=$root/examples/shared-store
 catalog=${PIECEMEAL_E2E_CATALOG:-$example/catalog.yaml}
 image=${PIECEMEAL_E2E_IMAGE:-docker.io/library/fedora:43}
 export XDG_CONFIG_HOME=$run/config XDG_STATE_HOME=$run/state

@@ -1,0 +1,15 @@
+version: 1
+
+network_policies:
+  cache:
+    endpoints:
+      - host: cache.internal.test
+        port: 443
+    binaries:
+      - path: /usr/bin/curl
+  registry:
+    endpoints:
+      - host: upload.pypi.org
+        port: 443
+    binaries:
+      - path: /usr/bin/twine

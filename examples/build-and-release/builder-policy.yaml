@@ -1,0 +1,15 @@
+version: 1
+
+network_policies:
+  git:
+    endpoints:
+      - host: git.internal.test
+        port: 443
+    binaries:
+      - path: /usr/bin/git
+  cache:
+    endpoints:
+      - host: cache.internal.test
+        port: 443
+    binaries:
+      - path: /usr/bin/curl

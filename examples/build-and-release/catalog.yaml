@@ -1,0 +1,11 @@
+version: 1
+fleet: build-and-release
+secrets:
+  prod-db:
+    endpoint: https://db.internal.test:5432
+stores:
+  git:
+    endpoint: https://git.internal.test:443
+  build-cache:
+    endpoint: https://cache.internal.test:443
+default: public

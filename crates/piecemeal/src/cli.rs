@@ -120,15 +120,15 @@ fn init() -> Result<ExitCode> {
     let files = [
         (
             "catalog.yaml",
-            include_str!("../../../examples/catalog.yaml"),
+            include_str!("../../../examples/shared-store/catalog.yaml"),
         ),
         (
             "writer-policy.yaml",
-            include_str!("../../../examples/writer-policy.yaml"),
+            include_str!("../../../examples/shared-store/writer-policy.yaml"),
         ),
         (
             "publisher-policy.yaml",
-            include_str!("../../../examples/publisher-policy.yaml"),
+            include_str!("../../../examples/shared-store/publisher-policy.yaml"),
         ),
     ];
     let exists = |name: &str| Path::new(name).symlink_metadata().is_ok();
