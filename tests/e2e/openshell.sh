@@ -60,7 +60,7 @@ up() {
   openshell gateway add https://127.0.0.1:17690 --name openshell --local > /dev/null 2>&1 || true
   cp "$OPENSHELL_LOCAL_TLS_DIR/ca.crt" "$OPENSHELL_LOCAL_TLS_DIR"/client/tls.{crt,key} \
     "$run/config/openshell/gateways/openshell/mtls/"
-  openshell status | grep -q 17690 || { echo 'the openshell command is not on the test gateway' >&2; exit 1; }
+  openshell status | grep 17690 > /dev/null || { echo 'the openshell command is not on the test gateway' >&2; exit 1; }
 }
 
 down() {
@@ -102,7 +102,7 @@ denied() { # code command...
     exit 1
   fi
   grep -q "$code" <<< "$output" || { echo "expected $code in: $output" >&2; exit 1; }
-  echo "$output" | grep "$code" | head -1
+  echo "$output" | grep "$code" | sed -n 1p
 }
 
 create() { # name policy flag...
@@ -214,26 +214,26 @@ scenario() {
   # The gateway reports the deletion of a running sandbox as accepted, and says nothing when
   # it is done. The interceptor asks it, once it has shown that it asks this interceptor.
   grants() { "$piecemeal" status --state "$run/piecemeal" --json | sed 's/.*"grants"://'; }
-  grants | grep -q '"default/helper"'
+  grants | grep '"default/helper"' > /dev/null
   for name in writer reader; do
     openshell sandbox delete "$name" > /dev/null 2>&1 || true
   done
   for _ in $(seq 60); do
-    grants | grep -qE '"default/(writer|reader)"' || break
+    grants | grep -E '"default/(writer|reader)"' > /dev/null || break
     sleep 1
   done
-  if grants | grep -qE '"default/(writer|reader)"'; then
+  if grants | grep -E '"default/(writer|reader)"' > /dev/null; then
     echo 'deleted sandboxes kept their grants' >&2
     exit 1
   fi
-  grants | grep -q '"default/helper"'
+  grants | grep '"default/helper"' > /dev/null
   # Nobody hears of the last deletion, until the interceptor starts again.
   kill "$(cat "$run/interceptor.pid")"
   while kill -0 "$(cat "$run/interceptor.pid")" 2> /dev/null; do sleep 0.1; done
   openshell sandbox delete helper > /dev/null 2>&1 || true
   interceptor
   for _ in $(seq 60); do
-    "$piecemeal" status --state "$run/piecemeal" | grep -q '^Grants   none' && break
+    "$piecemeal" status --state "$run/piecemeal" | grep '^Grants   none' > /dev/null && break
     sleep 1
   done
   grep 'default/helper (.*) is gone' "$run/interceptor.log"

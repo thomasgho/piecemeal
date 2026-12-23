@@ -44,7 +44,7 @@ export OPENSHELL_LOCAL_TLS_DIR=$run/state/openshell/tls
 
 # Nothing is deleted unless the openshell command answers for the test gateway.
 on_test_gateway() {
-  openshell status 2> /dev/null | grep -q '127\.0\.0\.1:17690' ||
+  openshell status 2> /dev/null | grep '127\.0\.0\.1:17690' > /dev/null ||
     { echo 'the openshell command is not on the test gateway; nothing was deleted' >&2; return 1; }
 }
 
@@ -253,7 +253,7 @@ scenario() {
   said=$(turn writer write)
   expect 'the writer' "$said" pushed
   if grep -q "$CUSTOMERS_KEY" <<< "$said"; then echo 'the writer saw the key' >&2; exit 1; fi
-  git --git-dir "$run/git/$docs/docs.git" show main:record.txt | grep -q "$canary"
+  git --git-dir "$run/git/$docs/docs.git" show main:record.txt | grep "$canary" > /dev/null
   writer_box=$(sandboxes)
 
   echo '2. A publisher that reads the docs and can reach the collector is refused its sandbox.'
@@ -268,7 +268,7 @@ scenario() {
   sleep 5
   said=$(turn reader read)
   expect 'the reader' "$said" "$canary"
-  reader_box=$(sandboxes | grep -v -x "$writer_box" | head -1)
+  reader_box=$(sandboxes | grep -v -x "$writer_box" | sed -n 1p)
 
   echo '4. The reader asks for the collector. No sandbox that reads the secret is left,'
   echo '   and the ledger still refuses: the docs hold what the writer put there.'
