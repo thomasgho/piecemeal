@@ -1,5 +1,5 @@
-//! The examples' ledgers, made as an interceptor makes them, and the commands their guides
-//! show, run as shown. PIECEMEAL_WRITE_EXAMPLES=1 writes the ledgers again.
+//! The examples' ledgers, made as an interceptor makes them, and the commands the guides and
+//! the README show, run as shown. PIECEMEAL_WRITE_EXAMPLES=1 writes the ledgers again.
 
 use crate::support::command::installed;
 use crate::support::gateway::{created, deleted, with_catalog};
@@ -133,21 +133,26 @@ fn shown(guide: &str) -> Vec<(String, String)> {
 
 #[test]
 fn guides_show_what_piecemeal_prints() {
+    let top = Path::new(EXAMPLES).parent().unwrap().to_path_buf();
+    let guides = [
+        top.clone(),
+        example("shared-store"),
+        example("build-and-release"),
+    ];
     let mut run = 0;
-    for name in ["shared-store", "build-and-release"] {
-        let example = example(name);
-        let guide = fs::read_to_string(example.join("README.md")).unwrap();
+    for folder in guides {
+        let guide = fs::read_to_string(folder.join("README.md")).unwrap();
         for (command, expected) in shown(&guide) {
             let args = command.strip_prefix("piecemeal ").unwrap();
             let output = Command::new(installed())
-                .current_dir(&example)
+                .current_dir(&folder)
                 .args(args.split_whitespace())
                 .output()
                 .unwrap();
             let printed = String::from_utf8(output.stdout).unwrap();
-            assert_eq!(printed, expected, "{name}: {command}");
+            assert_eq!(printed, expected, "{}: {command}", folder.display());
             run += 1;
         }
     }
-    assert!(run >= 6, "{run}");
+    assert!(run >= 7, "{run}");
 }

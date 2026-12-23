@@ -14,10 +14,10 @@ use='
   [ -d "$examples" ] || examples=/opt/p/examples
   cd "$examples/shared-store"
   piecemeal check writer-policy.yaml --new-sandbox default/writer --catalog catalog.yaml \
-    --state histories/empty
+    --state ledgers/empty
   status=0
   piecemeal check publisher-policy.yaml --new-sandbox default/publisher --catalog catalog.yaml \
-    --state histories/writer-running > "$work/result" || status=$?
+    --state ledgers/writer-running > "$work/result" || status=$?
   [ "$status" = 1 ]
   grep -q "customer-data → default/writer → docs → default/publisher → release-collector" "$work/result"
   cd "$work"
@@ -36,14 +36,17 @@ ubuntu=docker.io/library/ubuntu:22.04
 alma=docker.io/library/almalinux:9
 
 in_container "$ubuntu" 'dpkg --force-depends -i /packages/*.deb
-  dpkg-deb -c /packages/*.deb | grep -q LICENSES-rust || exit 1
+  dpkg-deb -c /packages/*.deb > contents
+  grep -q LICENSES-rust contents && grep -q doc/piecemeal/README.md contents || exit 1
   test -s /usr/share/piecemeal/skills/piecemeal/SKILL.md || exit 1;' deb &
 in_container "$alma" 'rpm -i --nodeps /packages/*.rpm
-  rpm -qlp /packages/*.rpm | grep -q LICENSES-rust || exit 1
+  rpm -qlp /packages/*.rpm > contents
+  grep -q LICENSES-rust contents && grep -q doc/piecemeal/README.md contents || exit 1
   test -s /usr/share/piecemeal/skills/piecemeal/SKILL.md || exit 1;' rpm &
 in_container "$ubuntu" 'mkdir /opt/p; tar -xzf /packages/*.tar.gz -C /opt/p --strip-components=1
   ln -s /opt/p/bin/piecemeal /usr/local/bin/piecemeal
-  test -s /opt/p/LICENSES-rust && test -s /opt/p/skills/piecemeal/SKILL.md || exit 1;' archive &
+  test -s /opt/p/LICENSES-rust && test -s /opt/p/skills/piecemeal/SKILL.md \
+    && test -s /opt/p/README.md || exit 1;' archive &
 failed=0
 for job in $(jobs -p); do wait "$job" || failed=1; done
 exit "$failed"

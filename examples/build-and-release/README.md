@@ -1,7 +1,7 @@
 # Build and release
 
 Why Piecemeal remembers what ran before, and why a sandbox can be refused for what others may
-do. New to Piecemeal? Read [the introduction](../README.md) first, then
+do. New to Piecemeal? Read [the README](../../README.md) first, then
 [shared-store](../shared-store/README.md).
 
 A builder reads git and writes the build cache. A debug agent reads the production database and

@@ -1,7 +1,7 @@
 # A shared store
 
 How two sandboxes that are each allowed can together let a secret out. New to Piecemeal? Read
-[the introduction](../README.md) first.
+[the README](../../README.md) first.
 
 A writer reads customer records and writes to the docs. A publisher reads the docs and posts to
 a collector outside. Neither policy, alone, lets customer records out.

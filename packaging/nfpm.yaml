@@ -19,6 +19,8 @@ contents:
   - src: skills
     dst: /usr/share/piecemeal/skills
     type: tree
+  - src: README.md
+    dst: /usr/share/doc/piecemeal/README.md
   - src: LICENSE
     dst: /usr/share/doc/piecemeal/LICENSE
   - src: dist/LICENSES-lean
