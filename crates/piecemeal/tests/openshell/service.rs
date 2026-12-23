@@ -165,10 +165,7 @@ fn annotates_imports_and_answers_probes() {
         served.evaluate("ImportProviderProfiles", "user", probe.clone()),
     ] {
         assert!(!answer.allowed && answer.patches.is_empty());
-        assert!(
-            answer.reason.starts_with("PM003: revision 0 has the head "),
-            "{answer:?}"
-        );
+        assert!(answer.reason.starts_with("PM003: "), "{answer:?}");
     }
     let nothing = served.modify("ImportProviderProfiles", json!({"profiles": 1.0}));
     assert!(nothing.allowed && nothing.patches.is_empty());

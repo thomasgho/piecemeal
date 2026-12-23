@@ -81,10 +81,6 @@ impl Adapter {
         self.decider.read_history(read)
     }
 
-    pub fn head_at(&self, revision: usize) -> Result<Option<String>> {
-        self.decider.head_at(revision)
-    }
-
     pub(super) fn transaction<T>(
         &self,
         action: impl FnOnce(&GatewayState, &mut Transaction) -> Result<T>,

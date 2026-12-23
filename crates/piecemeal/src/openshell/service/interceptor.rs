@@ -8,7 +8,7 @@ use super::proto::{
 use crate::catalog::PUBLIC;
 use crate::decider::{Ruling, UNSAFE_FLOW};
 use crate::error;
-use crate::openshell::{Adapter, Caller, Mode, Snapshot, requests, responses};
+use crate::openshell::{Adapter, Caller, Mode, Probes, Snapshot, requests, responses};
 use parking_lot::Mutex;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -60,6 +60,7 @@ pub struct Interceptor {
     adapter: Adapter,
     trace: Option<Mutex<File>>,
     accepted_deletions: Sender<String>,
+    probes: Probes,
 }
 
 impl Interceptor {
@@ -68,11 +69,16 @@ impl Interceptor {
             adapter,
             trace: trace.map(Mutex::new),
             accepted_deletions,
+            probes: Probes::default(),
         }
     }
 
     pub fn adapter(&self) -> &Adapter {
         &self.adapter
+    }
+
+    pub fn probes(&self) -> &Probes {
+        &self.probes
     }
 
     pub fn snapshot(&self) -> error::Result<Snapshot> {
@@ -181,8 +187,8 @@ impl Interceptor {
         let is_import = format!("{service}/{method}") == operations::IMPORT_PROFILES;
         match &evaluation.phase {
             Some(Phase::ModifyOperation(_) | Phase::Validate(_)) if is_import => {
-                if let Some(revision) = requests::probed_revision(body) {
-                    return self.answer_probe(revision);
+                if let Some(id) = requests::probe(body) {
+                    return Ok(self.answer_probe(id));
                 }
             }
             _ => {}
@@ -283,15 +289,14 @@ impl Interceptor {
             .collect()
     }
 
-    fn answer_probe(&self, revision: usize) -> error::Result<InterceptorResult> {
-        let head = self.adapter.head_at(revision)?;
-        let head = head.unwrap_or_else(|| "of another ledger".to_string());
-        Ok(InterceptorResult {
+    fn answer_probe(&self, id: &str) -> InterceptorResult {
+        self.probes.heard(id);
+        InterceptorResult {
             allowed: false,
-            reason: requests::probe_reply(revision, &head),
+            reason: "PM003: a probe of piecemeal serve's own. Nothing is imported".into(),
             status_code: "ABORTED".into(),
             ..self.allow(Outcome::Probed, None)
-        })
+        }
     }
 
     fn annotate_import(&self, operation: &Value) -> InterceptorResult {

@@ -1,14 +1,39 @@
-use super::adapter::{Adapter, Snapshot};
-use super::requests::{PROBE_PREFIX, probe_reply};
+use super::adapter::Adapter;
+use super::requests::PROBE_PREFIX;
 use crate::error::{self, Error, Result};
+use parking_lot::Mutex;
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::Duration;
+
+/// The ids of the last probes the interceptor was asked about. It proves that a gateway asks
+/// this interceptor: a gateway that does not refuses the id, and nothing is imported.
+#[derive(Default)]
+pub struct Probes(Mutex<VecDeque<String>>);
+
+const PROBES_KEPT: usize = 16;
+
+impl Probes {
+    pub fn heard(&self, id: &str) {
+        let mut heard = self.0.lock();
+        if heard.len() == PROBES_KEPT {
+            heard.pop_front();
+        }
+        heard.push_back(id.to_string());
+    }
+
+    /// Others' probes can push one out, which only delays what it was for.
+    pub fn was_heard(&self, id: &str) -> bool {
+        let mut heard = self.0.lock();
+        let found = heard.iter().position(|probe| probe == id);
+        found.and_then(|index| heard.remove(index)).is_some()
+    }
+}
 
 pub struct OpenshellCommand {
     pub path: PathBuf,
@@ -32,19 +57,16 @@ impl OpenshellCommand {
             .map_err(|error| Error::invalid(format!("{}: {error}", self.path.display())))
     }
 
-    fn check_interceptor(&self, revision: usize, head: &str) -> Result<()> {
-        let profile = format!("id: \"{PROBE_PREFIX}{revision}\"\ndisplay_name: Piecemeal\n");
+    fn check_interceptor(&self, heard: &dyn Fn(&str) -> bool) -> Result<()> {
+        let id = format!("{PROBE_PREFIX}{}", uuid::Uuid::new_v4().simple());
+        let profile = format!("id: \"{id}\"\ndisplay_name: Piecemeal\n");
         let failed = |error: io::Error| Error::invalid(format!("cannot write a probe: {error}"));
         let mut builder = tempfile::Builder::new();
         let mut file = builder.suffix(".yaml").tempfile().map_err(failed)?;
         file.write_all(profile.as_bytes()).map_err(failed)?;
         let path = file.path().to_string_lossy();
-        let output = self.run(&["provider", "profile", "import", "-f", &path])?;
-        // The CLI wraps and indents its error output.
-        let plain =
-            |text: &str| -> String { text.chars().filter(char::is_ascii_alphanumeric).collect() };
-        let message = plain(&String::from_utf8_lossy(&output.stderr));
-        if !output.status.success() && message.contains(&plain(&probe_reply(revision, head))) {
+        self.run(&["provider", "profile", "import", "-f", &path])?;
+        if heard(&id) {
             return Ok(());
         }
         error::invalid(format!(
@@ -54,10 +76,10 @@ impl OpenshellCommand {
         ))
     }
 
-    fn list_checked(&self, ledger: &Snapshot) -> Result<Existing> {
-        self.check_interceptor(ledger.revision, &ledger.head)?;
+    fn list_checked(&self, heard: &dyn Fn(&str) -> bool) -> Result<Existing> {
+        self.check_interceptor(heard)?;
         let existing = self.list()?;
-        self.check_interceptor(ledger.revision, &ledger.head)?;
+        self.check_interceptor(heard)?;
         Ok(existing)
     }
 
@@ -138,9 +160,11 @@ pub struct DeletedSandbox {
     pub grants_ended_at: Option<usize>,
 }
 
+/// `heard` says whether the interceptor was asked about a probe, by its id.
 pub fn prune(
     adapter: &Adapter,
     openshell: &OpenshellCommand,
+    heard: &dyn Fn(&str) -> bool,
     wait: impl FnOnce(Duration),
 ) -> Result<PruneReport> {
     let ledger = adapter.snapshot()?;
@@ -153,7 +177,7 @@ pub fn prune(
         return Ok(report);
     }
 
-    let existing = openshell.list_checked(&ledger)?;
+    let existing = openshell.list_checked(heard)?;
     for (id, name) in &ledger.sandboxes {
         if !existing.ids.contains(id) {
             report.deleted.push(DeletedSandbox {
@@ -171,7 +195,7 @@ pub fn prune(
         .any(|name| is_missing(&existing, name))
     {
         wait(adapter.time_to_carry_out());
-        let existing = openshell.list_checked(&ledger).map_err(|error| {
+        let existing = openshell.list_checked(heard).map_err(|error| {
             let recorded = report.deleted.len();
             error.context(format!(
                 "the deletion of {recorded} sandboxes was recorded, but no name was freed"
@@ -195,7 +219,12 @@ const LONGEST_WAIT: Duration = Duration::from_secs(300);
 
 /// Prunes once at the start, and after each deletion the gateway only accepted, until that
 /// sandbox is gone from the gateway.
-pub fn keep_pruning(adapter: &Adapter, openshell: &OpenshellCommand, accepted: &Receiver<String>) {
+pub fn keep_pruning(
+    adapter: &Adapter,
+    openshell: &OpenshellCommand,
+    probes: &Probes,
+    accepted: &Receiver<String>,
+) {
     let mut pending = BTreeSet::new();
     let mut swept = false;
     let mut wait = FIRST_SWEEP;
@@ -215,7 +244,8 @@ pub fn keep_pruning(adapter: &Adapter, openshell: &OpenshellCommand, accepted: &
             Err(RecvTimeoutError::Timeout) => {}
         }
         wait = (wait * 2).min(LONGEST_WAIT);
-        match prune(adapter, openshell, thread::sleep).and_then(|report| {
+        let heard = |id: &str| probes.was_heard(id);
+        match prune(adapter, openshell, &heard, thread::sleep).and_then(|report| {
             log(&report);
             adapter.snapshot()
         }) {

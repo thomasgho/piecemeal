@@ -62,3 +62,17 @@ fn rejects_unknown_entry_fields() {
         assert!(error.contains("revision 1 was not recorded by"), "{error}");
     }
 }
+
+#[test]
+fn heads_are_unique() {
+    let heads = ["one", "two"].map(|name| {
+        let ledger = scratch_ledger(name);
+        let adapter = crate::support::gateway::adapter(&ledger);
+        let operation = create("a", &[CUSTOMERS]);
+        adapter
+            .decide("CreateSandbox", &operation, Caller::Person)
+            .unwrap();
+        verified(&ledger).history.head
+    });
+    assert_ne!(heads[0], heads[1]);
+}

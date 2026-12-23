@@ -570,15 +570,12 @@ fn reads_provider_requests() {
 #[test]
 fn recognizes_probes() {
     let import = |ids: &[&str]| json!({"profiles": ids.iter().map(|id| json!({"profile": {"id": id}})).collect::<Vec<_>>()});
-    assert_eq!(super::probed_revision(&import(&["piecemeal:12"])), Some(12));
-    for ids in [&["git"][..], &["piecemeal:"], &["piecemeal:x"], &[]] {
-        assert_eq!(super::probed_revision(&import(ids)), None, "{ids:?}");
+    let probe = import(&["piecemeal:12ab"]);
+    assert_eq!(super::probe(&probe), Some("piecemeal:12ab"));
+    for ids in [&["git"][..], &["piecemeal"], &["piecemeal:12", "git"], &[]] {
+        assert_eq!(super::probe(&import(ids)), None, "{ids:?}");
     }
-    assert_eq!(
-        super::probed_revision(&import(&["piecemeal:12", "git"])),
-        None
-    );
-    assert_eq!(super::probed_revision(&json!({})), None);
+    assert_eq!(super::probe(&json!({})), None);
 }
 
 #[test]

@@ -12,23 +12,41 @@ use std::time::Duration;
 
 const SETTLES: Duration = Duration::from_secs(7);
 
-fn openshell_with(scratch: &Path, probe: &str, pages: &[(&str, &[&str])]) -> PathBuf {
-    openshell_that_turns(scratch, [probe, probe], pages)
+/// What the interceptor heard, as an `openshell` that asks it passes on its probes.
+fn heard(scratch: &Path) -> impl Fn(&str) -> bool {
+    let heard = scratch.join("heard");
+    move |id: &str| fs::read_to_string(&heard).is_ok_and(|text| text.lines().any(|line| line == id))
 }
 
+fn openshell_with(scratch: &Path, asks: bool, pages: &[(&str, &[&str])]) -> PathBuf {
+    openshell_that_turns(scratch, [asks, asks], pages)
+}
+
+/// An `openshell` whose gateway asks this interceptor first and then, or not.
 fn openshell_that_turns(
     scratch: &Path,
-    [first, then]: [&str; 2],
+    [first, then]: [bool; 2],
     pages: &[(&str, &[&str])],
 ) -> PathBuf {
-    let asked = scratch.join("asked");
+    let (asked, heard) = (scratch.join("asked"), scratch.join("heard"));
     let _ = fs::remove_file(&asked);
-    let asked = asked.display();
+    let _ = fs::remove_file(&heard);
+    let (asked, heard) = (asked.display(), heard.display());
+    let pass = |asks: bool| {
+        let passes = "sed -n 's/^id: \"\\(.*\\)\"$/\\1/p' \"$5\"";
+        if asks {
+            format!("{passes} >> '{heard}'")
+        } else {
+            "true".to_string()
+        }
+    };
     let mut script = "[ \"$1 $2\" = '--gateway ours' ] || exit 3\nshift 2\n".to_string();
     script += "case \"$*\" in\n";
     script += &format!(
-        "  'provider profile import'*) if [ -e '{asked}' ]; then echo \"{then}\"; else \
-         echo \"{first}\"; touch '{asked}'; fi >&2; exit 1 ;;\n"
+        "  'provider profile import -f '*) if [ -e '{asked}' ]; then {}; else {}; \
+         touch '{asked}'; fi; exit 1 ;;\n",
+        pass(then),
+        pass(first)
     );
     for (index, (token, ids)) in pages
         .iter()
@@ -80,7 +98,8 @@ fn ends_grants_of_missing_sandboxes() {
             path: command.to_path_buf(),
             gateway: "ours".into(),
         };
-        openshell::prune(&pruning, &openshell, |wait| waited.set(Some(wait)))
+        let heard = heard(state);
+        openshell::prune(&pruning, &openshell, &heard, |wait| waited.set(Some(wait)))
     };
     let missing = state.join("missing");
     assert_eq!(
@@ -99,11 +118,6 @@ fn ends_grants_of_missing_sandboxes() {
     let standing = pruning.snapshot().unwrap();
     assert_eq!(standing.sandboxes.len(), 3);
     assert_eq!(standing.revision, revision(&serving));
-    assert_eq!(
-        serving.head_at(standing.revision).unwrap(),
-        Some(standing.head.clone())
-    );
-    assert_eq!(serving.head_at(standing.revision + 1).unwrap(), None);
 
     let refuses = |command: &Path, expected: &str| {
         let error = prune(command).unwrap_err();
@@ -112,44 +126,24 @@ fn ends_grants_of_missing_sandboxes() {
     };
     refuses(&missing, "No such file");
     let empty: &[(&str, &[&str])] = &[("", &[])];
-    let elsewhere = openshell_with(state, "id is not a valid profile id", empty);
+    let elsewhere = openshell_with(state, false, empty);
     refuses(&elsewhere, "does not ask the interceptor of this ledger");
-    let said =
-        |revision: usize, head: &str| format!("PM003: revision {revision} has the head {head}");
-    let zeros = "0".repeat(64);
-    for other in [
-        said(standing.revision, &zeros),
-        said(standing.revision + 1, &standing.head),
-        format!("another matter: {}", standing.head),
-        said(standing.revision, &standing.head).replace("PM003: ", "previous "),
-    ] {
-        refuses(
-            &openshell_with(state, &other, empty),
-            "does not ask the interceptor",
-        );
-    }
-
-    let (start, end) = standing.head.split_at(40);
-    let answer = format!(
-        "  | PM003: revision {} has\n  | the head {start}\n  | {end}",
-        standing.revision
-    );
-    refuses(&openshell_with(state, &answer, &[]), "were not listed");
+    refuses(&openshell_with(state, true, &[]), "were not listed");
     refuses(
-        &openshell_with(state, &answer, &[("", &["id-1", ""])]),
+        &openshell_with(state, true, &[("", &["id-1", ""])]),
         "not one this version reads",
     );
     refuses(
-        &openshell_with(state, &answer, &[("", &["id-1", "id-2_"])]),
+        &openshell_with(state, true, &[("", &["id-1", "id-2_"])]),
         "not one this version reads",
     );
 
     let pages: &[(&str, &[&str])] = &[("", &["id-9 twice"]), ("next", &["id-1 stays"])];
     let circle: &[(&str, &[&str])] = &[("", &["id-1"]), ("next", &["id-2"]), ("next", &[])];
-    refuses(&openshell_with(state, &answer, circle), "repeats a page");
-    let turned = openshell_that_turns(state, [&answer, "id is not valid"], pages);
+    refuses(&openshell_with(state, true, circle), "repeats a page");
+    let turned = openshell_that_turns(state, [true, false], pages);
     refuses(&turned, "does not ask the interceptor");
-    let report = prune(&openshell_with(state, &answer, pages)).unwrap();
+    let report = prune(&openshell_with(state, true, pages)).unwrap();
     assert_eq!(report.known, 3);
     let told: Vec<_> = report
         .deleted
@@ -169,8 +163,7 @@ fn ends_grants_of_missing_sandboxes() {
 
     let pages: &[(&str, &[&str])] = &[("", &["id-1 stays"])];
     let standing = pruning.snapshot().unwrap();
-    let answer = said(standing.revision, &standing.head);
-    let report = prune(&openshell_with(state, &answer, pages)).unwrap();
+    let report = prune(&openshell_with(state, true, pages)).unwrap();
     assert_eq!(waited.get(), Some(SETTLES));
     assert!(report.deleted.is_empty());
     assert_eq!(
@@ -191,16 +184,13 @@ fn frees_a_name_no_sandbox_took() {
     assert!(matches!(made.unwrap(), Ruling::Approved { .. }));
     let standing = serving.snapshot().unwrap();
     assert!(standing.sandboxes.is_empty());
-    let answer = format!(
-        "PM003: revision {} has the head {}",
-        standing.revision, standing.head
-    );
-    let command = openshell_with(ledger.parent().unwrap(), &answer, &[("", &[])]);
+    let state = ledger.parent().unwrap();
+    let command = openshell_with(state, true, &[("", &[])]);
     let openshell = openshell::OpenshellCommand {
         path: command,
         gateway: "ours".into(),
     };
-    let report = openshell::prune(&serving, &openshell, |_| {}).unwrap();
+    let report = openshell::prune(&serving, &openshell, &heard(state), |_| {}).unwrap();
     let freed = [("default/a".to_string(), standing.revision + 1)];
     assert_eq!(report.freed_names, freed);
 }
@@ -221,18 +211,4 @@ fn reused_name_is_not_freed() {
     assert_eq!(adapter.free_name("default/a", &then).unwrap(), None);
     let live = adapter.snapshot().unwrap().sandboxes;
     assert_eq!(live["id-1"], "default/a");
-}
-
-#[test]
-fn heads_are_unique() {
-    let heads = ["one", "two"]
-        .map(|name| adapter(&scratch_ledger(name)))
-        .map(|adapter| {
-            adapter
-                .decide("CreateSandbox", &create("a", &[DOCS]), Caller::Person)
-                .unwrap();
-            [1, 2].map(|revision| adapter.head_at(revision).unwrap().unwrap())
-        });
-    assert_ne!(heads[0][0], heads[1][0]);
-    assert_ne!(heads[0][1], heads[1][1]);
 }

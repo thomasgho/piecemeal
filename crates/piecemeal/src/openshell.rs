@@ -16,7 +16,7 @@ pub use events::{Basis, Event, Mode, places};
 pub use gateway::{NameUse, bare_name, current_node};
 pub(crate) use policy::Endpoint;
 pub use policy::Policy;
-pub use prune::{DeletedSandbox, OpenshellCommand, PruneReport, keep_pruning, prune};
+pub use prune::{DeletedSandbox, OpenshellCommand, Probes, PruneReport, keep_pruning, prune};
 pub use reachability::{edges, unlisted_destinations};
 pub use rebase::rebase;
 pub use release::{Release, release};

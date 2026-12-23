@@ -158,10 +158,6 @@ impl Decider {
         }
     }
 
-    pub fn head_at(&self, revision: usize) -> Result<Option<String>> {
-        self.transaction(|transaction| transaction.ledger.head_at(revision))
-    }
-
     pub fn read_history<T>(&self, read: impl FnOnce(&History) -> T) -> Result<T> {
         self.transaction(|transaction| Ok(read(transaction.history())))
     }

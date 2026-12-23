@@ -87,7 +87,10 @@ pub fn serve(
     let interceptor = Arc::new(Interceptor::new(adapter, trace, accepted));
     if let Some(gateway) = gateway {
         let interceptor = Arc::clone(&interceptor);
-        std::thread::spawn(move || keep_pruning(interceptor.adapter(), &gateway, &deletions));
+        std::thread::spawn(move || {
+            let adapter = interceptor.adapter();
+            keep_pruning(adapter, &gateway, interceptor.probes(), &deletions);
+        });
     }
     let paths = [&sockets.deciding, &sockets.observing];
     for socket in paths {
