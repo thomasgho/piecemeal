@@ -99,8 +99,8 @@ impl Interceptor {
         match (major, required.find(|required| *required != CONTRACT)) {
             (1, None) => {
                 let version = gateway.implementation_version.trim_start_matches('v');
-                if !operations::GATEWAYS.contains(&version) {
-                    let known = operations::GATEWAYS.join(" and ");
+                if matches!(role, Role::Deciding) && !operations::GATEWAYS.contains(&version) {
+                    let known = operations::GATEWAYS.join(", ");
                     eprintln!(
                         "piecemeal: warning: the gateway is OpenShell {version:?} and this reads \
                          {known}. Operations with fields it does not know are unresolved"

@@ -143,7 +143,7 @@ pub fn registration(sockets: &Sockets, mode: Mode) -> String {
         .concat();
     let asking = service("piecemeal", &sockets.deciding, mode.failure_policy());
     let observing = service("piecemeal-observer", &sockets.observing, "fail_open");
-    format!("{asking}{asked}\n{observing}{reported}")
+    format!("[openshell]\nversion = 2\n\n{asking}{asked}\n{observing}{reported}")
 }
 
 #[cfg(test)]

@@ -1,3 +1,6 @@
+[openshell]
+version = 2
+
 [[openshell.gateway.interceptors]]
 name = "piecemeal"
 grpc_endpoint = "unix:///var/lib/piecemeal/interceptor.sock"

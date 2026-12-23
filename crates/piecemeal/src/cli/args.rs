@@ -71,8 +71,8 @@ pub(super) enum Command {
     },
     /// Decide an OpenShell gateway's operations as it asks, on sockets in the state directory
     ///
-    /// Writes gateway.toml beside them: add it to the gateway's configuration. The
-    /// gateway has to run as the same user.
+    /// Writes gateway.toml beside them, for the gateway's gateway.d folder of drop-in configs.
+    /// The gateway has to run as the same user.
     ///
     /// A refusal begins with PM001 if a secret could reach a sink, or with PM002 if it cannot
     /// be told what the operation would do.

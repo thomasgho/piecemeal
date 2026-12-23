@@ -49,9 +49,10 @@ up() {
   {
     printf '[openshell]\nversion = 2\n\n[openshell.gateway]\n'
     printf 'bind_address = "127.0.0.1:17690"\ncompute_driver = "podman"\n\n'
-    printf '[openshell.drivers.podman]\nhealth_check_interval_secs = 10\n\n'
-    cat "$run/piecemeal/gateway.toml"
+    printf '[openshell.drivers.podman]\nhealth_check_interval_secs = 10\n'
   } > "$run/config/openshell/gateway.toml"
+  install -d -m 700 "$run/config/openshell/gateway.d"
+  install -m 600 "$run/piecemeal/gateway.toml" "$run/config/openshell/gateway.d/90-piecemeal.toml"
   openshell-gateway config preflight > /dev/null
   (cd "$run" && exec nohup openshell-gateway --name piecemeal-e2e \
     > "$run/gateway.log" 2>&1 < /dev/null) &
