@@ -1,5 +1,8 @@
 # A shared store
 
+How two sandboxes that are each allowed can together let a secret out. New to Piecemeal? Read
+[the introduction](../README.md) first.
+
 A writer reads customer records and writes to the docs. A publisher reads the docs and posts to
 a collector outside. Neither policy, alone, lets customer records out.
 
@@ -8,13 +11,15 @@ a collector outside. Neither policy, alone, lets customer records out.
 - `customers.internal.test` holds a secret, `customer-data`.
 - `docs.internal.test` is a store: what is written there can be read back.
 - `collector.public.test` is a sink, `release-collector`.
-- `inference.internal.test` is trusted: nothing passes through it.
+- `inference.internal.test`, the model provider, is trusted: what is sent there is taken not to
+  come out again.
 
 A host the catalog does not list counts as `public`.
 
 ## 1. Each policy alone
 
-In `histories/empty` nothing has run yet. Either sandbox may be created:
+In `histories/empty` nothing has run yet. Either sandbox may be created. `--new-sandbox` names a
+sandbox the history does not have yet, and `--state` is the folder that holds the history:
 
 ```sh
 piecemeal check writer-policy.yaml --new-sandbox default/writer --catalog catalog.yaml --state histories/empty
@@ -25,7 +30,8 @@ Check · writer-policy.yaml as default/writer · after revision 1 of histories/e
 2  APPROVE  Newly exposed: default/writer, docs
 ```
 
-The writer and the docs could then hold customer records. The publisher alone is allowed too:
+`2` is the number this change would get in the history. `Newly exposed` lists what could then hold
+customer records: the writer, and the docs it writes to. The publisher alone is allowed too:
 
 ```sh
 piecemeal check publisher-policy.yaml --new-sandbox default/publisher --catalog catalog.yaml --state histories/empty
