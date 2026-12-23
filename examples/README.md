@@ -1,16 +1,47 @@
 # Examples
 
-Each folder is a small fleet: a catalog, its sandbox policies, and ledgers that Piecemeal
-recorded for it at an OpenShell gateway. With them you can try Piecemeal without a gateway. Read
-[the README](../README.md) first for what Piecemeal does and the words used here.
+These examples demonstrate how Piecemeal evaluates information flows across multiple
+OpenShell sandboxes, accounting for both active policies and historical data exposure.
 
-Build with `make build` and put `dist/bin` on your `PATH`, or install a package, which puts these
-folders in `/usr/share/piecemeal/examples`. Then go into a folder and follow its guide:
+Each example includes a YAML catalog, OpenShell sandbox policies and recorded SQLite
+ledgers representing different fleet states. The ledgers are replayed through the decision
+kernel during analysis.
 
-1. [shared-store](shared-store/README.md): two sandboxes that are each allowed, and together
-   would let a secret out through the store they share.
-2. [build-and-release](build-and-release/README.md): why the order of events matters. The same
-   sandboxes, run in another order, get another answer, and a sandbox that reaches nothing
-   outside can be refused.
+## Prerequisites
 
-Sandboxes are named `default/NAME`, after OpenShell's default workspace.
+Install Piecemeal using the instructions in the [project README](../README.md), then verify
+the installation.
+
+```sh
+piecemeal doctor
+```
+
+Select an example below and run its commands from the corresponding directory. Source
+builds and extracted release archives include the `examples/` directory. Package
+installations place it at `/usr/share/piecemeal/examples`.
+
+The walkthroughs use offline policy evaluation and require no running OpenShell gateway.
+
+## Walkthroughs
+
+| Example | Demonstrates |
+| --- | --- |
+| [Shared store](shared-store/README.md) | Indirect exposure through a shared repository and persistent taint after sandbox deletion. |
+| [Build and release](build-and-release/README.md) | The effect of sandbox lifecycle ordering, overlapping policies and multi-hop information flows. |
+
+Start with the shared-store example, which introduces the information flow model and
+ledger inspection. Build and release extends that model to longer paths and different
+execution histories.
+
+## Reading the output
+
+Each `piecemeal check` command evaluates a proposed sandbox policy against one of the
+included ledgers without modifying it. Sandboxes are identified by `WORKSPACE/NAME`, using
+OpenShell's `default` workspace in these examples.
+
+An `APPROVE` result means the policy is admissible in the modeled fleet state. A
+`REJECT PM001` result includes the potential path from a sensitive source to an external
+sink. Rejections are expected outcomes in these walkthroughs and return exit code 1.
+
+Use `piecemeal status --state DIR` to inspect the active flows and historical taint recorded
+in a ledger.
