@@ -1,20 +1,43 @@
-use super::{Coverage, OPERATIONS, asked_about, registration};
+use super::{Coverage, GATEWAYS, OPERATIONS, asked_about, registration};
 use crate::openshell::{Mode, Sockets, requests};
 use prost_reflect::{
     DescriptorPool, DynamicMessage, ExtensionDescriptor, FieldDescriptor, Kind, MapKey,
     MessageDescriptor, Value as ReflectValue,
 };
 use std::collections::{BTreeSet, HashMap};
-use std::path::Path;
+use std::fs;
+use std::path::{Path, PathBuf};
 
-const INTERCEPTABLE: &str =
-    include_str!("../../../../../../third_party/openshell/v0.1.12/interceptable.txt");
+const UPSTREAM: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../third_party/openshell");
+
+fn pinned(gateway: &str) -> PathBuf {
+    Path::new(UPSTREAM).join(format!("v{gateway}"))
+}
+
+#[test]
+fn reads_the_gateways_pinned() {
+    let found = fs::read_dir(UPSTREAM).unwrap().map(|entry| {
+        let name = entry.unwrap().file_name();
+        name.into_string().unwrap()
+    });
+    let listed = GATEWAYS.map(|gateway| format!("v{gateway}"));
+    assert_eq!(found.collect::<BTreeSet<_>>(), listed.into());
+    let built = GATEWAYS.last().unwrap();
+    for gateway in GATEWAYS {
+        for contract in ["gateway_interceptor.proto", "extension.proto"] {
+            let read = |gateway| fs::read(pinned(gateway).join("proto").join(contract)).unwrap();
+            assert!(read(gateway) == read(built), "{gateway} {contract}");
+        }
+    }
+}
 
 #[test]
 fn covers_all_operations() {
-    let upstream: BTreeSet<&str> = INTERCEPTABLE.lines().collect();
     let classified: BTreeSet<&str> = OPERATIONS.iter().map(|(operation, _)| *operation).collect();
-    assert_eq!(classified, upstream);
+    for gateway in GATEWAYS {
+        let listed = fs::read_to_string(pinned(gateway).join("interceptable.txt")).unwrap();
+        assert_eq!(classified, listed.lines().collect(), "{gateway}");
+    }
     assert_eq!(classified.len(), OPERATIONS.len());
     assert_eq!(
         OPERATIONS
@@ -33,26 +56,23 @@ fn matches_example() {
     assert_eq!(registration(&sockets, Mode::Enforcing), example);
 }
 
-const SCHEMA: &str = concat!(
-    env!("CARGO_MANIFEST_DIR"),
-    "/../../third_party/openshell/v0.1.12/proto"
-);
-
-fn schema() -> DescriptorPool {
-    let mut compiler = protox::Compiler::new([SCHEMA]).unwrap();
+fn schema(gateway: &str) -> DescriptorPool {
+    let mut compiler = protox::Compiler::new([pinned(gateway).join("proto")]).unwrap();
     compiler.open_file("openshell.proto").unwrap();
     compiler.descriptor_pool()
 }
 
 #[test]
 fn operations_are_upstreams() {
-    let schema = schema();
-    for (operation, _) in OPERATIONS {
-        let (service, method) = operation.split_once('/').unwrap();
-        let service = schema.get_service_by_name(service).unwrap();
-        let found = service.methods().find(|found| found.name() == method);
-        let found = found.unwrap_or_else(|| panic!("{operation}"));
-        assert!(!found.is_client_streaming() && !found.is_server_streaming());
+    for gateway in GATEWAYS {
+        let schema = schema(gateway);
+        for (operation, _) in OPERATIONS {
+            let (service, method) = operation.split_once('/').unwrap();
+            let service = schema.get_service_by_name(service).unwrap();
+            let found = service.methods().find(|found| found.name() == method);
+            let found = found.unwrap_or_else(|| panic!("{gateway} {operation}"));
+            assert!(!found.is_client_streaming() && !found.is_server_streaming());
+        }
     }
 }
 
@@ -140,32 +160,33 @@ fn set(kind: &Kind) -> ReflectValue {
 
 #[test]
 fn reads_every_field_upstream_shows() {
-    let schema = schema();
-    let secret = schema.get_extension_by_name("openshell.options.v1.secret");
-    let requests = Requests {
-        secret: secret.unwrap(),
-    };
-    let service = schema
-        .get_service_by_name("openshell.v1.OpenShell")
-        .unwrap();
-    let decided = OPERATIONS
-        .iter()
-        .filter(|(_, coverage)| *coverage == Coverage::Decided);
     let mut unread = Vec::new();
-    let mut fields = 0;
-    for (operation, _) in decided {
-        let method = operation.rsplit('/').next().unwrap();
-        let input = service.methods().find(|found| found.name() == method);
-        for (path, request) in requests.of(&input.unwrap().input(), &[]) {
-            fields += 1;
-            let operation = serde_json::to_value(&request).unwrap();
-            if let Err(error) = requests::read(method, &operation)
-                && error.to_string().contains("is not understood")
-            {
-                unread.push(format!("{method}{path}: {error}"));
+    for gateway in GATEWAYS {
+        let schema = schema(gateway);
+        let secret = schema.get_extension_by_name("openshell.options.v1.secret");
+        let requests = Requests {
+            secret: secret.unwrap(),
+        };
+        let service = schema.get_service_by_name("openshell.v1.OpenShell");
+        let service = service.unwrap();
+        let decided = OPERATIONS
+            .iter()
+            .filter(|(_, coverage)| *coverage == Coverage::Decided);
+        let mut fields = 0;
+        for (operation, _) in decided {
+            let method = operation.rsplit('/').next().unwrap();
+            let input = service.methods().find(|found| found.name() == method);
+            for (path, request) in requests.of(&input.unwrap().input(), &[]) {
+                fields += 1;
+                let operation = serde_json::to_value(&request).unwrap();
+                if let Err(error) = requests::read(method, &operation)
+                    && error.to_string().contains("is not understood")
+                {
+                    unread.push(format!("{gateway} {method}{path}: {error}"));
+                }
             }
         }
+        assert!(fields > 100, "{gateway}: {fields}");
     }
     assert!(unread.is_empty(), "{}", unread.join("\n"));
-    assert!(fields > 100, "{fields}");
 }

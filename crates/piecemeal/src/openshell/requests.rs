@@ -1,6 +1,6 @@
-//! Every field of an OpenShell v0.1.12 request is named here, as upstream's schema has it; an
-//! unknown one is an error. Fields with a leading underscore cannot widen what a sandbox reaches,
-//! and those of type `Refused` are refused when present.
+//! Every field of an OpenShell request is named here, as the schema of each release in
+//! third_party/openshell has it; an unknown one is an error. Fields with a leading underscore
+//! cannot widen what a sandbox reaches, and those of type `Refused` are refused when present.
 
 use super::events::{RecordedEndpoint, recorded_endpoints};
 use super::{Endpoint, Policy};
@@ -192,6 +192,8 @@ struct EndpointField {
     _allow_uninspected_credentials: IgnoredAny,
     _provider_credentialed: IgnoredAny,
     _token_grant_owner: IgnoredAny,
+    _forward_request_id: IgnoredAny,
+    _forward_trace_context: IgnoredAny,
 }
 
 #[derive(Clone, Copy, Default, Deserialize)]

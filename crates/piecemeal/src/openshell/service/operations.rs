@@ -10,6 +10,9 @@ use crate::openshell::Mode;
 use Coverage::{Decided, Unaffected, Unresolved};
 use std::path::Path;
 
+/// The OpenShell releases whose schema is in third_party/openshell, and is tested.
+pub const GATEWAYS: [&str; 2] = ["0.1.12", "0.1.13"];
+
 const NARROWS: Coverage = Unaffected("takes reach away or ends a lifetime");
 const RESUMES: Coverage = Unaffected("resumes a sandbox with the grants it had");
 const CREDENTIAL: Coverage = Unaffected("changes a credential, not where traffic goes");

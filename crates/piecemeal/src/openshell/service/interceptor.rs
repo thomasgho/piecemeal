@@ -21,7 +21,6 @@ const CONTRACT: &str = "openshell.gateway-interceptor.contract";
 const UNRESOLVED: &str = "PM002";
 const REFUSED: &str = "refused by the fleet's information-flow rules";
 const UNCLASSIFIED: &str = "the change cannot be classified";
-const TESTED_GATEWAY: &str = "0.1.12";
 
 #[derive(Clone, Copy)]
 enum Outcome {
@@ -94,11 +93,11 @@ impl Interceptor {
         match (major, required.find(|required| *required != CONTRACT)) {
             (1, None) => {
                 let version = gateway.implementation_version.trim_start_matches('v');
-                if version != TESTED_GATEWAY {
+                if !operations::GATEWAYS.contains(&version) {
+                    let known = operations::GATEWAYS.join(" and ");
                     eprintln!(
-                        "piecemeal: warning: the gateway is OpenShell {version:?} and this was \
-                         tested with {TESTED_GATEWAY}. Operations with fields it does not know \
-                         are unresolved"
+                        "piecemeal: warning: the gateway is OpenShell {version:?} and this reads \
+                         {known}. Operations with fields it does not know are unresolved"
                     );
                 }
                 Ok(self.manifest(role))
