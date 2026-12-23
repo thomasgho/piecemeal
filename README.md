@@ -1,190 +1,174 @@
 # Piecemeal
 
-Piecemeal keeps AI agents' sandboxes from letting secrets out through one another. It runs
-beside an [OpenShell](https://github.com/ai-openshell/openshell) gateway and refuses any change to
-a sandbox's network access that could let a secret reach the outside world, directly or through
-other sandboxes and the stores they share, now or because of what they could have done before.
+**Piecemeal provides information flow control for fleets of AI agent sandboxes.**
 
-## Why
+Each sandbox in an [OpenShell](https://github.com/ai-openshell/openshell) fleet has a network
+policy: the services it may reach. Policies that each look safe can still open a path from a
+secret to a service outside the fleet:
 
-Agents run their tools in OpenShell sandboxes, and each sandbox has a network policy listing the
-hosts it may reach. Each policy can be safe on its own while two together are not.
+- **Across sandboxes.** Sandboxes share stores such as Git repositories and build caches.
+  One agent can write a secret to a store that another agent reads and sends out.
+- **Across time.** A store keeps what was written to it after the sandbox that wrote it is
+  deleted. A new policy can be unsafe because of access granted earlier.
 
-A writer may read a customer database and push to a shared Git repository. A publisher may read
-that repository and upload to a public server. Neither policy sends customer data out, but the
-two together can, and even one after the other: the repository keeps what the writer pushed.
+Piecemeal runs as an interceptor in the OpenShell gateway and checks every policy change
+against the other sandboxes and their history. It rejects a change that would open such a
+path before the change takes effect. A Lean 4 kernel with machine-checked proofs makes each
+decision, and a hash-chained ledger records it.
 
-OpenShell checks each policy as it is set. Piecemeal checks each change against all the others,
-and against everything that sandboxes could have done since the fleet started.
+## Example
 
-## How it works
-
-You write a **catalog** that says which hosts hold secrets, which are shared stores, and which
-are sinks outside. A host it does not list counts as public.
-
-Piecemeal turns each sandbox's policy into **flows**, `A → B`, data that may move from A to B.
-Before the gateway creates a sandbox or widens its policy, Piecemeal asks whether a secret
-could then reach a sink along a **path** of flows, given every flow permitted so far. If so it
-refuses, and names the path:
+A writer agent reads customer data and writes to a shared repository. Later the writer is
+deleted and a publisher agent, which reads the repository and uploads to a public server, is
+proposed. Each policy is safe on its own, but the repository may still hold customer data,
+so Piecemeal rejects the publisher.
 
 ```text
-PM001: this would let customer-data reach release-collector: customer-data → default/writer → docs → default/publisher → release-collector
+Customer data ──► Writer agent ──► Shared repository ──► Publisher agent ──► Public server
 ```
-
-A sandbox or store that a secret could have reached is **tainted**, and stays tainted after the
-flows that reached it end: a store keeps what was written to it. Flows end when a sandbox is
-deleted.
-
-Every decision is an **entry** in a **ledger**, a hash-chained file. The decision itself is made
-by a small kernel written in Lean 4, with proofs that it decides as its specification says.
-Whenever the ledger is opened it is replayed through the kernel, which must reach each recorded
-decision again.
 
 ## Installation
 
-Piecemeal runs on Linux on x86-64. There are no published releases yet; build it from source.
-
-You need [rustup](https://rustup.rs) and [elan](https://github.com/leanprover/elan), which install
-the Rust (1.99) and Lean (4.37) versions this repository pins, a C compiler and `make`.
+On Debian, Ubuntu, Fedora or RHEL (x86-64):
 
 ```sh
-git clone https://github.com/thomasgho/piecemeal
+curl -LsSf https://raw.githubusercontent.com/thomasgho/piecemeal/main/install.sh | sh
+```
+
+This installs the latest release. Set `PIECEMEAL_VERSION` to choose another.
+
+On other Linux distributions with glibc 2.28 or later, download the archive from
+[GitHub Releases](https://github.com/thomasgho/piecemeal/releases/latest), extract it and add
+its `bin` directory to your `PATH`.
+
+### Building from source
+
+Requires [rustup](https://rustup.rs), [elan](https://github.com/leanprover/elan), a C compiler
+and Make.
+
+```sh
+git clone https://github.com/thomasgho/piecemeal.git
 cd piecemeal
 make build
+export PATH="$PWD/dist/bin:$PATH"
 ```
 
-This puts the command in `dist/bin/piecemeal` and the kernel in `dist/libexec/piecemeal/kernel`.
-Keep the two together: the command runs only the kernel it was built with. Check that it works:
+## Quickstart
 
-```sh
-dist/bin/piecemeal doctor
-```
+The [examples](examples/README.md) run on bundled policies and recorded ledgers, with no
+OpenShell gateway. Start with the [shared-store example](examples/shared-store/README.md).
 
-`make package` builds a deb, an rpm and a tar archive in `dist/packages` (it needs Podman). The
-packages install the command, a systemd user service, and these examples and the agent skill in
-`/usr/share/piecemeal`.
+## Deployment
 
-## Trying it
+Piecemeal works with OpenShell 0.1.12 to 0.1.14. Run it as the same user as the gateway, on
+a fleet whose sandboxes and stores are all new: Piecemeal cannot know what existing ones
+already hold.
 
-The [examples](examples/README.md) come with ledgers recorded at a gateway, so you can try
-Piecemeal without one. For instance, while the writer above is running, the publisher is
-refused:
-
-```sh
-piecemeal check examples/shared-store/publisher-policy.yaml --new-sandbox default/publisher --catalog examples/shared-store/catalog.yaml --state examples/shared-store/ledgers/writer-running
-```
-
-```text
-Check · examples/shared-store/publisher-policy.yaml as default/publisher · after entry 3 of examples/shared-store/ledgers/writer-running/ledger.sqlite
-4  REJECT   PM001  customer-data → default/writer → docs → default/publisher → release-collector
-```
-
-## Running it beside a gateway
-
-Piecemeal supports OpenShell 0.1.12, which it is tested against end to end, and 0.1.13, whose
-schema it is checked against. It must run as the same user as the gateway.
-
-1. Write the catalog to `~/.config/piecemeal/catalog.yaml` (see [Catalog](#catalog)).
-2. Start the ledger, on a fleet whose sandboxes are all created from now on:
+1. Write a [catalog](#configuration) to `~/.config/piecemeal/catalog.yaml`.
+2. With the gateway stopped, create the ledger and start Piecemeal, where `NAME` is the
+   gateway's name in `openshell gateway list`:
 
    ```sh
    piecemeal serve --create --gateway NAME
    ```
 
-   `NAME` is the gateway's name in the `openshell` command. With it, `serve` lists the gateway's
-   sandboxes to end the flows of those that are gone, since the gateway does not always report a
-   deletion.
-3. Add the contents of `~/.local/state/piecemeal/gateway.toml`, which `serve` writes, to the
-   gateway's configuration, and start the gateway. The gateway does not start if its
-   configuration and Piecemeal disagree about what it is asked.
+3. Give the gateway Piecemeal's configuration and start it:
 
-After the first time, start it without `--create`, or enable the user service the packages
-install (`systemctl --user enable --now piecemeal`; add `--gateway NAME` to its `ExecStart`).
+   ```sh
+   install -d -m 700 ~/.config/openshell/gateway.d
+   install -m 600 ~/.local/state/piecemeal/gateway.toml ~/.config/openshell/gateway.d/90-piecemeal.toml
+   systemctl --user start openshelld
+   ```
 
-A refused operation fails at the gateway with `PM001` and the path, or with `PM002` when
-Piecemeal cannot tell what the operation would do, for instance a host that is an IP address the
-catalog does not list. A sandbox that asks for itself is told only that it was refused.
+From then on, run Piecemeal as a service, which starts before the gateway: stop the one in
+the terminal and run `systemctl --user enable --now piecemeal@NAME`.
 
-`serve --create --advisory` starts a ledger that allows everything and only logs what it would
-have refused, for trying Piecemeal on a running fleet. Such a ledger can never be enforced.
+To try Piecemeal on an existing fleet, add `--advisory --state DIR` in step 2 and install
+`DIR/gateway.toml` in step 3. It then logs what it would reject and lets everything through.
 
-## Usage
+## Configuration
 
-| Command | |
-|---|---|
-| `piecemeal check POLICY --sandbox NAME` | Would this policy be approved now? `--new-sandbox NAME` for a sandbox not created yet. Records nothing |
-| `piecemeal status` | What is tainted, and which flows are in force |
-| `piecemeal explain ENTRY` | One entry of the ledger, and which entry permitted each flow on a refused path |
-| `piecemeal serve` | Answer the gateway |
-| `piecemeal release FILE --to SINK --reason TEXT` | Let reviewed bytes out to one sink (declassification) |
-| `piecemeal rebase` | Decide the ledger again under a changed catalog |
-| `piecemeal doctor` | Check that the installed kernel works |
+Create a YAML catalog using the [shared-store catalog](examples/shared-store/catalog.yaml)
+as a template.
 
-The commands that use a ledger take `--state DIR`, the directory that holds it (by default
-`~/.local/state/piecemeal`), and those that need the catalog `--catalog FILE` (by default
-`~/.config/piecemeal/catalog.yaml`). `check`, `status` and `explain` print one line of JSON with
-`--json`.
+| Field | Purpose |
+| --- | --- |
+| `secrets` | Sensitive data sources |
+| `stores` | Shared services that receive and retain data |
+| `sinks` | External destinations that secrets must not reach |
+| `trusted` | Services assumed to preserve confidentiality |
+| `default: public` | Default sink for unlisted hostnames |
 
-`check` exits with 0 if approved, 1 if refused, 2 on an error and 3 if the catalog cannot say what
-the policy reaches.
+Write endpoints as `https://` or `http://` URLs; the port defaults to 443 or 80. Secrets
+and stores can list more endpoints under `also`. A sink can name a `releases` origin, from
+which sandboxes read the files released to it. A policy that reaches an IP address the
+catalog does not list, or a listed host on a port it does not list, is unresolved.
 
-## Catalog
+The catalog defaults to `~/.config/piecemeal/catalog.yaml` and the state directory to
+`~/.local/state/piecemeal`, following `XDG_CONFIG_HOME` and `XDG_STATE_HOME`. Override them
+with `--catalog FILE` and `--state DIR`.
 
-```yaml
-version: 1
-fleet: example
-secrets:
-  customer-data:
-    endpoint: https://customers.internal.test:443
-stores:
-  docs:
-    endpoint: https://docs.internal.test:443
-sinks:
-  release-collector:
-    endpoint: https://collector.public.test:443
-trusted:
-  - https://inference.internal.test:443
-default: public
-```
+To change the catalog, stop Piecemeal, edit the file and run `piecemeal rebase`. The rebase
+succeeds only if every earlier approval still holds under the new catalog, and every
+endpoint that may hold a secret is still listed as tainted.
 
-- **Secrets** are the sources: what must not get out.
-- **Stores** are read back by whoever can reach them, so a secret written there can come out
-  elsewhere.
-- **Sinks** are named places outside. A sink may have a `releases` origin from which sandboxes
-  can read what `piecemeal release` let out for it.
-- **Trusted** hosts are taken not to pass on what they are sent, such as a model provider.
-- Anything else is `public`, the sink every unlisted host stands for.
+## CLI reference
 
-A place with several endpoints lists the rest under `also`. To change the catalog of a running
-fleet, stop `serve` and run `piecemeal rebase`: it takes the new catalog only if that would have
-approved everything that was approved.
+| Command | Description |
+| --- | --- |
+| `piecemeal check POLICY` | Preview a policy change with `--sandbox NAME` or `--new-sandbox NAME`. |
+| `piecemeal status` | Inspect active flows and tainted nodes. |
+| `piecemeal explain ENTRY` | Inspect a ledger entry and its decision provenance. |
+| `piecemeal serve` | Run the OpenShell interceptor. |
+| `piecemeal release FILE --to SINK --reason TEXT` | Declassify a reviewed file for one sink: record it and stage it for serving. |
+| `piecemeal rebase` | Re-evaluate the ledger with an updated catalog. |
+| `piecemeal doctor` | Verify the installed kernel. |
 
-## Agents in OpenClaw
+The interceptor rejects with `PM001` when a secret could reach a sink, and with `PM002`
+when it cannot tell what an operation would allow, such as creating a child sandbox. A
+request made from inside a sandbox gets the code without the path, so it learns nothing
+about the rest of the fleet.
 
-`skills/piecemeal` is an agent skill that tells an agent what a `PM001` or `PM002` refusal means
-and what it may not do about it. With OpenClaw, add its directory to `skills.load.extraDirs`.
+Sandbox names use `WORKSPACE/NAME`. `check` reads only the policy file, so it leaves out
+access that OpenShell providers add. The `check`, `status` and `explain` commands support
+`--json`. See `piecemeal --help` for all options and exit codes.
 
-## What it does not do
+For OpenClaw, add the [agent skill](skills/piecemeal/SKILL.md) directory to
+`skills.load.extraDirs` to guide agents in responding to policy rejections.
 
-- It decides on what policies permit, not on what sandboxes do: it does not inspect traffic.
-  OpenShell enforces the policies.
-- It sees only what the gateway asks it about. What an operator does by hand, such as running a
-  command in a sandbox or copying files into it, is outside.
-- Sandboxes and stores from before the ledger started are outside: what they hold is not known.
-- A trusted host, and a person who releases a file, are taken at their word.
+## Security model
+
+The [formal semantics](kernel/Piecemeal/Semantics.lean) and
+[Lean proofs](kernel/Piecemeal/Proofs/) establish that approved policy changes preserve
+the model's security invariant and that each kernel rejection has a valid information
+flow path. The ledger is replayed through the kernel to verify recorded decisions.
+
+The guarantees depend on the following assumptions.
+
+- OpenShell enforces network policies and exposes relevant operations to Piecemeal.
+- The catalog accurately classifies endpoints and their aliases. Unlisted hostnames are
+  assumed to hold no secrets.
+- Initial sandboxes and stores have no undeclared historical exposure.
+- Trusted services keep what they receive confidential.
+- Operators and the state directory are trusted, and whoever releases a file has reviewed it.
+
+Piecemeal reasons about what policies permit, not about the traffic that actually flows. The
+kernel is verified; the Rust code that turns OpenShell requests into flows is tested, not
+verified. Out-of-band actions, such as an operator copying files into a sandbox, are outside
+the model.
 
 ## Development
 
 ```sh
-make setup    # Git hooks
-make check    # proofs, lint and every test, as CI runs them
-make e2e      # behind a real OpenShell gateway, on port 17690 (needs OpenShell and Podman)
+make setup         # Install Git hooks
+make check         # Build, proofs, lint and tests
+make dependencies  # Audit dependencies
+make e2e           # End-to-end tests (OpenShell, Podman, OpenClaw)
 ```
 
-`make help` lists the rest. The Rust is in `crates/piecemeal`, the Lean kernel and its proofs in
-`kernel`, the packaging in `packaging`, and the pinned OpenShell contract and schemas in
-`third_party/openshell`.
+The [Rust service and CLI](crates/piecemeal) and [Lean kernel](kernel) are developed in the
+same repository. Run `make help` for additional targets.
 
 ## License
 
-Apache-2.0. See [LICENSE](LICENSE).
+[Apache-2.0](LICENSE).
