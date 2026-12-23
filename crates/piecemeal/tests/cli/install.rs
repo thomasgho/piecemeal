@@ -69,44 +69,9 @@ impl Installation {
     }
 }
 
-fn exists(directory: &Path, name: &str) -> bool {
-    directory.join(name).is_file()
-}
-
 #[test]
-fn init_never_overwrites() {
-    let installed = Installation::debug();
-    let work = installed.work();
-    assert!(installed.run(&["doctor"]).status.success());
-    assert!(installed.run(&["init"]).status.success());
-    for name in [
-        "catalog.yaml",
-        "writer-policy.yaml",
-        "publisher-policy.yaml",
-    ] {
-        assert!(exists(&work, name), "{name}");
-    }
-    for (policy, sandbox) in [
-        ("writer-policy.yaml", "writer"),
-        ("publisher-policy.yaml", "publisher"),
-    ] {
-        let args = [
-            "check",
-            policy,
-            "--new-sandbox",
-            sandbox,
-            "--catalog",
-            "catalog.yaml",
-        ];
-        let checked = installed.run(&[&args[..], &["--state", "none"]].concat());
-        let told = String::from_utf8(checked.stdout).unwrap();
-        assert!(checked.status.success(), "{told}");
-        assert!(told.contains("APPROVE"), "{told}");
-    }
-
-    fs::remove_file(work.join("writer-policy.yaml")).unwrap();
-    assert!(!installed.run(&["init"]).status.success());
-    assert!(!exists(&work, "writer-policy.yaml"));
+fn runs_where_installed() {
+    assert!(Installation::debug().run(&["doctor"]).status.success());
 }
 
 #[test]

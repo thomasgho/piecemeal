@@ -7,17 +7,20 @@ sha256sum --check --quiet SHA256SUMS
 
 use='
   set -eu
-  cd "$(mktemp -d)"
+  work=$(mktemp -d)
   piecemeal --version
   piecemeal doctor
-  piecemeal init
-  piecemeal check writer-policy.yaml --new-sandbox writer --catalog catalog.yaml
-  printf "version: 1\nnetwork_policies: {r: {endpoints: [%s, %s]}}\n" \
-    "{host: customers.internal.test, port: 443}" "{host: collector.public.test, port: 443}" > leaky.yaml
+  examples=/usr/share/piecemeal/examples
+  [ -d "$examples" ] || examples=/opt/p/examples
+  cd "$examples/shared-store"
+  piecemeal check writer-policy.yaml --new-sandbox default/writer --catalog catalog.yaml \
+    --state histories/empty
   status=0
-  piecemeal check leaky.yaml --new-sandbox leaky --catalog catalog.yaml > result || status=$?
+  piecemeal check publisher-policy.yaml --new-sandbox default/publisher --catalog catalog.yaml \
+    --state histories/writer-running > "$work/result" || status=$?
   [ "$status" = 1 ]
-  grep -q "customer-data → leaky → release-collector" result
+  grep -q "customer-data → default/writer → docs → default/publisher → release-collector" "$work/result"
+  cd "$work"
   kernel=$(dirname "$(readlink -f "$(command -v piecemeal)")")/../libexec/piecemeal/kernel
   echo >> "$kernel"
   if piecemeal doctor 2> refusal; then exit 1; fi

@@ -10,7 +10,7 @@ mod state;
 use args::{Cli, Command};
 use clap::Parser;
 use piecemeal::catalog::Catalog;
-use piecemeal::error::{self, Error, Result};
+use piecemeal::error::{Error, Result};
 use piecemeal::ledger::{self, LedgerFile, Verified};
 use piecemeal::openshell::Mode;
 use piecemeal::{Kernel, PROTOCOL};
@@ -21,7 +21,6 @@ use std::process::ExitCode;
 
 pub fn run() -> Result<ExitCode> {
     match Cli::parse().command {
-        Command::Init => init(),
         Command::Doctor => doctor(),
         Command::Check {
             policy,
@@ -114,38 +113,4 @@ fn doctor() -> Result<ExitCode> {
             Ok(ExitCode::FAILURE)
         }
     }
-}
-
-fn init() -> Result<ExitCode> {
-    let files = [
-        (
-            "catalog.yaml",
-            include_str!("../../../examples/shared-store/catalog.yaml"),
-        ),
-        (
-            "writer-policy.yaml",
-            include_str!("../../../examples/shared-store/writer-policy.yaml"),
-        ),
-        (
-            "publisher-policy.yaml",
-            include_str!("../../../examples/shared-store/publisher-policy.yaml"),
-        ),
-    ];
-    let exists = |name: &str| Path::new(name).symlink_metadata().is_ok();
-    if let Some((name, _)) = files.iter().find(|(name, _)| exists(name)) {
-        return error::invalid(format!("{name} already exists"));
-    }
-    for (name, contents) in files {
-        File::create_new(name)
-            .and_then(|mut file| file.write_all(contents.as_bytes()))
-            .map_err(Error::invalid)
-            .in_file(Path::new(name))?;
-    }
-    print(
-        "Created catalog.yaml, which says what each place is, and two sandbox policies.\n\
-         Neither leaks alone:\n  \
-         piecemeal check writer-policy.yaml --new-sandbox writer --catalog catalog.yaml\n  \
-         piecemeal check publisher-policy.yaml --new-sandbox publisher --catalog catalog.yaml\n\
-         Once a gateway served with this catalog runs the writer, the publisher is refused.",
-    )
 }

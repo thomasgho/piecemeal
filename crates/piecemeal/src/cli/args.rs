@@ -21,8 +21,6 @@ pub(super) struct Cli {
 
 #[derive(Debug, Subcommand)]
 pub(super) enum Command {
-    /// Create an example: a catalog and two sandbox policies
-    Init,
     /// Check that the installed kernel works
     Doctor,
     /// Decide whether a sandbox policy would be approved now, without recording it
